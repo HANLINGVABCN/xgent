@@ -66,6 +66,8 @@ class MessageQueue:
         await self.start()
         scope = current_scope()
         if scope.purpose != 'chat':
+            if isinstance(text, str) and text.lstrip().startswith('/'):
+                raise ConversationChanged('无效的命令（如果是文件路径，请不要以 / 开头，例如在前面加上文字）。')
             raise ConversationChanged('只有普通对话内容可以排队。')
         key = request_key or f'{scope.origin}:{self.instance}:{uuid.uuid4().hex}'
         try:

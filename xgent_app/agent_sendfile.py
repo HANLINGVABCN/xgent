@@ -114,6 +114,11 @@ async def execute_sendfile_protocol(
                 read_timeout=read_timeout, write_timeout=read_timeout,
                 connect_timeout=30, pool_timeout=30,
             )
+            flush_fn = getattr(context.bot, 'flush_telegram', None)
+            flushed = await flush_fn(timeout=read_timeout) if callable(flush_fn) else False
+            if flushed:
+                return (f"[sendfile结果] 已发送服务器文件给用户: "
+                        f"{resolved_path} ({file_size} bytes) [本地API直发]")
             return (f"[sendfile结果] 已加入 Telegram 发送队列: "
                     f"{resolved_path} ({file_size} bytes) [本地API直发；网络恢复后自动补发]")
 
@@ -218,9 +223,12 @@ async def execute_sendfile_protocol(
                 write_timeout=120,
                 **({'native_media':media_kind} if media_kind else {}),
             )
-        delivery_status = ('已加入 Telegram 发送队列'
-                           if getattr(context.bot, '_queues_telegram_output', False) is True
-                           else '已发送服务器文件给用户')
+        if getattr(context.bot, '_queues_telegram_output', False) is True:
+            flush_fn = getattr(context.bot, 'flush_telegram', None)
+            flushed = await flush_fn(timeout=120) if callable(flush_fn) else False
+            delivery_status = '已发送服务器文件给用户' if flushed else '已加入 Telegram 发送队列'
+        else:
+            delivery_status = '已发送服务器文件给用户'
         sendfile_notice = (
             f"[sendfile结果] {delivery_status}: "
             f"{resolved_path} ({file_size} bytes)"

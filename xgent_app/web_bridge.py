@@ -918,45 +918,65 @@ async def deliver_op_to_bot(bot: Any, op: Op, native_id: Optional[int], *,
             arg_name = "document" if kind == OP_DOCUMENT else "photo"
             handle = op.transient.get(arg_name)
             opened = None
-            if handle is None:
-                path = payload.get("path")
-                if path:
-                    from xgent_app.data_paths import resolve_stored_path
-                    path = resolve_stored_path(path)
-                if not path or not os.path.isfile(str(path)):
-                    # 补投时文件已经没了。跳过——为一个临时文件卡住整条待发队列不值得，
-                    # 与 _replay_relay_op 对同一情况的处理一致。
-                    raise OpNotDeliverable(f"待发文件已不存在: {path}")
-                if kind == OP_DOCUMENT and payload.get('local_api'):
-                    from xgent_app.agent_sendfile import send_local_api_document
-                    result = await send_local_api_document(
-                        str(path), **payload['local_api'],
-                        filename=payload.get('filename') or os.path.basename(str(path)),
-                        send_document=method('send_document'), logger=logger,
-                        chat_id=op.chat_id, caption=payload.get('caption'), **extra,
-                    )
-                    return getattr(result, 'message_id', None)
-                opened = open(str(path), "rb")
-                handle = opened
-            try:
-                if kind == OP_DOCUMENT:
-                    if media_kind and callable(getattr(bot,'send_'+media_kind,None)):
-                        result=await method('send_'+media_kind)(chat_id=op.chat_id,
-                            **{media_kind:handle},caption=payload.get('caption'),**extra)
-                    else:
-                        result = await method("send_document")(
-                            chat_id=op.chat_id, document=handle,
-                            filename=payload.get("filename"),
-                            caption=payload.get("caption"), **extra)
-                else:
-                    result = await method("send_photo")(
-                        chat_id=op.chat_id, photo=handle,
-                        caption=payload.get("caption"), **extra)
-            finally:
-                if opened is not None:
+            _action_map = {"photo": "upload_photo", "video": "upload_video",
+                           "voice": "upload_voice", "audio": "upload_voice"}
+            upload_action = ("upload_photo" if kind == OP_PHOTO
+                             else _action_map.get(media_kind, "upload_document"))
+            _keep_upload_action = True
+
+            async def _upload_action_heartbeat():
+                while _keep_upload_action:
                     with contextlib.suppress(Exception):
-                        opened.close()
-            return getattr(result, "message_id", None)
+                        await method("send_chat_action")(
+                            chat_id=op.chat_id, action=upload_action)
+                    await asyncio.sleep(4)
+
+            _hb_task = asyncio.create_task(_upload_action_heartbeat())
+            try:
+                if handle is None:
+                    path = payload.get("path")
+                    if path:
+                        from xgent_app.data_paths import resolve_stored_path
+                        path = resolve_stored_path(path)
+                    if not path or not os.path.isfile(str(path)):
+                        # 补投时文件已经没了。跳过——为一个临时文件卡住整条待发队列不值得，
+                        # 与 _replay_relay_op 对同一情况的处理一致。
+                        raise OpNotDeliverable(f"待发文件已不存在: {path}")
+                    if kind == OP_DOCUMENT and payload.get('local_api'):
+                        from xgent_app.agent_sendfile import send_local_api_document
+                        result = await send_local_api_document(
+                            str(path), **payload['local_api'],
+                            filename=payload.get('filename') or os.path.basename(str(path)),
+                            send_document=method('send_document'), logger=logger,
+                            chat_id=op.chat_id, caption=payload.get('caption'), **extra,
+                        )
+                        return getattr(result, 'message_id', None)
+                    opened = open(str(path), "rb")
+                    handle = opened
+                try:
+                    if kind == OP_DOCUMENT:
+                        if media_kind and callable(getattr(bot,'send_'+media_kind,None)):
+                            result=await method('send_'+media_kind)(chat_id=op.chat_id,
+                                **{media_kind:handle},caption=payload.get('caption'),**extra)
+                        else:
+                            result = await method("send_document")(
+                                chat_id=op.chat_id, document=handle,
+                                filename=payload.get("filename"),
+                                caption=payload.get("caption"), **extra)
+                    else:
+                        result = await method("send_photo")(
+                            chat_id=op.chat_id, photo=handle,
+                            caption=payload.get("caption"), **extra)
+                finally:
+                    if opened is not None:
+                        with contextlib.suppress(Exception):
+                            opened.close()
+                return getattr(result, "message_id", None)
+            finally:
+                _keep_upload_action = False
+                _hb_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await _hb_task
 
         raise OpNotDeliverable(f"未知的通道操作: {kind}")
 

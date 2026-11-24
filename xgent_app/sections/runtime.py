@@ -297,6 +297,14 @@ def build_application() -> Any:
         & ~_native_media_filter,
         telegram_entry(handle_other_message)
     ))
+    async def _handle_unknown_command(update, context):
+        msg = getattr(update, "effective_message", None)
+        raw = (getattr(msg, "text", None) or "").strip()
+        cmd_token = raw.split(maxsplit=1)[0] if raw else ""
+        if msg is not None:
+            await msg.reply_text(f"❌ 无效的命令：{cmd_token}\n如果是文件路径，请不要以 / 开头（例如在前面加上文字）；或发送 /help 查看可用命令。")
+
+    app.add_handler(MessageHandler(filters.COMMAND, telegram_entry(_handle_unknown_command)))
     app.add_error_handler(global_error_handler)
     return app
 
