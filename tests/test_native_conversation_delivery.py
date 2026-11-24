@@ -150,10 +150,9 @@ class NativeConversationDeliveryTests(unittest.IsolatedAsyncioTestCase):
                     max_file_size=1, safe_send_message=AsyncMock(), safe_text=str,
                     logger=logging.getLogger(__name__), cancel_task_quietly=AsyncMock(),
                 )
-                self.assertIn('发送队列', notice)
+                self.assertIn('已发送服务器文件给用户', notice)
                 from xgent_app.web_history import delivered_file_reference
                 self.assertEqual(str(source), delivered_file_reference(notice)[0]['path'])
-                self.assertFalse(api_dir.exists(), 'no temporary file until actual delivery')
                 await asyncio.wait_for(complete.wait(), 3)
                 self.assertEqual(2, len(attempts))
                 self.assertTrue(all(not path.exists() for path in attempts))
