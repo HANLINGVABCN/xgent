@@ -10,14 +10,26 @@ async function filePage(read){
   const change=()=>{filter('offset',0);render();};
   const tabs=el('div',{class:'wb-tabs',role:'tablist','aria-label':'文件来源'},[['files','附件与生成文件'],['outputs','命令输出']].map(([value,label])=>el('button',{type:'button',role:'tab','aria-selected':kind===value,class:kind===value?'active':'',onclick:()=>{filter('kind',value);filter('media_type','');filter('execution_status','');change();}},label)));
   const origin=selectFilter('source',[{value:'all',label:'全部来源对话'},{value:'current',label:'当前对话'},...(data.sources||[]).map(c=>({value:c.id,label:c.name+(c.archived?'（已归档）':'')}))],source,change);origin.setAttribute('aria-label','文件来源对话');
-  const origins=el('div',{class:'wb-source-picker'},origin,button('搜索对话',taskSourceSearch));
+  const sourceSearch=button('',taskSourceSearch);sourceSearch.classList.add('wb-source-search');sourceSearch.setAttribute('aria-label','搜索对话');sourceSearch.title='搜索对话名称或历史内容';sourceSearch.innerHTML='<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-search"/></svg>';
+  const origins=el('div',{class:'wb-source-picker'},origin,sourceSearch);
   const clear=()=>{for(const key of ['q','media_type','availability','execution_status','start_date','end_date'])filter(key,'');filter('source','all');filter('sort','newest');change();};
-  const typeChips=kind==='files'?el('div',{class:'wb-chip-row',role:'group','aria-label':'文件类型'},[{value:'',label:'全部文件类型'},{value:'photo',label:'图片'},{value:'video',label:'视频'},{value:'audio',label:'音频'},{value:'file',label:'文档'}].map(option=>el('button',{type:'button',class:'wb-chip'+((filter('media_type')||'')===option.value?' active':''),onclick:()=>{filter('media_type',option.value);change();}},option.label))):null;
-  const tools=toolbar(searchFilter(kind==='outputs'?'搜索日志、命令或任务':'按文件名搜索',change),origins,
-    kind==='files'?null:selectFilter('execution_status',[{value:'',label:'全部执行状态'},...['completed','failed','interrupted','running'].map(value=>({value,label:tag(value).textContent}))],'',change),
-    selectFilter('availability',[{value:'',label:'全部文件状态'},{value:'available',label:'可读取'},{value:'missing',label:'不可读取'}],'',change),selectFilter('sort',[{value:'newest',label:'时间：从新到旧'},{value:'oldest',label:'时间：从旧到新'},{value:'name',label:'名称'},{value:'size',label:'大小：从大到小'}],'newest',change));
-  const dates=el('form',{class:'wb-file-dates'},field('开始日期','start_date',filter('start_date')||'','date'),field('结束日期','end_date',filter('end_date')||'','date'),el('button',{type:'submit',class:'wb-btn'},'应用时间'),button('清除筛选',clear),button('刷新',()=>render()));
-  dates.onsubmit=e=>{e.preventDefault();const values=formData(dates);filter('start_date',values.start_date);filter('end_date',values.end_date);change();};page.append(tabs,tools,...(typeChips?[typeChips]:[]),dates);
+  const mediaType=kind==='files'?selectFilter('media_type',[{value:'',label:'全部文件类型'},{value:'photo',label:'图片'},{value:'video',label:'视频'},{value:'audio',label:'音频'},{value:'file',label:'文档'}],'',change):null;
+  if(mediaType)mediaType.setAttribute('aria-label','文件类型');
+  const dates=el('form',{class:'wb-file-dates'},field('从','start_date',filter('start_date')||'','date'),field('至','end_date',filter('end_date')||'','date'),el('button',{type:'submit',class:'wb-btn'},'应用时间'));
+  dates.querySelector('[name=start_date]')?.setAttribute('aria-label','开始日期');
+  dates.querySelector('[name=end_date]')?.setAttribute('aria-label','结束日期');
+  dates.onsubmit=e=>{e.preventDefault();const values=formData(dates);filter('start_date',values.start_date);filter('end_date',values.end_date);change();};
+  const searchBox=searchFilter(kind==='outputs'?'搜索日志、命令或任务':'按文件名搜索',change);
+  const execStatus=kind==='files'?null:selectFilter('execution_status',[{value:'',label:'全部执行状态'},...['completed','failed','interrupted','running'].map(value=>({value,label:tag(value).textContent}))],'',change);
+  if(execStatus)execStatus.setAttribute('aria-label','执行状态');
+  const tools=toolbar(origins,
+    selectFilter('availability',[{value:'',label:'全部文件状态'},{value:'available',label:'可读取'},{value:'missing',label:'不可读取'}],'',change),
+    selectFilter('sort',[{value:'newest',label:'时间：从新到旧'},{value:'oldest',label:'时间：从旧到新'},{value:'name',label:'名称'},{value:'size',label:'大小：从大到小'}],'newest',change),
+    dates);
+  const filterBar=el('section',{class:'wb-file-filter-bar','aria-label':'筛选条件'},
+    el('div',{class:'wb-file-filter-top'},tabs,searchBox,...(mediaType?[mediaType]:[]),...(execStatus?[execStatus]:[]),actions(button('清除筛选',clear),button('刷新',()=>render()))),
+    tools);
+  page.append(filterBar);
   if(!data.items.length)page.append(empty('没有匹配的文件','可调整来源、类型或时间范围。',button('清除筛选',clear)));
   else if(kind==='files'){
     // 附件浏览：表格 → 封面卡片网格（封面仍走 artifacts/cover 懒加载管道）。
@@ -32,17 +44,25 @@ async function filePage(read){
           file.command?el('code',{class:'wb-file-command',title:file.command},file.command):null,
           file.error?el('small',{class:'wb-danger-text'},file.error):null),
         el('div',{class:'wb-file-card-meta'},
-          el('span',{},({photo:'图片',video:'视频',audio:'音频',output:'命令输出',file:'文档'})[file.kind]||'文件',el('small',{},bytes(file.size))),
-          el('span',{},stamp(file.timestamp)),sourceLink(file.source)),
+          el('span',{class:'wb-file-card-meta-line'},({photo:'图片',video:'视频',audio:'音频',output:'命令输出',file:'文档'})[file.kind]||'文件',' · ',bytes(file.size),' · ',stamp(file.timestamp)),sourceLink(file.source)),
         el('div',{class:'wb-card-footer'},actions(button('预览',()=>fileDetail(file)),file.versions_id?button('版本',()=>attachmentVersions(file)):null))));
     }
     page.append(grid);
   }
   else {
-    const labels=['命令 / 日志','来源对话','类型 / 大小','时间','操作'];
+    const labels=['命令 / 日志','来源对话','大小 / 状态','时间','操作'];
+    const termIcon=()=>{const svg=document.createElementNS('http://www.w3.org/2000/svg','svg');svg.setAttribute('class','icon wb-output-icon');svg.setAttribute('viewBox','0 0 24 24');svg.setAttribute('aria-hidden','true');const use=document.createElementNS(svg.namespaceURI,'use');use.setAttribute('href','#i-terminal');svg.append(use);return svg;};
     const tableNode=table(labels,data.items.map(file=>[
-      el('div',{class:'wb-file-primary'},fileCover(file),el('div',{class:'wb-file-title'},el('h3',{},el('button',{class:'link',type:'button',onclick:()=>fileDetail(file)},file.filename||'文件')),file.ingress_mode?el('small',{class:'media-ingress-badge','data-mode':file.ingress_mode},file.ingress_mode==='server_upload'?'↑ 上传 · 仅路径':'📎 附件'):null,file.path?el('div',{class:'wb-file-path'},el('code',{},file.path),button('复制路径',()=>copyText(file.path).catch(e=>showError(page,e)))):null,file.command?el('code',{class:'wb-file-command',title:file.command},file.command):null,file.error?el('small',{class:'wb-danger-text'},file.error):null)),
-      sourceLink(file.source),el('div',{},({photo:'图片',video:'视频',audio:'音频',output:'命令输出',file:'文档'})[file.kind]||'文件',el('small',{},bytes(file.size)),file.status?tag(file.status):null),stamp(file.timestamp),actions(button(file.kind==='output'?'查看完整输出':'预览',()=>fileDetail(file)),file.versions_id?button('版本',()=>attachmentVersions(file)):null)]));
+      el('div',{class:'wb-output-cell'},
+        el('div',{class:'wb-output-head'},termIcon(),
+          el('h3',{},el('button',{class:'link',type:'button',onclick:()=>fileDetail(file)},file.filename||'输出日志')),
+          file.command?el('code',{class:'wb-output-cmd',title:file.command},file.command):null),
+        file.path?el('div',{class:'wb-output-path-row'},el('code',{title:file.path},file.path),button('复制路径',()=>copyText(file.path).catch(e=>showError(page,e)))):null,
+        file.error?el('small',{class:'wb-danger-text'},file.error):null),
+      sourceLink(file.source),
+      el('div',{class:'wb-output-size'},el('span',{},bytes(file.size)),file.status?tag(file.status):null),
+      el('span',{class:'wb-output-time'},stamp(file.timestamp)),
+      actions(button(file.kind==='output'?'查看完整输出':'预览',()=>fileDetail(file)),file.versions_id?button('版本',()=>attachmentVersions(file)):null)]));
     tableNode.classList.add('wb-file-table');for(const row of tableNode.querySelectorAll('tbody tr'))[...row.children].forEach((cell,index)=>cell.dataset.label=labels[index]);page.append(tableNode);
   }
   page.append(filePagination(data));return page;

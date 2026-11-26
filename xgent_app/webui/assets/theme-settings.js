@@ -17,6 +17,7 @@ export function themePicker(){
         preset.id==='neon'?el('small',{class:'theme-default'},'默认'):null,icon('check','theme-selected')),
       el('span',{class:'theme-description'},preset.description));
     for(const [name,value] of Object.entries({'--preview-bg':preset.background,'--preview-sidebar':preset.sidebar,'--preview-accent':preset.accent,
+      '--preview-dark-bg':preset.darkBackground,'--preview-dark-sidebar':preset.darkSidebar,'--preview-dark-accent':preset.darkAccent,'--preview-dark-input':preset.darkInput,
       '--preview-gradient':'linear-gradient(135deg,'+preset.colors.join(',')+')'}))option.style.setProperty(name,value);
     list.append(option);
   }

@@ -89,7 +89,7 @@ export function brandingCard({card,actions,state,dirtyForm}) {
       load(asAvatar?{...stored,name:pendingName}:stored);
       editing=draft.name!==stored.name;state.dirty=editing;
       if(editing)previewBranding(draft);
-      feedback.replaceChildren(message(asAvatar?'头像已保存。':'品牌设置已保存，其他网页设备同步生效。','success'));
+      feedback.replaceChildren(message(asAvatar?'头像已保存。':'名称设置已保存，其他网页设备同步生效。','success'));
       revealSelected();
     }catch(error){feedback.replaceChildren(message(error.message));}
     finally{busy=false;form.removeAttribute('aria-busy');controls.forEach(([node,disabled])=>node.disabled=disabled);}
@@ -111,11 +111,11 @@ export function brandingCard({card,actions,state,dirtyForm}) {
   preview.addEventListener('brand-image-error',()=>feedback.replaceChildren(message('图片暂时无法读取，请检查地址或换一张图片。')));
   form.append(name,list,el('div',{class:'brand-preview-row'},preview,avatarName,nameSave),codeDetails,
     el('div',{class:'brand-upload-row'},button('上传本地图片',()=>file.click()),file,fileName),
-    el('p',{class:'wb-note'},'代码框内“保存”将头像加入上方列表，头像名称旁“保存”确认名称。图片最多 8 MB，代码最多 65,536 个字符。'),feedback,
-    actions(save));
+    feedback,
+    el('div',{class:'brand-footer-row'},el('p',{class:'wb-note'},'代码框内“保存”将头像加入上方列表，头像名称旁“保存”确认名称。图片最多 8 MB，代码最多 65,536 个字符。'),actions(save)));
   dirtyForm(form);
   form.onsubmit=event=>{event.preventDefault();persist(false);};
   form.addEventListener('brand-config-changed',()=>{if(!editing&&!busy)load(initial());});
   load(draft);
-  const result=card('品牌与头像',form);result.classList.add('branding-card');return result;
+  const result=card('',form);result.querySelector('h3')?.remove();result.classList.add('branding-card');return result;
 }

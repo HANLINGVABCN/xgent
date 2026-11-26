@@ -54,7 +54,7 @@ def active_avatar(value):
 
 def save(page):
     page.get_by_role('button', name='保存设置', exact=True).click()
-    page.get_by_text('品牌设置已保存，其他网页设备同步生效。', exact=True).wait_for()
+    page.get_by_text('名称设置已保存，其他网页设备同步生效。', exact=True).wait_for()
 
 
 def test_save_supersedes_an_older_branding_read(branding_page,browser_context,workspace_url):

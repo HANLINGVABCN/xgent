@@ -20,16 +20,23 @@ function duration(seconds){
   const n=Math.max(0,Math.floor(Number(seconds)||0));
   return [Math.floor(n/3600),Math.floor(n/60)%60,n%60].map(value=>String(value).padStart(2,'0')).join(':');
 }
+let taskTickTimer=null;
+function ensureTaskTicker(){
+  if(taskTickTimer)return;
+  taskTickTimer=setInterval(()=>{
+    if(document.hidden)return;
+    const active=document.querySelectorAll('[data-task-start]');
+    if(!active.length){clearInterval(taskTickTimer);taskTickTimer=null;return;}
+    active.forEach(node=>{node.textContent='已进行 '+duration(Date.now()/1000-Number(node.dataset.taskStart));});
+  },1000);
+}
 function taskTime(t){
   if(!t.started_at)return el('span',{class:'wb-note'},'尚未执行');
   if(t.finished_at)return el('span',{class:'wb-task-time'},'结束时间：'+taskStamp(t.finished_at,t.timezone)+' · 总用时：'+duration(t.duration_seconds));
   const node=el('span',{class:'wb-task-time','data-task-start':t.started_at},'已进行 '+duration(Date.now()/1000-t.started_at));
+  ensureTaskTicker();
   return node;
 }
-setInterval(()=>{
-  if(document.hidden)return;
-  document.querySelectorAll('[data-task-start]').forEach(node=>{node.textContent='已进行 '+duration(Date.now()/1000-Number(node.dataset.taskStart));});
-},1000);
 function cancelTasks(ids,after){
   confirmAction('取消任务',`将取消 ${ids.length} 个任务，停止后续调度并终止正在运行的命令。Telegram、网页和 CLI 共享的任务都会受影响；保留已有运行记录。`,
     ()=>wb('tasks/cancel',{data:{ids,confirm:true}}),null,after);

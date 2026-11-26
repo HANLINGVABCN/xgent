@@ -51,8 +51,10 @@ export async function dataBackupCards({page,card,state={},dirtyForm=()=>{}}){
   const frequency=select('压缩频率','frequency_preset',presets,presets.some(item=>item.value===frequencyValue)?frequencyValue:'custom');
   const customFrequency=field('自定义间隔','frequency',frequencyValue,'text','支持 30m、6h、1d；最低 1 分钟。');
   const mode=select('保存方式','mode',[{value:'accumulate',label:'累计保留，自动清理最老压缩包'},{value:'overwrite',label:'覆盖同格式上一份压缩包'}],rules.mode||'accumulate');
+  mode.classList.add('wb-field-wide');
   const limit=field('最多保留份数','max_backups',rules.max_backups||7,'number');limit.querySelector('input').min='1';limit.querySelector('input').step='1';
   const directory=field('服务器压缩包目录','backup_directory',rules.backup_directory,'text','项目目录之外的绝对路径。');
+  directory.classList.add('wb-field-wide');
   frequency.querySelector('select').setAttribute('aria-label','压缩频率');
   customFrequency.querySelector('input').setAttribute('aria-label','自定义间隔');
   mode.querySelector('select').setAttribute('aria-label','保存方式');

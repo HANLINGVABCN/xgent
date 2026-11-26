@@ -126,11 +126,16 @@ async def mirror_routes(bot, root):
                         await mirror.send_message(1, 'continuation')
                         assert await channel.wait_idle(timeout=5)
                         assert edits[-1].startswith('🗂 ') and native.sent[-1]['text'].startswith('🗂 ')
+                native.sent.clear(); edits.clear()
                 with interaction('task', 'notification'):
                     async with manager.operation(a, fresh=True):
-                        await mirror.send_message(1, 'scheduled notification')
+                        await mirror.send_message(1, 'web-only scheduled notification')
                         assert await channel.wait_idle(timeout=5)
-                        assert native.sent[-1]['text'].startswith('🗂 ')
+                        assert not native.sent and not edits, (native.sent, edits)
+                    async with manager.operation(b, fresh=True):
+                        await mirror.send_message(1, 'bot scheduled notification')
+                        assert await channel.wait_idle(timeout=5)
+                        assert native.sent[-1]['text'] == 'bot scheduled notification'
         finally:
             await channel.aclose()
         return {'web_filtered':True,'management_muted':True,'relay_frozen':True,'foreign_edits':True,'task_kept':True}

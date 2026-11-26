@@ -414,7 +414,12 @@ class ConversationManager:
         if session is None or session.get('deleting'):
             raise ConversationChanged('该会话不存在，请刷新会话列表。')
         origin, purpose = identity()
-        deliver = (purpose == 'chat' and cid == state.get('telegram_conversation_id')) if origin in {'web','cli'} else True
+        if origin == 'task':
+            deliver = cid == state.get('telegram_conversation_id')
+        elif origin in {'web', 'cli'}:
+            deliver = purpose == 'chat' and cid == state.get('telegram_conversation_id')
+        else:
+            deliver = True
         route = await self.topics.route(cid) if self.topics is not None else {}
         from .telegram_topics import input_route
         incoming = input_route() if origin=='telegram' else None

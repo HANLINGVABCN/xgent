@@ -706,7 +706,10 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             _ASSET_MEMCACHE[cache_key] = entry
         content_type = ('text/javascript; charset=utf-8' if name.endswith('.js') else
                         'image/svg+xml' if name.endswith('.svg') else 'text/css; charset=utf-8')
-        self._send_cached_bytes(entry, content_type, 'no-cache')
+        query_v = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query).get("v")
+        versioned = bool(query_v and query_v[0] == _asset_version(name))
+        cache_control = 'public, max-age=31536000, immutable' if versioned else 'no-cache'
+        self._send_cached_bytes(entry, content_type, cache_control)
 
     def _send_cached_bytes(self, entry: Dict[str, Any], content_type: str, cache_control: str) -> None:
         """按 ETag 协商 + 可选 gzip 发送静态字节。"""

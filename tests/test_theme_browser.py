@@ -38,7 +38,7 @@ def test_theme_and_avatar_order_defaults_are_independent(themed_page,browser_con
     page.get_by_role('radio',name='黑曜钛金',exact=True).click()
     assert browser_context.request.get(workspace_url['url']+'/api/branding').json()['branding']==original
     page.locator('[data-avatar="4-C"]').click();page.locator('.branding-form').get_by_role('button',name='保存设置',exact=True).click()
-    page.get_by_text('品牌设置已保存，其他网页设备同步生效。',exact=True).wait_for()
+    page.get_by_text('名称设置已保存，其他网页设备同步生效。',exact=True).wait_for()
     assert page.evaluate('window.XGentTheme.palette')=='gold'
     page.add_init_script("localStorage.setItem('xgent-theme-palette','gold')")
     page.reload();page.locator('.theme-grid').wait_for();page.locator('.brand-preset[aria-checked=true]').wait_for()

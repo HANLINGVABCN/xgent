@@ -27,7 +27,7 @@ export async function accessSecurityCards({card,dialog,closeDialog,submit}){
       if(clients.length>shown)recent.append(button('显示更多记录',()=>{shown+=50;drawVisits();}));
       if(!recent.childElementCount)recent.append(el('p',{class:'wb-note'},'暂无记录'));}
     filter.onchange=()=>{shown=50;drawVisits();};
-    visits.replaceChildren(controls(filter,button('刷新访问记录',refresh)),recent);drawVisits();
+    visits.replaceChildren(el('div',{class:'wb-access-toolbar'},filter,button('刷新访问记录',refresh)),recent);drawVisits();
     const days=field('登录有效期（天）','session_days',data.policy.session_days,'number');
     const daysInput=days.querySelector('input');daysInput.min='1';daysInput.max='365';daysInput.step='1';daysInput.required=true;
     const renew=check('使用中自动延长登录','session_auto_renew',data.policy.session_auto_renew);
@@ -51,11 +51,11 @@ export async function accessSecurityCards({card,dialog,closeDialog,submit}){
       controls(button('添加 IP 规则',addRule),button('刷新名单',refresh)),
       ...data.rules.map(r=>el('div',{class:'wb-access-row'},el('div',{},el('strong',{},r.network),el('p',{class:'wb-note'},(r.mode==='black'?'黑名单':'白名单')+(r.note?' · '+r.note:''))),safe('delete_rule',{id:r.id},'删除规则'))));
     const p=data.policy;const description=el('p',{class:'wb-note wb-access-policy-summary',role:'status'});
-    const form=el('form',{},check('启用连续失败自动封禁','enabled',p.enabled),
+    const form=el('form',{class:'wb-access-policy-grid'},check('启用连续失败自动封禁','enabled',p.enabled),
       field('等待触发次数','wait_after',p.wait_after,'number'),field('等待时长（秒）','wait_seconds',p.wait_seconds,'number'),field('直接封禁累计次数','ban_after',p.ban_after,'number'),
       select('反向代理来源 IP','proxy_header',[{value:'none',label:'直接连接：TCP 来源 IP'},{value:'cloudflare',label:'Cloudflare：CF-Connecting-IP'},{value:'real-ip',label:'本机代理：X-Real-IP'}],p.proxy_header),
       description,
-      el('button',{type:'submit',class:'wb-btn primary'},'保存访问规则'));
+      el('div',{class:'wb-actions'},el('button',{type:'submit',class:'wb-btn primary'},'保存访问规则')));
     function describe(){
       const fields=form.elements,wait=Number(fields.wait_after.value),seconds=Number(fields.wait_seconds.value),ban=Number(fields.ban_after.value);
       const valid=[wait,seconds,ban].every(value=>Number.isInteger(value)&&value>0)&&ban>wait;

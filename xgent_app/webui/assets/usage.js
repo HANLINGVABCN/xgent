@@ -40,8 +40,10 @@ export async function usageView(read,{filter,render,heading,card,actions,priceSe
     if(!start||!end||start>end){feedback.replaceChildren(message('请选择有效的起止日期，开始日期不能晚于结束日期。'));return;}
     state.dirty=false;filter('range','custom');filter('start_date',start);filter('end_date',end);render();
   };
-  controls.append(el('div',{class:'wb-usage-filter-row'},presets,el('label',{class:'wb-field'},el('span',{},'模型筛选'),select)),dateForm,
-    el('p',{class:'wb-note wb-range-exact'},`实际统计：${time(data.start,zone)} — ${time(data.end,zone)} · ${zone}`),feedback);
+  controls.append(
+    el('div',{class:'wb-usage-filter-row'},presets,el('label',{class:'wb-field'},el('span',{},'模型筛选'),select)),
+    el('div',{class:'wb-usage-dates-row'},dateForm,el('p',{class:'wb-note wb-range-exact'},`实际统计：${time(data.start,zone)} — ${time(data.end,zone)} · ${zone}`)),
+    feedback);
   if(range==='all')controls.append(el('p',{class:'wb-note'},a.count?'全部已存盘用量，从最早一条记录至当前时间。':'暂无用量记录，日期暂显示当前时间。'));
   page.append(controls);
   const stats=[['调用次数',fmt(a.count),'当前筛选内全部调用'],['总 Token',fmt(a.total),'沿用模型返回的总计'],['输入 Token',fmt(a.input),'按原报表计费口径'],['输出 Token',fmt(a.output),'包含上游报告的思考用量'],['缓存 Token',fmt(a.cached),'上游报告的缓存命中'],['其中思考',fmt(a.reasoning),'输出的子项，不重复相加'],['预估总费用',money(a.cost),'USD · 配置价格估算'],['单次均费',money(a.average_cost),'费用 ÷ 调用次数'],['缓存省下',money(a.cache_saved),'缓存量 × 输入与缓存价差']];
@@ -49,17 +51,25 @@ export async function usageView(read,{filter,render,heading,card,actions,priceSe
   page.append(el('div',{class:'wb-usage-stats'},metricOrder.map(index=>{const [label,value,note]=stats[index];return el('div',{class:'wb-stat'+(index===6?' wb-stat-cost':'')},el('label',{},label),el('strong',{},value),el('small',{},note));})));
   if(data.missing_prices.length)page.append(message('以下模型价格未配置：'+data.missing_prices.join('、')+'。总费用、均费和缓存节省不冒充零值；已配置部分费用为 '+money(a.known_cost)+'。','error'));
   const charts=el('div',{class:'wb-usage-charts'});
-  const trend=card('用量趋势'),distribution=card('模型分布');charts.append(trend,distribution);page.append(charts);
+  const trend=el('section',{class:'wb-card wb-chart-card'}),distribution=el('section',{class:'wb-card wb-chart-card'});charts.append(trend,distribution);page.append(charts);
   function metricControl(draw){const row=el('div',{class:'wb-metric-switch',role:'group','aria-label':'图表指标'});for(const [metric,label] of [['total','Token'],['cost','费用']]){const btn=button(label,()=>{for(const b of row.children)b.setAttribute('aria-pressed',String(b===btn));draw(metric);});btn.setAttribute('aria-pressed',String(metric==='total'));row.append(btn);}return row;}
-  const trendBody=el('div');trend.append(metricControl(drawTrend),trendBody);
+  const trendBody=el('div');trend.append(el('div',{class:'wb-chart-head'},el('h3',{},'用量趋势'),metricControl(drawTrend)),trendBody);
   function drawTrend(metric){
     trendBody.replaceChildren();if(!data.days.length){trendBody.append(empty('还没有用量记录','调整筛选或开始对话后再查看。'));return;}
     const max=Math.max(1,...data.days.map(d=>d[metric]||0));
     const chart=el('div',{class:'wb-usage-bars',role:'img','aria-label':`${data.bucket==='month'?'每月':'每日'}${metric==='cost'?'费用':'Token'}趋势，具体数值见下方时间汇总`});
-    for(const d of data.days){const col=el('div',{class:'wb-usage-bar-col',title:`${d.day} · ${metric==='cost'?money(d.cost):fmt(d.total)} · ${fmt(d.count)} 次调用`}),bar=el('div',{class:'wb-usage-bar'+(d[metric]==null?' unpriced':'')});bar.style.height=(d[metric]==null?2:Math.max(1,d[metric]/max*100))+'%';col.append(bar,el('small',{},data.days.length<=15?d.day.slice(5)||d.day:''));chart.append(col);}
+    const totalDays=data.days.length,step=totalDays<=15?1:Math.ceil(totalDays/8);
+    data.days.forEach((d,idx)=>{
+      const col=el('div',{class:'wb-usage-bar-col',title:`${d.day} · ${metric==='cost'?money(d.cost):fmt(d.total)} · ${fmt(d.count)} 次调用`});
+      const bar=el('div',{class:'wb-usage-bar'+(d[metric]==null?' unpriced':'')});
+      bar.style.height=(d[metric]==null?2:Math.max(1,d[metric]/max*100))+'%';
+      const showLabel=idx===0||idx===totalDays-1||idx%step===0;
+      col.append(bar,el('small',{},showLabel?(d.day.slice(5)||d.day):''));
+      chart.append(col);
+    });
     trendBody.append(chart,el('p',{class:'wb-note'},`${data.bucket==='month'?'按月汇总（跨度超过一年）':'按日汇总'} · ${data.days[0].day} — ${data.days.at(-1).day} · 仅绘制有调用的日期`));
   }
-  const distributionBody=el('div',{class:'wb-distribution'});distribution.append(metricControl(drawDistribution),distributionBody);
+  const distributionBody=el('div',{class:'wb-distribution'});distribution.append(el('div',{class:'wb-chart-head'},el('h3',{},'模型分布'),metricControl(drawDistribution)),distributionBody);
   function drawDistribution(metric){
     const rows=data.per_model.slice().sort((a,b)=>(b[metric]??-1)-(a[metric]??-1));const total=rows.reduce((sum,m)=>sum+(m[metric]||0),0);
     distributionBody.replaceChildren();if(!rows.length){distributionBody.append(empty('暂无模型用量','当前筛选没有调用。'));return;}
@@ -80,7 +90,7 @@ export async function usageView(read,{filter,render,heading,card,actions,priceSe
   const calls=card('最近调用明细');const row=r=>[time(r.ts,zone),el('div',{},r.model,r.display_model!==r.model?el('small',{},'合并为 '+r.display_model):null),fmt(r.input??r.input_tokens),fmt(r.output??r.output_tokens),fmt(r.cached??r.cached_tokens),fmt(r.reasoning??r.reasoning_tokens),fmt(r.total??r.total_tokens),money(r.cost)];
   const callTable=scrollTable(['时间','原始模型','输入','输出','缓存','思考','总计','费用'],data.records.map(row),'调用明细（可横向滚动）'),status=el('p',{class:'wb-note',role:'status'});
   calls.append(callTable,status);page.append(calls);let cursor=data.next_records_cursor,loaded=data.records.length;
-  const more=button('加载更早的调用明细',async()=>{more.disabled=true;more.textContent='正在读取…';failure.replaceChildren();const controller=new AbortController();const abort=()=>{if(document.hidden||location.hash.replace(/^#\/?/,'')!=='usage')controller.abort();};document.addEventListener('visibilitychange',abort);window.addEventListener('hashchange',abort);
+  const more=button('加载更早的调用明细',async()=>{more.disabled=true;more.textContent='正在读取…';failure.replaceChildren();const controller=new AbortController();const abort=()=>{if(document.hidden||!calls.isConnected||state.panel!=='usage')controller.abort();};document.addEventListener('visibilitychange',abort);window.addEventListener('hashchange',abort);
     try{const next=await wb('usage/records'+query({start:data.start,end:data.end,model,before:cursor}),{signal:controller.signal});if(!calls.isConnected)return;for(const r of next.items)callTable.querySelector('tbody').append(el('tr',{},row(r).map(value=>el('td',{},value))));loaded+=next.items.length;cursor=next.next_cursor;updateCalls();}
     catch(e){if(e.name!=='AbortError')failure.replaceChildren(message('明细加载失败：'+e.message));}
     finally{document.removeEventListener('visibilitychange',abort);window.removeEventListener('hashchange',abort);more.disabled=false;more.textContent='加载更早的调用明细';}

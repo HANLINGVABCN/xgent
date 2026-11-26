@@ -57,7 +57,7 @@ def validate_logo_source(source, mode):
 
 def validate_branding(value):
     if not isinstance(value, dict) or type(value.get('version', 1)) is not int or value.get('version', 1) != 1:
-        raise ValueError('品牌配置格式无效。')
+        raise ValueError('名称配置格式无效。')
     name = value.get('name', 'XGent')
     if not isinstance(name, str) or not name.strip() or len(name.strip()) > 80 or re.search(r'[\x00-\x1f\x7f]', name):
         raise ValueError('系统名称需为 1–80 个可见字符。')

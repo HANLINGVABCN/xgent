@@ -1,4 +1,4 @@
-import {el,button,field,wb,query,message,empty,tag} from './components.js';
+import {el,button,field,wb,query,message,empty,tag,stamp} from './components.js';
 
 const tick=String.fromCharCode(96);
 export function splitSkillText(text){
@@ -42,14 +42,23 @@ export async function knowledgePage(page,data,kind,ctx){
   states.value=ctx.filter('skillState')||'';
   const sources=el('select',{'aria-label':'技能来源筛选'},el('option',{value:''},'全部来源'),el('option',{value:'public'},'公共技能'),el('option',{value:'private'},'私有技能'));
   sources.value=ctx.filter('source')||'';
-  const sort=el('select',{'aria-label':noun+'排序'},el('option',{value:'name'},'按名称排序'),el('option',{value:'source'},skillMode?'按来源排序':'按路径排序'));sort.value=ctx.filter(skillMode?'skillSort':'memorySort')||'name';
+  const sortOptions=skillMode?[{value:'name',label:'按名称排序'},{value:'source',label:'按来源排序'}]
+    :[{value:'time_desc',label:'按时间（从新到旧）'},{value:'time_asc',label:'按时间（从旧到新）'},{value:'name',label:'按名称排序'},{value:'source',label:'按路径排序'}];
+  const sort=el('select',{'aria-label':noun+'排序'},sortOptions.map(o=>el('option',{value:o.value},o.label)));
+  const defaultSort=skillMode?'name':'time_desc',savedSort=ctx.filter(skillMode?'skillSort':'memorySort');
+  sort.value=sortOptions.some(o=>o.value===savedSort)?savedSort:defaultSort;
   const counts=el('span',{class:'wb-note',role:'status'}),feedback=el('div',{'aria-live':'polite'}),grid=el('div',{class:'wb-grid wb-skill-grid'}),cards=[];
   const noMatch=empty('没有匹配的'+noun,'换一个关键词或筛选条件试试。',button('清除筛选',()=>{search.value='';states.value='';sources.value='';applyFilters();}));
   function applyFilters(save=true){
     if(save)ctx.localFilters(skillMode?{q:search.value,skillState:states.value,source:sources.value}:{memoryQuery:search.value});
     const q=search.value.trim().toLocaleLowerCase();let visible=0;
     for(const [item,card] of cards){card.hidden=!((!q||[item.name,item.path,item.summary,item.preview].join(' ').toLocaleLowerCase().includes(q))&&(!skillMode||(!states.value||states.value===item.state)&&(!sources.value||sources.value===item.source)));if(!card.hidden)visible++;}
-    const ordered=cards.slice().sort(([a],[b])=>String(sort.value==='source'?(a.source||a.path):a.name).localeCompare(String(sort.value==='source'?(b.source||b.path):b.name),'zh-CN'));for(const [,card] of ordered)grid.append(card);
+    const ordered=cards.slice().sort(([a],[b])=>{
+      if(sort.value==='time_desc')return (Number(b.updated_at)||0)-(Number(a.updated_at)||0)||String(a.name).localeCompare(String(b.name),'zh-CN');
+      if(sort.value==='time_asc')return (Number(a.updated_at)||0)-(Number(b.updated_at)||0)||String(a.name).localeCompare(String(b.name),'zh-CN');
+      return String(sort.value==='source'?(a.source||a.path):a.name).localeCompare(String(sort.value==='source'?(b.source||b.path):b.name),'zh-CN');
+    });
+    for(const [,card] of ordered)grid.append(card);
     noMatch.hidden=visible>0;counts.textContent=visible+' / '+items.length+' 个'+noun+(skillMode?' · 已启用 '+items.filter(item=>item.state==='enabled').length:' · 所有对话共享');
   }
   search.oninput=()=>applyFilters();states.onchange=()=>applyFilters();sources.onchange=()=>applyFilters();sort.onchange=()=>{ctx.localFilters({[skillMode?'skillSort':'memorySort']:sort.value});applyFilters();};
@@ -63,8 +72,8 @@ export async function knowledgePage(page,data,kind,ctx){
     }catch(error){feedback.replaceChildren(message('新建失败：'+error.message));}
     finally{create.disabled=false;}
   },'primary');
-  page.append(ctx.toolbar(search,...(skillMode?[states,sources]:[]),sort,button('清除筛选',()=>{search.value='';states.value='';sources.value='';applyFilters();}),create),counts,
-    el('p',{class:'wb-note'},skillMode?'新建技能立即保存为空白私有 .md 文件，默认关闭。简介用于技能索引，正文可留空；文件名可在卡片上直接修改。':'手工记忆与所有对话共享，保存后在后续对话中读取；它不是聊天历史或压缩摘要。'),feedback,grid,noMatch);
+  page.append(ctx.toolbar(search,...(skillMode?[states,sources]:[]),sort,button('清除筛选',()=>{search.value='';states.value='';sources.value='';applyFilters();}),create),
+    el('div',{class:'wb-memory-meta-row'},counts,el('span',{class:'wb-note'},skillMode?'新建技能保存为私有 .md 文件，默认关闭。':'与所有对话共享，保存后在后续对话中读取。')),feedback,grid,noMatch);
   for(const item of items){
     const card=el('section',{class:'wb-card wb-skill-card knowledge-card',[skillMode?'data-skill-path':'data-memory-path']:item.path});
     const name=el('h3',{},item.name),badge=el('span'),result=el('div',{'aria-live':'polite'}),pathText=el('p',{class:'wb-skill-path',title:item.path},item.path);
@@ -101,7 +110,8 @@ export async function knowledgePage(page,data,kind,ctx){
         finally{choices.removeAttribute('aria-busy');controls.forEach(([,b])=>b.disabled=false);}
       });controls.push([value,control]);choices.append(control);
     }
-    const updateCard=updated=>{Object.assign(item,updated);name.textContent=item.name;pathText.textContent=pathText.title=item.path;card.dataset[skillMode?'skillPath':'memoryPath']=item.path;rename.setAttribute('aria-label','重命名'+noun+' '+item.name);preview.textContent=item.summary||item.preview||(skillMode?'空白技能，点击管理填写简介与正文。':'空白记忆，点击查看 / 修改填写内容。');paint();applyFilters(false);};
+    const footerNote=el('span',{class:'wb-note'},skillMode?(item.source==='private'?'私有技能':'公共技能'):(item.updated_at?stamp(item.updated_at):'共享记忆'));
+    const updateCard=updated=>{Object.assign(item,updated);name.textContent=item.name;pathText.textContent=pathText.title=item.path;card.dataset[skillMode?'skillPath':'memoryPath']=item.path;rename.setAttribute('aria-label','重命名'+noun+' '+item.name);preview.textContent=item.summary||item.preview||(skillMode?'空白技能，点击管理填写简介与正文。':'空白记忆，点击查看 / 修改填写内容。');if(!skillMode)footerNote.textContent=item.updated_at?stamp(item.updated_at):'共享记忆';paint();applyFilters(false);};
     card._updateKnowledge=updateCard;
     const manage=button(skillMode?'管理':'查看 / 修改',()=>documentEditor(item,kind,ctx,{onSaved:updateCard}));
     const remove=button('删除',()=>ctx.confirmAction('删除'+noun,'永久删除「'+item.filename+'」？'+(skillMode&&item.source==='public'?'公共技能可能随代码更新恢复；新建的私有技能不受代码更新影响。':'此操作不可撤销。'),async()=>{
@@ -111,7 +121,7 @@ export async function knowledgePage(page,data,kind,ctx){
       feedback.replaceChildren(message(response.warning||noun+'已删除',response.warning?'error':'success'));
     },null,()=>{ctx.state.dirty=!!page.querySelector('.knowledge-rename-area:not([hidden])');}), 'danger');remove.disabled=!!item.readonly;
     card.append(el('div',{class:'wb-skill-heading'},name,rename,badge),pathText,renameArea,preview,...(skillMode?[choices]:[]),result,
-      el('div',{class:'wb-card-footer'},el('span',{class:'wb-note'},skillMode?(item.source==='private'?'私有技能':'公共技能'):'共享记忆'),el('div',{class:'wb-actions'},manage,remove)));
+      el('div',{class:'wb-card-footer'},footerNote,el('div',{class:'wb-actions'},manage,remove)));
     paint();cards.push([item,card]);grid.append(card);
   }
   applyFilters(false);

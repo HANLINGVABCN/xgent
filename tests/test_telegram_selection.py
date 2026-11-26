@@ -93,8 +93,13 @@ class TelegramSelectionTests(unittest.IsolatedAsyncioTestCase):
                     self.assertFalse(current_scope().telegram_delivery)
             with interaction('task', 'notification'):
                 async with self.manager.operation(b, fresh=True):
+                    self.assertFalse(current_scope().telegram_delivery)
+                    self.assertTrue(Op(OP_SEND, payload={'text': 'web task muted'}).muted)
+                async with self.manager.operation(a, fresh=True):
                     self.assertTrue(current_scope().telegram_delivery)
-                    self.assertTrue((await render_telegram_text('task done')).startswith('🗂 B'))
+                    await self.manager.manage('switch', b, selector='telegram')
+                    self.assertTrue((await render_telegram_text('task done')).startswith('🗂 '))
+                    await self.manager.manage('switch', a, selector='telegram')
 
     async def test_legacy_switch_notice_is_typed_once_before_replay(self):
         from xgent_app.message_migrations import migrate_envelope

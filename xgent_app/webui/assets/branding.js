@@ -128,7 +128,7 @@ export function cancelBrandingPreview(){preview=null;applyBranding();}
 export async function saveBranding(value) {
   sourceKind(brandingSource(value));
   const response=await fetch('/api/config',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},body:JSON.stringify({key:'web_branding',value})});
-  const result=await response.json();if(!response.ok)throw new Error(result.error||'品牌设置保存失败');
+  const result=await response.json();if(!response.ok)throw new Error(result.error||'名称设置保存失败');
   if(result.settings?.values?.web_branding)acceptBranding(result.settings);else await refreshBranding(true,result.settings?.branding_revision);preview=null;applyBranding();return {...saved};
 }
 export async function deleteBrandingAvatar(id) {

@@ -376,8 +376,13 @@ import {readHistory,canRetryHistory} from './history-loader.js';
     }
   }
   // Paging, pruning and live-to-durable adoption can change the first visible
-  // reply. Recompute after the DOM batch, without rebuilding message content.
-  new MutationObserver(()=>syncTurnAuthors(log)).observe(log,{childList:true});
+  // reply. Coalesce rapid childList mutations into one microtask pass.
+  let turnAuthorsQueued=false;
+  new MutationObserver(()=>{
+    if(turnAuthorsQueued)return;
+    turnAuthorsQueued=true;
+    queueMicrotask(()=>{turnAuthorsQueued=false;syncTurnAuthors(log);});
+  }).observe(log,{childList:true});
 
   function toast(msg, alert) {
     if (!msg) return;
@@ -931,17 +936,30 @@ import {readHistory,canRetryHistory} from './history-loader.js';
   var lightboxFilename = document.getElementById("lightbox-filename");
   var lightboxDl = document.getElementById("lightbox-dl");
   var lightboxExt = document.getElementById("lightbox-ext");
-  var currentRotate = 0;
+  var lightboxZoomLabel = document.getElementById("lightbox-zoom-label");
+  var currentRotate = 0, currentZoom = 1, lightboxReturnFocus = null;
 
+  function applyLightboxTransform() {
+    lightboxImg.style.transform = currentRotate || currentZoom !== 1
+      ? "rotate(" + currentRotate + "deg) scale(" + currentZoom + ")" : "none";
+    lightboxImg.classList.toggle("zoomed", currentZoom > 1.01);
+    if (lightboxZoomLabel) lightboxZoomLabel.textContent = Math.round(currentZoom * 100) + "%";
+  }
+  function setLightboxZoom(next) {
+    currentZoom = Math.max(0.5, Math.min(4, Math.round(next * 100) / 100));
+    applyLightboxTransform();
+  }
   function openLightbox(url, name, displayUrl=url) {
-    currentRotate = 0;
-    lightboxImg.style.transform = "none";
+    lightboxReturnFocus = document.activeElement;
+    currentRotate = 0; currentZoom = 1;
+    applyLightboxTransform();
     lightboxImg.src = displayUrl;
     lightboxFilename.textContent = name || "图片预览";
     lightboxDl.href = url;
     lightboxDl.download = name || "image.png";
     lightboxExt.href = url;
     lightbox.classList.add("open");
+    document.getElementById("lightbox-close")?.focus({preventScroll: true});
   }
   function previewMedia(url,name,kind){
     if(!url||!(url.startsWith('blob:')||/^\/api\//.test(url)))return;
@@ -971,14 +989,37 @@ import {readHistory,canRetryHistory} from './history-loader.js';
     if(kind==='video'||kind==='audio')media.play().catch(()=>{});
   }
   function closeLightbox() {
+    if (!lightbox.classList.contains("open")) return;
     lightbox.classList.remove("open");
     lightboxImg.src = "";
+    currentRotate = 0; currentZoom = 1;
+    applyLightboxTransform();
+    lightboxReturnFocus?.focus?.({preventScroll: true});
+    lightboxReturnFocus = null;
   }
   document.getElementById("lightbox-close").addEventListener("click", closeLightbox);
   document.getElementById("lightbox-rotate").addEventListener("click", function () {
     currentRotate = (currentRotate + 90) % 360;
-    lightboxImg.style.transform = "rotate(" + currentRotate + "deg)";
+    applyLightboxTransform();
   });
+  document.getElementById("lightbox-zoom-in")?.addEventListener("click", function () { setLightboxZoom(currentZoom + 0.25); });
+  document.getElementById("lightbox-zoom-out")?.addEventListener("click", function () { setLightboxZoom(currentZoom - 0.25); });
+  lightboxImg.addEventListener("click", function (e) {
+    e.stopPropagation();
+    setLightboxZoom(currentZoom > 1.05 ? 1 : 2);
+  });
+  lightbox.addEventListener("wheel", function (e) {
+    if (!lightbox.classList.contains("open")) return;
+    e.preventDefault();
+    setLightboxZoom(currentZoom + (e.deltaY < 0 ? 0.2 : -0.2));
+  }, {passive: false});
+  document.addEventListener("keydown", function (e) {
+    if (!lightbox.classList.contains("open")) return;
+    if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); closeLightbox(); }
+    else if (e.key === "+" || e.key === "=") { e.preventDefault(); setLightboxZoom(currentZoom + 0.25); }
+    else if (e.key === "-") { e.preventDefault(); setLightboxZoom(currentZoom - 0.25); }
+    else if (e.key === "0") { e.preventDefault(); setLightboxZoom(1); }
+  }, true);
   lightbox.addEventListener("click", function (e) {
     if (e.target === lightbox || e.target.classList.contains("lightbox-img-wrap")) closeLightbox();
   });
@@ -1521,7 +1562,24 @@ import {readHistory,canRetryHistory} from './history-loader.js';
     if (entry && entry.rawText !== undefined && entry.role === newRole) {
       if(entry.displayKey!==displayKey || (!frame.web_display &&
           (entry.rawText!==frame.text || entry.parseMode!==frame.parse_mode))){
-        repaintBubble(entry,renderBubbleBody(newRole, frame.text, frame.parse_mode, frame.web_display));
+        const streamEdit = frame.type === 'edit' && frame.record_id == null && !frame.reply_complete;
+        if (streamEdit && typeof requestAnimationFrame === 'function') {
+          entry._pendingPaint = {role: newRole, text: frame.text, parseMode: frame.parse_mode, webDisplay: frame.web_display};
+          if (!entry._paintRaf) {
+            entry._paintRaf = requestAnimationFrame(() => {
+              entry._paintRaf = 0;
+              const pending = entry._pendingPaint;
+              entry._pendingPaint = null;
+              if (pending && entry.row.isConnected) {
+                repaintBubble(entry, renderBubbleBody(pending.role, pending.text, pending.parseMode, pending.webDisplay));
+              }
+            });
+          }
+        } else {
+          if (entry._paintRaf) { cancelAnimationFrame(entry._paintRaf); entry._paintRaf = 0; }
+          entry._pendingPaint = null;
+          repaintBubble(entry,renderBubbleBody(newRole, frame.text, frame.parse_mode, frame.web_display));
+        }
       }
     } else {
       var next = entry && entry.row.nextSibling;
@@ -3837,7 +3895,7 @@ import {readHistory,canRetryHistory} from './history-loader.js';
     document.getElementById('wb-chat').classList.toggle('history-top',log.scrollTop<8&&!!historyCursor);
     if (isNearBottom()) hideScrollBtn(); else showScrollBtn();
     scheduleHistoryPrefetch();
-  });
+  }, {passive: true});
   function noteHistoryIntent(direction){
     if(!direction)return;
     historyInteraction++;historyDirection=Math.sign(direction);scheduleHistoryPrefetch();

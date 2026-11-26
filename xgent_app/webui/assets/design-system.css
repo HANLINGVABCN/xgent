@@ -39,9 +39,9 @@
   --ease: cubic-bezier(.2, .7, .2, 1);
   --spring: cubic-bezier(.22, 1, .36, 1);
   --t: 160ms var(--ease);
-  --shadow-1: 0 1px 2px #1e332b06, 0 3px 12px #1e332b04;
-  --shadow-2: 0 5px 24px #1e332b0b, 0 1px 4px #1e332b08;
-  --shadow-float: 0 14px 48px #183c251c, 0 2px 8px #183c2510;
+  --shadow-1: 0 1px 2px #0f172a08, 0 2px 8px #0f172a05;
+  --shadow-2: 0 4px 18px #0f172a0d, 0 1px 3px #0f172a08;
+  --shadow-float: 0 14px 40px #0f172a1c, 0 2px 8px #0f172a10;
   /* Compatibility names let each existing feature consume one token source. */
   --wb-bg: var(--bg);
   --wb-panel: var(--surface);
