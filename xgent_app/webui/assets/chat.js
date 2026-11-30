@@ -336,17 +336,19 @@ import {readHistory,canRetryHistory} from './history-loader.js';
     entry.aiMeta.textContent = provider&&model?provider+' / '+model:provider||model;
     entry.aiMeta.hidden=!entry.aiMeta.textContent;
     entry.aiMeta.title=entry.aiMeta.textContent?'模型：'+entry.aiMeta.textContent:'';
+    var modelKey=(provider||model)?(provider+'|'+model):'';
+    if(modelKey)entry.row.dataset.aiModelKey=modelKey;
   }
 
   function syncTurnAuthors(root){
     if(!root)return;
     const relationships=new Map(Array.from(root.children,row=>[row,new Set()]));
-    let seenReply=false,turnId=null,runId=null,groupId=null,conversationId=null,previous=null;
+    let seenReply=false,turnId=null,runId=null,groupId=null,lastModelKey=null,conversationId=null,previous=null;
     for(const row of root.children){
       if(!row.classList.contains('msg-row')||row.classList.contains('presentation-hidden')||row.classList.contains('command-result-attached'))continue;
       const cid=row.dataset.presentationConversationId||null,id=row.dataset.turnId||null,run=row.dataset.runId||null;
-      const group=row.dataset.replyGroupId||null;
-      if(cid&&conversationId&&cid!==conversationId){seenReply=false;turnId=null;runId=null;groupId=null;previous=null;}
+      const group=row.dataset.replyGroupId||null,modelKey=row.dataset.aiModelKey||null;
+      if(cid&&conversationId&&cid!==conversationId){seenReply=false;turnId=null;runId=null;groupId=null;lastModelKey=null;previous=null;}
       const sameTurn=!!id&&id===turnId,sameRun=!!run&&run===runId,sameGroup=!!group&&group===groupId;
       const changed=!sameTurn&&!sameRun&&!sameGroup&&((id&&turnId&&id!==turnId)||(run&&runId&&run!==runId)||(group&&groupId&&group!==groupId));
       if(changed)previous=null;
@@ -354,13 +356,16 @@ import {readHistory,canRetryHistory} from './history-loader.js';
       if(row.classList.contains('user')){
         // A queued message or form answer can belong to the same logical turn.
         // Old records without turn IDs fall back to user-message boundaries.
-        if(!sameTurn&&!sameRun&&!sameGroup){seenReply=false;groupId=null;}
+        if(!sameTurn&&!sameRun&&!sameGroup){seenReply=false;groupId=null;lastModelKey=null;}
         turnId=id;runId=run;if(group)groupId=group;
       }else if(row.classList.contains('ai')||row.classList.contains('model-error')){
-        if(changed){seenReply=false;turnId=null;runId=null;groupId=null;}
+        const groupChanged=!!(group&&groupId&&group!==groupId);
+        const modelChanged=!sameGroup&&!sameRun&&!!(modelKey&&lastModelKey&&modelKey!==lastModelKey);
+        if(changed||groupChanged||modelChanged){seenReply=false;turnId=null;runId=null;groupId=null;lastModelKey=null;}
         if(id)turnId=id;
         if(run)runId=run;
         if(group)groupId=group;
+        if(modelKey&&row._chatEntry?.messageType!=='media_reply')lastModelKey=modelKey;
         row.classList.toggle('turn-continuation',seenReply);
         seenReply=true;
       }
@@ -1764,28 +1769,42 @@ import {readHistory,canRetryHistory} from './history-loader.js';
     }
   }
 
+  let pendingActionReconcile=false;
   function reconcileUnboundUserMessages(){
     if(loggedOut||!selectedConversationId)return;
     const rows=Array.from(log.querySelectorAll('.msg-row.user')).filter(row=>!row.dataset.recordId||!row._chatEntry?.conversationActions);
     const errorRows=Array.from(log.querySelectorAll('.msg-row.sys[data-record-id]')).filter(row=>row._chatEntry?.messageType==='runtime_error'&&!row._chatEntry?.conversationActions);
-    const assistantTail=Array.from(log.querySelectorAll('.msg-row.ai[data-record-id], .msg-row.sys[data-record-id]'))
-      .filter(row=>row.classList.contains('ai')||row._chatEntry?.messageType==='runtime_error').slice(-1);
+    const assistantRows=Array.from(log.querySelectorAll('.msg-row.ai, .msg-row.sys'))
+      .filter(row=>row.classList.contains('ai')||row._chatEntry?.messageType==='runtime_error');
+    const assistantTail=assistantRows.slice(-1);
+    const unboundAssistant=assistantTail.some(row=>!row.dataset.recordId);
     if(!rows.length&&!errorRows.length&&!assistantTail.length)return;
     const cid=selectedConversationId,generation=historyGen;
     const ids=Array.from(new Set([...rows,...errorRows,...assistantTail].map(row=>row.dataset.recordId).filter(Boolean)));
     const paths=[];
-    if(rows.some(row=>!row.dataset.recordId))paths.push('/api/workbench/history?limit=50');
+    if(rows.some(row=>!row.dataset.recordId)||unboundAssistant)paths.push('/api/workbench/history?limit=50');
     for(let index=0;index<ids.length;index+=100)paths.push('/api/workbench/history?presentation_ids='+ids.slice(index,index+100).join(','));
     Promise.all(paths.map(path=>api(path+'&conversation_id='+encodeURIComponent(cid)))).then(results=>{
       if(cid!==selectedConversationId||generation!==historyGen)return;
-      for(const data of results)for(const message of data.messages||[]){
-        const existing=byMessageId['history:'+(message.record_id??message.id)];
-        if(existing){
-          if(message.turn_id)existing.row.dataset.turnId=String(message.turn_id);
-          setConversationActions(existing,message);
+      let stillRunning=false,appliedTailAction=false;
+      for(const data of results){
+        if(data.running)stillRunning=true;
+        for(const message of data.messages||[]){
+          const existing=byMessageId['history:'+(message.record_id??message.id)];
+          if(existing){
+            if(message.turn_id)existing.row.dataset.turnId=String(message.turn_id);
+            if(message.reply_group_id)existing.row.dataset.replyGroupId=String(message.reply_group_id);
+            if(message.ai_generation)applyAiGeneration(existing,message.timestamp,message.ai_generation);
+            if(message.conversation_actions){
+              setConversationActions(existing,message);
+              if(message.conversation_actions.retry)appliedTailAction=true;
+            }
+          }
+          else if(message.role==='user'||unboundAssistant&&(message.role==='assistant'||message.msg_type==='runtime_error'))putHistoryFrame(message,streamEpoch);
         }
-        else if(message.role==='user')putHistoryFrame(message,streamEpoch);
       }
+      if(!stillRunning&&(appliedTailAction||!assistantTail.length))pendingActionReconcile=false;
+      syncTurnAuthors(log);
     }).catch(function(){});
   }
 
@@ -2010,8 +2029,14 @@ import {readHistory,canRetryHistory} from './history-loader.js';
     if(frame.type==='conversation_deleted'){window.dispatchEvent(new CustomEvent('xgent-conversation-deleted',{detail:frame}));window.XGentConversations?.refresh();return;}
     if(frame.interaction_id&&['callback_done','turn_error'].includes(frame.type))finishCardRequest(frame.interaction_id);
     if(frame.type === 'conversation_state') {
+      var wasBusy=conversationBusy,prevRun=currentRun();
       window.XGentConversations?.accept(frame);
-      setBusy(!!currentRun());
+      var nowRun=currentRun();
+      setBusy(!!nowRun);
+      if(!nowRun&&(wasBusy||prevRun||pendingActionReconcile)){
+        pendingActionReconcile=false;
+        reconcileUnboundUserMessages();
+      }
       return;
     }
     if(frame.type === 'turn_rejected') {
@@ -2127,9 +2152,11 @@ import {readHistory,canRetryHistory} from './history-loader.js';
       Promise.resolve(refreshed).then(()=>finishCardScroll(frame)).catch(()=>finishCardRequest(frame.interaction_id));
     } else if (frame.type === "generation_end") {
       setBusy(false);hideTyping();
+      pendingActionReconcile=true;
       reconcileUnboundUserMessages();
     } else if (frame.type === "turn_end" || frame.type === "turn_error") {
       setBusy(false);
+      pendingActionReconcile=true;
       reconcileUnboundUserMessages();
       var error = frame.type === "turn_error" ? (frame.text || "处理失败") : null;
       var queuedTurn = uploadQueue;
@@ -2144,9 +2171,11 @@ import {readHistory,canRetryHistory} from './history-loader.js';
       reconcileAfterTurn = false;
       if (error && !queuedTurn) completed.then(function () {
         var text = error.indexOf('⚠️ ') === 0 ? error : '⚠️ ' + error;
-        if (frame.record_id != null) putTextFrame('sys', {type:'message', record_id:frame.record_id,
-          text:text, msg_type:'runtime_error', parse_mode:null});
-        else makeBubble('sys', text);
+        if (frame.record_id != null) {
+          putTextFrame('sys', {type:'message', record_id:frame.record_id,
+            text:text, msg_type:'runtime_error', parse_mode:null});
+          reconcileUnboundUserMessages();
+        } else makeBubble('sys', text);
       });
     } else if (frame.type === "compression_state") {
       setBusy(!!frame.busy);

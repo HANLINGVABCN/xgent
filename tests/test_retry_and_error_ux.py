@@ -169,6 +169,13 @@ async def main():
             assert 'conversation_actions' not in by_id[2], by_id[2]
             assert by_id[5].get('conversation_actions') == {'branch_mode': 'assistant', 'retry': True}, by_id[5]
 
+            # presentation_ids incremental query must also attach conversation_actions
+            # (otherwise the retry button never appears until a full page reload).
+            inc = await wb.handle('GET', 'history', {'conversation_id': cid, 'presentation_ids': '5'})
+            inc_by_id = {m['id']: m for m in inc['messages']}
+            assert inc_by_id[5].get('conversation_actions') == {'branch_mode': 'assistant', 'retry': True}, inc_by_id[5]
+            assert inc.get('running') is None, inc
+
             service = ConversationBranchService(db, code_root=root, storage_root=storage)
             try:
                 await service.branch_preview(cid, 2, 'assistant')
@@ -189,16 +196,37 @@ async def main():
             assert prepared['record_id'] == 5
             assert prepared['resume_turn_id'] == 'turn_1'
 
-            conn = await db._get_conn()
-            cur = await conn.execute(
-                "SELECT id, withdrawn FROM global_messages WHERE session_id=? ORDER BY id",
-                (cid,),
-            )
-            states = {int(r['id']): int(r['withdrawn']) for r in await cur.fetchall()}
-            await cur.close()
-            assert states == {1: 0, 2: 0, 3: 0, 4: 0, 5: 1}, states
-
+            # Simulate hidden token_usage and Web config audit rows (e.g. model switches)
+            # plus multiple retries; withdraw_preview must count only visible chat messages.
+            async with db._transaction() as conn:
+                await conn.execute(
+                    "INSERT INTO global_messages(chat_id,user_id,msg_type,role,content,timestamp,session_id,metadata,turn_id,withdrawn) "
+                    "VALUES(1,0,'token_usage','assistant','↑ 100 ↓ 50',6,?,?, 'turn_1', 0)",
+                    (cid, json.dumps({'usage': {'total_tokens': 150}})),
+                )
+                await conn.execute(
+                    "INSERT INTO global_messages(chat_id,user_id,msg_type,role,content,timestamp,session_id,metadata,turn_id,withdrawn) "
+                    "VALUES(1,0,'system_op','system','[Web] 修改配置 chat_model',7,?,?, NULL, 0)",
+                    (cid, json.dumps({'ui_audit': True, 'key': 'chat_model'})),
+                )
+                cur = await conn.execute(
+                    "INSERT INTO global_messages(chat_id,user_id,msg_type,role,content,timestamp,session_id,metadata,turn_id,withdrawn) "
+                    "VALUES(1,0,'ai_reply','assistant','重试后的回答',8,?,NULL,'turn_1',0)",
+                    (cid,),
+                )
+                retry_ai_id = cur.lastrowid
+                await conn.execute(
+                    "INSERT INTO global_messages(chat_id,user_id,msg_type,role,content,timestamp,session_id,metadata,turn_id,withdrawn) "
+                    "VALUES(1,0,'token_usage','assistant','↑ 120 ↓ 60',9,?,?, 'turn_1', 0)",
+                    (cid, json.dumps({'usage': {'total_tokens': 180}})),
+                )
+            # Retry again: withdraws ai_reply(retry_ai_id) + its token_usage
+            prepared2 = await service.prepare_retry_last_reply(cid, retry_ai_id)
+            assert prepared2['record_id'] == retry_ai_id
+            # Visible non-withdrawn messages remaining: user_text(1) and ai_reply(2) -> count == 2
+            # (agent_result(3), agent_status(4), token_usage(6), system_op(7) are hidden, and 5/8/9 are withdrawn)
             w_preview = await service.withdraw_preview(cid, 1)
+            assert w_preview['message_count'] == 2, w_preview
             await wb.handle('POST', 'conversations/withdraw', {
                 'conversation_id': cid,
                 'record_id': 1,

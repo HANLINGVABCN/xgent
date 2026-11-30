@@ -693,7 +693,7 @@ async def finish_turn(db, scope, turn_id: str, code_root: str | Path | None = No
     conn = await db._get_conn()
     cursor = await conn.execute(
         '''SELECT
-            EXISTS(SELECT 1 FROM global_messages WHERE turn_id=?) AS has_messages,
+            EXISTS(SELECT 1 FROM global_messages WHERE turn_id=? AND withdrawn=0) AS has_messages,
             EXISTS(SELECT 1 FROM turn_operations WHERE turn_id=?) AS has_operations''',
         (turn_id, turn_id),
     )
@@ -710,7 +710,7 @@ async def finish_turn(db, scope, turn_id: str, code_root: str | Path | None = No
     async with db._transaction() as write:
         cursor = await write.execute(
             "SELECT MIN(id) first_id,MAX(CASE WHEN msg_type IN ('ai_reply','runtime_error') THEN id END) final_id "
-            "FROM global_messages WHERE turn_id=?", (turn_id,))
+            "FROM global_messages WHERE turn_id=? AND withdrawn=0", (turn_id,))
         row = await cursor.fetchone()
         await cursor.close()
         await write.execute('''UPDATE conversation_turns SET status=?,finished_at=?,
@@ -1362,12 +1362,15 @@ class ConversationBranchService:
         warnings = withdraw_warnings(effects, kinds)
         placeholders = ','.join('?' for _ in ids)
         cursor = await conn.execute(
-            'SELECT COUNT(*) n FROM global_messages WHERE session_id=? AND withdrawn=0 AND (id>=?'
+            'SELECT id,msg_type,metadata FROM global_messages WHERE session_id=? AND withdrawn=0 AND (id>=?'
             + (f' OR turn_id IN ({placeholders}))' if ids else ')'),
             (conversation_id, record_id, *ids),
         )
-        count = int((await cursor.fetchone())['n'])
+        rows_to_withdraw = [dict(row) for row in await cursor.fetchall()]
         await cursor.close()
+        count = sum(1 for row in rows_to_withdraw if _counts_as_visible_withdraw_message(row))
+        if count == 0 and rows_to_withdraw:
+            count = len(rows_to_withdraw)
         cursor = await conn.execute(
             'SELECT COALESCE(MAX(id),0) last_id,COUNT(*) n FROM global_messages WHERE session_id=? AND withdrawn=0',
             (conversation_id,))
@@ -1661,6 +1664,34 @@ class ConversationBranchService:
             'telegram_native_message_ids': sorted(native_ids),
             'telegram_logical_message_ids': sorted(logical_ids),
         }
+
+
+_HIDDEN_WITHDRAW_COUNT_TYPES = frozenset({
+    'token_usage', 'agent_cmd', 'agent_status', 'agent_result',
+    'button_click', 'management_input', 'presentation_note',
+})
+
+
+def _counts_as_visible_withdraw_message(row: dict[str, Any]) -> bool:
+    """Count only user-visible chat messages in withdrawal previews.
+
+    Hidden audit rows (e.g. Web config changes), folded token-usage footers,
+    and internal tool-execution rows are still marked withdrawn on confirm,
+    but must not inflate the message count shown to the user.
+    """
+    msg_type = str(row.get('msg_type') or '')
+    if msg_type in _HIDDEN_WITHDRAW_COUNT_TYPES:
+        return False
+    from .ui_history import hide_audit_record
+    if hide_audit_record(row):
+        return False
+    metadata = _metadata(row.get('metadata'))
+    if metadata.get('ui_only') or metadata.get('ui_audit'):
+        return False
+    presentation = metadata.get('presentation')
+    if isinstance(presentation, dict) and presentation.get('kind') in {'token_usage', 'agent_status', 'presentation_note'}:
+        return False
+    return True
 
 
 _EFFECT_WARNINGS = {

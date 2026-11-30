@@ -245,10 +245,11 @@
 .composer-options-caption,.composer-options-empty { margin:5px 10px; color:var(--text-3); font-size:var(--font-caption); line-height:1.6; }
 .composer-options-empty { padding:9px 0; }
 #composer-option-error { margin:6px 6px 0; color:var(--danger); font-size:var(--font-caption); }
-.composer-switch { position:relative; width:30px; height:18px; background:var(--line-2); border-radius:20px; }
-.composer-switch::after { content:''; position:absolute; width:14px; height:14px; left:2px; top:2px; border-radius:50%; background:var(--surface); }
-.composer-agent-option[aria-checked=true] .composer-switch { background:var(--accent); }
-.composer-agent-option[aria-checked=true] .composer-switch::after { left:14px; }
+.composer-setting-switch-row { display:flex; align-items:center; justify-content:space-between; gap:8px; width:100%; }
+.composer-switch { position:relative; flex:0 0 30px; width:30px; height:18px; background:var(--line-2); border-radius:20px; transition:background var(--t); }
+.composer-switch::after { content:''; position:absolute; width:14px; height:14px; left:2px; top:2px; border-radius:50%; background:var(--surface); transition:left var(--t); }
+.composer-agent-option[aria-checked=true] .composer-switch,.composer-setting-button[aria-checked=true] .composer-switch { background:var(--accent); }
+.composer-agent-option[aria-checked=true] .composer-switch::after,.composer-setting-button[aria-checked=true] .composer-switch::after { left:14px; }
 
 #composer-commands { position:absolute; bottom:calc(100% + 9px); left:0; right:0; z-index:31; max-height:min(460px,65dvh); padding:9px; border:1px solid var(--line-2); border-radius:13px; overflow:auto; background:var(--surface); box-shadow:var(--shadow-float); }
 .composer-command-head { display:flex; align-items:center; gap:9px; padding:5px; }

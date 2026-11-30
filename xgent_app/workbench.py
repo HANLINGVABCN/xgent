@@ -416,6 +416,70 @@ class Workbench:
                 'media_model': {'provider': self.ns['get_model_target_provider_name']('media'),
                                 'model': self.ns['UserDataManager'].get('default_media_model', '')}}
 
+    async def _attach_conversation_actions(self, conn, messages):
+        turn_ids = sorted({message.get('turn_id') for message in messages if message.get('turn_id')})
+        turn_info = {}
+        effective_final = {}
+        if turn_ids:
+            placeholders = ','.join('?' for _ in turn_ids)
+            cur = await conn.execute(f'SELECT * FROM conversation_turns WHERE id IN ({placeholders})', turn_ids)
+            turn_info = {row['id']: dict(row) for row in await cur.fetchall()}
+            await cur.close()
+            cur = await conn.execute(
+                f"SELECT turn_id, MAX(id) AS last_id FROM global_messages WHERE turn_id IN ({placeholders}) "
+                "AND withdrawn=0 AND msg_type IN ('ai_reply','runtime_error') GROUP BY turn_id",
+                turn_ids,
+            )
+            latest_by_turn = {row['turn_id']: int(row['last_id']) for row in await cur.fetchall() if row['last_id'] is not None}
+            await cur.close()
+            for tid, turn in turn_info.items():
+                effective_final[tid] = latest_by_turn.get(tid)
+        running_run = (await get_conversations().state()).get('runs', {}).get(current_scope().conversation_id)
+        last_retryable_id = None
+        if not running_run:
+            cur = await conn.execute(
+                "SELECT id, msg_type, metadata FROM global_messages WHERE session_id=? AND withdrawn=0 "
+                "AND msg_type IN ('ai_reply','runtime_error','user_text','user_file','user_photo','command') "
+                "ORDER BY id DESC LIMIT 20",
+                (current_scope().conversation_id,),
+            )
+            tail_rows = await cur.fetchall()
+            await cur.close()
+            for candidate in tail_rows:
+                try:
+                    meta = json.loads(candidate['metadata']) if isinstance(candidate['metadata'], str) else (candidate['metadata'] or {})
+                except (TypeError, ValueError):
+                    meta = {}
+                if isinstance(meta, dict) and (meta.get('ui_only') or meta.get('ui_audit')):
+                    continue
+                if candidate['msg_type'] in {'ai_reply', 'runtime_error'}:
+                    last_retryable_id = int(candidate['id'])
+                break
+        for message in messages:
+            message.pop('conversation_actions', None)
+            turn = turn_info.get(message.get('turn_id'))
+            if not turn:
+                if message.get('role') == 'user' and message.get('msg_type') in {'user_text','user_file','user_photo','command'}:
+                    message['conversation_actions'] = {'branch_mode': 'user', 'withdraw': True}
+                elif message.get('msg_type') in {'ai_reply', 'runtime_error'}:
+                    actions = {'branch_mode': 'assistant'}
+                    if last_retryable_id is not None and message.get('id') == last_retryable_id:
+                        actions['retry'] = True
+                    message['conversation_actions'] = actions
+                continue
+            if turn.get('status') in {'running', 'withdrawn'}:
+                continue
+            if (message.get('role') == 'user' and message.get('msg_type') in {'user_text','user_file','user_photo','command'}
+                    and turn.get('user_record_id') == message.get('id')):
+                message['conversation_actions'] = {'branch_mode': 'user', 'withdraw': True}
+            elif (message.get('msg_type') in {'ai_reply', 'runtime_error'}
+                  and effective_final.get(turn['id']) == message.get('id')):
+                actions = {'branch_mode': 'assistant'}
+                if last_retryable_id is not None and message.get('id') == last_retryable_id:
+                    actions['retry'] = True
+                message['conversation_actions'] = actions
+        return running_run
+
     async def history(self, data):
         if data.get('presentation_ids') is not None:
             # Reproject only already-loaded records; cursors and unrelated DOM stay intact.
@@ -439,9 +503,11 @@ class Workbench:
             link_usage_records(rows)
             messages = [build_history_message(row, self.ns['ArtifactManager'].ROOT_DIR,
                          str(Path(self.ns['AgentExecutor'].WORK_DIR) / 'workspace')) for row in rows]
+            running_run = await self._attach_conversation_actions(conn, messages)
             return {'messages': messages, 'ui_generation': await db.get_attachment_generation(),
                     'conversation_id': current_scope().conversation_id,
-                    'presentation_mode': self.ns['UserDataManager'].get('presentation_mode', 'folded')}
+                    'presentation_mode': self.ns['UserDataManager'].get('presentation_mode', 'folded'),
+                    'running': running_run}
         if data.get('anchor') and not data.get('_anchor_side'):
             # A location is a window, not a cut-off point. Return both sides
             # with independent cursors while keeping the old fields compatible.
@@ -545,67 +611,7 @@ class Workbench:
         found = found[:limit]
         cursor = found[-1]['history_cursor'] if found and more else (_pack(boundary) if more else None)
         if not forward: found.reverse()
-        turn_ids = sorted({message.get('turn_id') for message in found if message.get('turn_id')})
-        turn_info = {}
-        effective_final = {}
-        if turn_ids:
-            placeholders = ','.join('?' for _ in turn_ids)
-            cur = await conn.execute(f'SELECT * FROM conversation_turns WHERE id IN ({placeholders})', turn_ids)
-            turn_info = {row['id']: dict(row) for row in await cur.fetchall()}
-            await cur.close()
-            cur = await conn.execute(
-                f"SELECT turn_id, MAX(id) AS last_id FROM global_messages WHERE turn_id IN ({placeholders}) "
-                "AND withdrawn=0 AND msg_type IN ('ai_reply','runtime_error') GROUP BY turn_id",
-                turn_ids,
-            )
-            latest_by_turn = {row['turn_id']: int(row['last_id']) for row in await cur.fetchall() if row['last_id'] is not None}
-            await cur.close()
-            for tid, turn in turn_info.items():
-                effective_final[tid] = max(turn.get('final_record_id') or 0, latest_by_turn.get(tid, 0)) or None
-        running_run = (await get_conversations().state()).get('runs', {}).get(current_scope().conversation_id)
-        last_retryable_id = None
-        if not running_run:
-            cur = await conn.execute(
-                "SELECT id, msg_type, metadata FROM global_messages WHERE session_id=? AND withdrawn=0 "
-                "AND msg_type IN ('ai_reply','runtime_error','user_text','user_file','user_photo','command') "
-                "ORDER BY id DESC LIMIT 20",
-                (current_scope().conversation_id,),
-            )
-            tail_rows = await cur.fetchall()
-            await cur.close()
-            for candidate in tail_rows:
-                try:
-                    meta = json.loads(candidate['metadata']) if isinstance(candidate['metadata'], str) else (candidate['metadata'] or {})
-                except (TypeError, ValueError):
-                    meta = {}
-                if isinstance(meta, dict) and (meta.get('ui_only') or meta.get('ui_audit')):
-                    continue
-                if candidate['msg_type'] in {'ai_reply', 'runtime_error'}:
-                    last_retryable_id = int(candidate['id'])
-                break
-        for message in found:
-            message.pop('conversation_actions', None)
-            turn = turn_info.get(message.get('turn_id'))
-            if not turn:
-                if message.get('role') == 'user' and message.get('msg_type') in {'user_text','user_file','user_photo','command'}:
-                    message['conversation_actions'] = {'branch_mode': 'user', 'withdraw': True}
-                elif message.get('msg_type') in {'ai_reply', 'runtime_error'}:
-                    actions = {'branch_mode': 'assistant'}
-                    if last_retryable_id is not None and message.get('id') == last_retryable_id:
-                        actions['retry'] = True
-                    message['conversation_actions'] = actions
-                continue
-            if turn.get('status') in {'running', 'withdrawn'}:
-                continue
-            if (message.get('role') == 'user' and message.get('msg_type') in {'user_text','user_file','user_photo','command'}
-                    and turn.get('user_record_id') == message.get('id')):
-                message['conversation_actions'] = {'branch_mode': 'user', 'withdraw': True}
-            elif (message.get('msg_type') in {'ai_reply', 'runtime_error'}
-                  and effective_final.get(turn['id']) == message.get('id')):
-                actions = {'branch_mode': 'assistant'}
-                if last_retryable_id is not None and message.get('id') == last_retryable_id:
-                    actions['retry'] = True
-                message['conversation_actions'] = actions
+        running_run = await self._attach_conversation_actions(conn, found)
         if await db.get_attachment_generation() != generation: return reset
         return {'messages': found, 'next_cursor': cursor,
                 'first_cursor': found[0]['history_cursor'] if found else None,

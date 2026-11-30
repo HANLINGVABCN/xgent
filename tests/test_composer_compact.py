@@ -72,11 +72,17 @@ def test_mobile_generation_panel_switch_and_resize(browser_context,workspace_url
     trigger=page.get_by_role('button',name='生成选项',exact=True);trigger.click()
     switch=page.get_by_role('switch',name='Agent 模式',exact=True);switch.click()
     page.wait_for_function('(old)=>document.getElementById("composer-generation-options").classList.contains("agent-on")===!old',arg=original)
-    assert page.locator('#composer-options-popover').is_hidden()
-    trigger.click()
-    assert page.locator('#composer-options-popover .composer-setting-button').count()==5
+    assert page.locator('#composer-options-popover').is_visible()
+    assert page.locator('#composer-options-popover .composer-setting-button').count()==6
+    retry_switch=page.get_by_role('switch',name='报错自动重试',exact=True)
+    assert retry_switch.is_visible() and retry_switch.get_attribute('aria-checked')=='true'
+    retry_switch.click()
+    page.wait_for_function('document.querySelector("[data-setting=auto_retry_enabled]")?.getAttribute("aria-checked")==="false"')
+    assert page.locator('#composer-options-popover').is_visible()
+    retry_switch.click()
+    page.wait_for_function('document.querySelector("[data-setting=auto_retry_enabled]")?.getAttribute("aria-checked")==="true"')
     page.get_by_role('button',name='回复方式',exact=True).click()
-    assert page.get_by_role('radio',name='前台流式',exact=True).is_visible()
+    assert page.get_by_role('radio',name='流式',exact=True).is_visible()
     assert page.get_by_role('radio',name='后台流式',exact=True).count()==0
     assert page.get_by_role('radio',name='非流式',exact=True).is_visible()
     assert page.get_by_role('switch',name='呈现模式',exact=True).count()==0
@@ -138,7 +144,7 @@ def test_generation_menu_uses_compact_buttons_and_saves_rounds_and_memory(browse
     page.get_by_role('button',name='生成选项',exact=True).click()
     menu=page.locator('.composer-setting-grid')
     metrics=menu.evaluate('''node=>{const buttons=[...node.children];return {width:node.clientWidth,buttons:buttons.map(n=>n.getBoundingClientRect().width),rows:buttons.map(n=>n.getBoundingClientRect().y)};}''')
-    assert len(metrics['buttons'])==5 and all(size<metrics['width']*.6 for size in metrics['buttons'])
+    assert len(metrics['buttons'])==6 and all(size<metrics['width']*.6 for size in metrics['buttons'])
     assert metrics['rows'][0]==metrics['rows'][1]
     assert page.get_by_role('radio').count()==0
     for key,label,value in [('agent_max_iterations','Agent 轮数',17),('global_depth','记忆深度',123)]:
