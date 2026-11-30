@@ -319,6 +319,7 @@ async def form_then_new_over(bot, root):
 
 async def unsupported_mode(bot, root, code):
     async with NativeHarness(bot, root, 'openai_compatible', 'nonstream') as h:
+        bot.UserDataManager.set('auto_retry_enabled', False)
         def respond(request):
             h.requests.append(json.loads(request.content))
             message = 'tools is not supported by this model' if code == 400 else 'rate limit exceeded: original upstream error'
