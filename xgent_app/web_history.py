@@ -470,7 +470,7 @@ def build_history_message(
     if isinstance(record.get('id'), int):
         if role == 'user' and kind in {'user_text', 'user_file', 'user_photo', 'command'}:
             message['conversation_actions'] = {'branch_mode': 'user', 'withdraw': True}
-        elif kind == 'ai_reply':
+        elif kind in {'ai_reply', 'runtime_error'}:
             message['conversation_actions'] = {'branch_mode': 'assistant'}
     raw_metadata = record.get("metadata") or {}
     try:
@@ -480,6 +480,8 @@ def build_history_message(
     except (ValueError, TypeError):
         metadata = {}
         message["media_error"] = "\u5386\u53f2\u9644\u4ef6\u5143\u6570\u636e\u635f\u574f"
+    if metadata.get('ui_only') or metadata.get('ui_audit'):
+        message.pop('conversation_actions', None)
     trigger_result = metadata.get('trigger_result')
     if isinstance(trigger_result, dict) and trigger_result.get('version') == 1:
         message['role'] = 'assistant'

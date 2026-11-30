@@ -394,6 +394,7 @@ WEB_EDITABLE_SETTINGS = {
     BRANDING_KEY,
     'thinking_level', 'stream_mode', 'response_mode', 'web_response_mode', 'telegram_response_mode', 'agent_mode', 'agent_call_mode', 'text_stitch_mode',
     'global_depth', 'agent_max_iterations', 'stream_timeout', 'chat_model',
+    'auto_retry_enabled', 'auto_retry_max_attempts', 'auto_retry_keywords',
     'disabled_skills', 'hidden_skills', 'skill_state', 'agent_command_timeout', 'idle_message_interval',
     'smart_match_threshold',
     # token 统计相关：价格表 / 手动合并表 / 报表默认选项
@@ -1023,6 +1024,16 @@ async def _web_read_settings() -> Dict[str, Any]:
             'agent_max_iterations': normalize_agent_max_iterations(
                 UserDataManager.get('agent_max_iterations', DEFAULT_AGENT_MAX_ITERATIONS)
             ),
+            'auto_retry_enabled': normalize_bool(
+                UserDataManager.get('auto_retry_enabled', DEFAULT_AUTO_RETRY_ENABLED),
+                DEFAULT_AUTO_RETRY_ENABLED,
+            ),
+            'auto_retry_max_attempts': normalize_auto_retry_max_attempts(
+                UserDataManager.get('auto_retry_max_attempts', DEFAULT_AUTO_RETRY_MAX_ATTEMPTS)
+            ),
+            'auto_retry_keywords': normalize_auto_retry_keywords(
+                UserDataManager.get('auto_retry_keywords', DEFAULT_AUTO_RETRY_KEYWORDS)
+            ),
             'stream_timeout': int(normalize_stream_timeout(UserDataManager.get('stream_timeout', 0))),
             'agent_command_timeout': normalize_command_timeout(
                 UserDataManager.get('agent_command_timeout', DEFAULT_AGENT_COMMAND_TIMEOUT)
@@ -1127,6 +1138,18 @@ async def _web_write_setting(key: str, value: Any) -> Dict[str, Any]:
         iterations = normalize_agent_max_iterations(value)
         UserDataManager.set(key, iterations)
         await UserDataManager.save_config(key, iterations)
+    elif key == 'auto_retry_enabled':
+        flag = normalize_bool(value, DEFAULT_AUTO_RETRY_ENABLED)
+        UserDataManager.set(key, flag)
+        await UserDataManager.save_config(key, flag)
+    elif key == 'auto_retry_max_attempts':
+        attempts = parse_auto_retry_max_attempts(str(value))
+        UserDataManager.set(key, attempts)
+        await UserDataManager.save_config(key, attempts)
+    elif key == 'auto_retry_keywords':
+        keywords = normalize_auto_retry_keywords(value, default="")
+        UserDataManager.set(key, keywords)
+        await UserDataManager.save_config(key, keywords)
     elif key == 'stream_timeout':
         timeout = normalize_stream_timeout(value)
         UserDataManager.set(key, timeout)
@@ -1270,6 +1293,44 @@ async def _web_run_conversation(text: str, outbox: Any, *, expected_state=None) 
                     "record_id": getattr(e, '_xgent_error_record', (None, None, None))[2]})
 
 
+async def _web_run_retry(outbox: Any) -> None:
+    """重试最后一条 AI 回复（不重复记录用户消息，保留前置工具轮次上下文）。"""
+    update, context, _bot = build_web_mirror_objects(
+        BotConfig.AUTHORIZED_USER_ID, outbox, _web_real_bot,
+        channel=telegram_channel(),
+    )
+    try:
+        await process_conversation(update, context, "", retry_last=True)
+        outbox.put({"type": "turn_end"})
+    except Exception as e:
+        logger.exception("Web 重试最后一条回复失败")
+        outbox.put({"type": "turn_error", "text": await GlobalRecorder.record_error(e, BotConfig.AUTHORIZED_USER_ID, source='web'),
+                    "record_id": getattr(e, '_xgent_error_record', (None, None, None))[2]})
+
+
+def _web_submit_retry(conversation_id: str, outbox: Any, *, resume_turn_id: Optional[str] = None) -> None:
+    """在主事件循环中异步执行最后一条回复的重试。"""
+    coro = _web_scoped_call(
+        _web_run_retry(outbox), conversation_id, outbox,
+        execution=True, purpose='chat', resume_turn_id=resume_turn_id,
+    )
+    try:
+        running_loop = asyncio.get_running_loop()
+    except RuntimeError:
+        running_loop = None
+    loop = running_loop or (_web_chat_server.config.loop if _web_chat_server else None)
+    if loop is None:
+        coro.close()
+        if outbox is not None:
+            outbox.put({"type": "turn_error", "text": "服务未就绪"})
+        return
+    if running_loop is loop:
+        task = asyncio.create_task(coro)
+        get_conversations().track_background(task)
+    else:
+        asyncio.run_coroutine_threadsafe(coro, loop)
+
+
 async def _web_handle_callback(callback_data: str, message_id: int, outbox: Any) -> None:
     """网页按钮点击：复用 Telegram 的 handle_button_click 回调路由（纯网页，不回灌 TG）。"""
     update, context, _bot = build_web_callback_objects(
@@ -1371,6 +1432,7 @@ def _ensure_web_command_map() -> None:
         ("compress", "cmd_compress"),
         ("depth", "cmd_depth_menu"),
         ("params", "cmd_timeout_menu"),
+        ("retry", "cmd_auto_retry"),
         ("thinking", "cmd_thinking_menu"),
         ("web", "cmd_web_menu"),
         ("agent", "cmd_toggle_agent"),
@@ -2447,7 +2509,7 @@ async def stop_web_config_reconciler() -> None:
 # --- ☆ 其他类型消息处理 ☆ ---
 
 
-async def _web_scoped_call(coro, conversation_id, outbox, *, execution=False, rejected_text=None, purpose=None):
+async def _web_scoped_call(coro, conversation_id, outbox, *, execution=False, rejected_text=None, purpose=None, resume_turn_id=None):
     from xgent_app.interaction import interaction
     started = False
     try:
@@ -2465,7 +2527,7 @@ async def _web_scoped_call(coro, conversation_id, outbox, *, execution=False, re
                 execute = execution() if callable(execution) else execution
                 with interaction('web', purpose):
                     admitted = await get_conversations().resolve(scope.conversation_id, selector='shared')
-                    async with conversation_operation(admitted, execution=execute):
+                    async with conversation_operation(admitted, execution=execute, resume_turn_id=resume_turn_id):
                         started = True
                         await coro
     except ConversationError as exc:

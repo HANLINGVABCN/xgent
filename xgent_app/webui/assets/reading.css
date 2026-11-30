@@ -28,6 +28,7 @@
 .bubble.ai .footer-meta>.ts,.bubble.cmd .footer-meta>.ts,.bubble.sys .footer-meta>.ts { display:none; }
 .bubble.user .footer-meta { flex:0 1 auto; }
 .bubble .message-footer>.msg-actions { position:static; display:flex; align-items:center; flex:0 0 auto; gap:1px; margin:-3px -3px 0 0; padding:0; background:transparent; border:0; box-shadow:none; opacity:.38; transition:opacity var(--t); }
+.bubble.sys .message-footer>.msg-actions { margin-left:auto; }
 .bubble:hover .message-footer>.msg-actions,.bubble .message-footer>.msg-actions:focus-within { opacity:1; }
 .bubble .message-footer .more-message-actions { display:none; }
 .message-action-menu { position:fixed; z-index:150; width:174px; max-width:calc(100vw - 16px); padding:5px; border:1px solid var(--line-2); border-radius:10px; background:var(--surface); color:var(--text); box-shadow:var(--shadow-float); animation:overlay-in 120ms var(--spring); }

@@ -1135,6 +1135,36 @@ async def handle_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE
         )
         return
 
+    if state == BotState.SET_AUTO_RETRY_MAX_ATTEMPTS:
+        try:
+            attempts = parse_auto_retry_max_attempts(text)
+        except ValueError as exc:
+            await update.message.reply_text(f"⚠️ {exc}，例如 3、5次。")
+            return
+        UserDataManager.set('auto_retry_max_attempts', attempts)
+        UserDataManager.set('state', BotState.IDLE)
+        await UserDataManager.save_config('auto_retry_max_attempts', attempts)
+        await GlobalRecorder.record_system_op(f"设置报错自动重试次数: {attempts} 次")
+        await update.message.reply_text(
+            build_auto_retry_settings_text(),
+            reply_markup=get_auto_retry_settings_menu(),
+            parse_mode=constants.ParseMode.HTML,
+        )
+        return
+
+    if state == BotState.SET_AUTO_RETRY_KEYWORDS:
+        keywords = normalize_auto_retry_keywords(text, default="")
+        UserDataManager.set('auto_retry_keywords', keywords)
+        UserDataManager.set('state', BotState.IDLE)
+        await UserDataManager.save_config('auto_retry_keywords', keywords)
+        await GlobalRecorder.record_system_op(f"设置报错自动重试关键词: {keywords or '（空）'}")
+        await update.message.reply_text(
+            build_auto_retry_settings_text(),
+            reply_markup=get_auto_retry_settings_menu(),
+            parse_mode=constants.ParseMode.HTML,
+        )
+        return
+
     if state == BotState.SET_AGENT_MAX_ITERATIONS:
         try:
             iterations = parse_agent_max_iterations(text)
@@ -1936,7 +1966,8 @@ async def process_conversation(update: Update, context: ContextTypes.DEFAULT_TYP
                                reset_agent_iterations: bool = True,
                                agent_origin: Optional[AgentTurnOrigin] = None,
                                resume_state: Optional[Dict[str, Any]] = None,
-                               queued_messages=None):
+                               queued_messages=None,
+                               retry_last: bool = False):
     """处理对话（全局模式 + Agent 协议执行：命令 / 读文件 / 发文件 / 写文件 / 媒体）"""
 
     # Native Telegram used to await every notification while holding the turn
@@ -1948,7 +1979,7 @@ async def process_conversation(update: Update, context: ContextTypes.DEFAULT_TYP
         update, context, _ = build_telegram_conversation_objects(
             update, context, _web_outbox, channel=telegram_channel(),
         )
-        if _web_outbox is not None and not queued_messages:
+        if _web_outbox is not None and not queued_messages and not retry_last:
             _web_outbox.put({"type": "user_message", "text": str(text or ""), "ts": time.time()})
     async with _conversation_processing_lock:
         if lock_acquired_event is not None:
@@ -1973,6 +2004,7 @@ async def process_conversation(update: Update, context: ContextTypes.DEFAULT_TYP
                         await _process_conversation_inner(
                             update, context, text, content_override, force_agent_mode,
                             reset_agent_iterations, agent_origin, resume_state, queued_messages,
+                            retry_last=retry_last,
                         )
                     except Exception as exc:
                         turn.reason = '⚠️ 本次处理失败，已有结果已保留。'
@@ -2007,7 +2039,8 @@ async def _process_conversation_inner(update: Update, context: ContextTypes.DEFA
                                        reset_agent_iterations: bool = True,
                                        agent_origin: Optional[AgentTurnOrigin] = None,
                                        resume_state: Optional[Dict[str, Any]] = None,
-                                       queued_messages=None):
+                                       queued_messages=None,
+                                       retry_last: bool = False):
     """process_conversation 内部实现"""
     agent_mode = force_agent_mode or UserDataManager.get('agent_mode', False)
     if current_turn() is not None:
@@ -2086,7 +2119,7 @@ async def _process_conversation_inner(update: Update, context: ContextTypes.DEFA
     if prov_name is None:
         raise RuntimeError("provider 校验通过但名称为空，状态不一致")
 
-    if reset_agent_iterations and not queued_messages:
+    if reset_agent_iterations and not queued_messages and not retry_last:
         await db.add_chat_message(cid, 'user', text)
 
     global_depth = max(1, int(UserDataManager.get('global_depth', 30)))
@@ -2101,6 +2134,8 @@ async def _process_conversation_inner(update: Update, context: ContextTypes.DEFA
             batch = await get_text_queue().claim_continuation()
             history.extend(batch_messages(batch))
             await publish_queued_users(context, batch)
+    elif retry_last:
+        history = await db.get_conversation_messages(global_depth)
     elif queued_messages:
         # Current user input counts toward the configured message depth, as on
         # the old single-message path. Only the current batch may exceed it.
@@ -2183,7 +2218,8 @@ async def _process_conversation_inner(update: Update, context: ContextTypes.DEFA
                     ),
                     reply_markup=None,
                 )
-        await db.remove_last_chat_message(cid)
+        if not retry_last:
+            await db.remove_last_chat_message(cid)
         return
     
     # 保存 AI 回复。

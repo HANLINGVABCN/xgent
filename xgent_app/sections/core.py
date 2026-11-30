@@ -313,6 +313,14 @@ MAX_AGENT_COMMAND_TIMEOUT = 3600
 DEFAULT_AGENT_MAX_ITERATIONS = 10
 MIN_AGENT_MAX_ITERATIONS = 1
 MAX_AGENT_MAX_ITERATIONS = 50
+DEFAULT_AUTO_RETRY_ENABLED = True
+DEFAULT_AUTO_RETRY_MAX_ATTEMPTS = 3
+MIN_AUTO_RETRY_MAX_ATTEMPTS = 1
+MAX_AUTO_RETRY_MAX_ATTEMPTS = 20
+DEFAULT_AUTO_RETRY_KEYWORDS = (
+    "429, 502, 503, 504, RESOURCE_EXHAUSTED, upstream stream closed, rate limit, overloaded, timeout"
+)
+AUTO_RETRY_BASE_DELAY_SECONDS = 1.5
 AGENT_TURN_ITERATION_CONFIG_KEY = 'agent_turn_iteration'
 DEFAULT_IDLE_MESSAGE_INTERVAL = 24 * 3600
 MIN_IDLE_MESSAGE_INTERVAL = 60
@@ -561,6 +569,71 @@ def parse_agent_max_iterations(text: str) -> int:
     if iterations < MIN_AGENT_MAX_ITERATIONS:
         raise ValueError(f"iterations must be at least {MIN_AGENT_MAX_ITERATIONS}")
     return iterations
+
+
+def normalize_auto_retry_max_attempts(value: Any, default: int = DEFAULT_AUTO_RETRY_MAX_ATTEMPTS) -> int:
+    try:
+        attempts = int(float(value))
+    except (TypeError, ValueError):
+        attempts = int(default)
+    if attempts < MIN_AUTO_RETRY_MAX_ATTEMPTS:
+        return MIN_AUTO_RETRY_MAX_ATTEMPTS
+    if attempts > MAX_AUTO_RETRY_MAX_ATTEMPTS:
+        return MAX_AUTO_RETRY_MAX_ATTEMPTS
+    return attempts
+
+
+def parse_auto_retry_max_attempts(text: str) -> int:
+    cleaned = str(text or "").strip().lower()
+    cleaned = re.sub(r"(次|轮|times?|attempts?|retries?)$", "", cleaned).strip()
+    try:
+        attempts = int(float(cleaned))
+    except (TypeError, ValueError):
+        raise ValueError("重试次数必须是正整数")
+    if attempts < MIN_AUTO_RETRY_MAX_ATTEMPTS or attempts > MAX_AUTO_RETRY_MAX_ATTEMPTS:
+        raise ValueError(f"重试次数需在 {MIN_AUTO_RETRY_MAX_ATTEMPTS}–{MAX_AUTO_RETRY_MAX_ATTEMPTS} 之间")
+    return attempts
+
+
+def parse_auto_retry_keyword_list(value: Any) -> List[str]:
+    if value is None:
+        return []
+    if isinstance(value, (list, tuple)):
+        raw_items = [str(item) for item in value]
+    else:
+        raw_items = re.split(r"[,，;；\r\n]+", str(value))
+    result: List[str] = []
+    seen = set()
+    for item in raw_items:
+        token = item.strip()
+        if not token:
+            continue
+        key = token.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        result.append(token[:120])
+        if len(result) >= 64:
+            break
+    return result
+
+
+def normalize_auto_retry_keywords(value: Any, default: str = DEFAULT_AUTO_RETRY_KEYWORDS) -> str:
+    if value is None:
+        return default
+    tokens = parse_auto_retry_keyword_list(value)
+    return ", ".join(tokens)
+
+
+def match_auto_retry_keyword(error_text: Any, keywords: Any) -> Optional[str]:
+    text = str(error_text or "")
+    if not text:
+        return None
+    lowered = text.lower()
+    for token in parse_auto_retry_keyword_list(keywords):
+        if token.lower() in lowered:
+            return token
+    return None
 
 
 def parse_idle_message_interval(text: str) -> int:
@@ -989,6 +1062,8 @@ class BotState:
     SET_AI_TIMEOUT = 'set_ai_timeout'
     SET_COMMAND_TIMEOUT = 'set_command_timeout'
     SET_AGENT_MAX_ITERATIONS = 'set_agent_max_iterations'
+    SET_AUTO_RETRY_MAX_ATTEMPTS = 'set_auto_retry_max_attempts'
+    SET_AUTO_RETRY_KEYWORDS = 'set_auto_retry_keywords'
     SET_IDLE_MESSAGE_INTERVAL = 'set_idle_message_interval'
     SET_SMART_MATCH = 'set_smart_match'
     SET_PRICE_MODEL = 'set_price_model'

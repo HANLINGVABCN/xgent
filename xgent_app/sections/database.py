@@ -771,8 +771,8 @@ class BotMemoryDB(ConversationStore):
                 continue
             msg_type = msg.get('msg_type')
             if msg_type == 'runtime_error':
-                from xgent_app.error_reporting import error_text
-                result.append({'role': 'user', 'content': error_text(msg['content'])})
+                from xgent_app.error_reporting import context_error_text
+                result.append({'role': 'assistant', 'content': context_error_text(msg['content'])})
                 continue
             if not include_all and is_redundant_agent_command_record(msg_type, msg.get('content')):
                 continue
@@ -2420,6 +2420,16 @@ class UserDataManager:
             ),
             'agent_max_iterations': normalize_agent_max_iterations(
                 await cls._require_db().get_config('agent_max_iterations', DEFAULT_AGENT_MAX_ITERATIONS)
+            ),
+            'auto_retry_enabled': normalize_bool(
+                await cls._require_db().get_config('auto_retry_enabled', DEFAULT_AUTO_RETRY_ENABLED),
+                DEFAULT_AUTO_RETRY_ENABLED,
+            ),
+            'auto_retry_max_attempts': normalize_auto_retry_max_attempts(
+                await cls._require_db().get_config('auto_retry_max_attempts', DEFAULT_AUTO_RETRY_MAX_ATTEMPTS)
+            ),
+            'auto_retry_keywords': normalize_auto_retry_keywords(
+                await cls._require_db().get_config('auto_retry_keywords', DEFAULT_AUTO_RETRY_KEYWORDS)
             ),
             'idle_message_interval': normalize_idle_message_interval(
                 await cls._require_db().get_config('idle_message_interval', DEFAULT_IDLE_MESSAGE_INTERVAL)

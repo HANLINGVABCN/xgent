@@ -355,7 +355,10 @@ class ModelClient:
             role = 'model' if msg['role'] == 'assistant' else 'user'
             parts = ModelClient._to_gemini_parts(msg['content'])
             if parts:
-                contents.append({"role": role, "parts": parts})
+                if contents and contents[-1]['role'] == 'model' and role == 'model':
+                    contents[-1]['parts'].extend(parts)
+                else:
+                    contents.append({"role": role, "parts": parts})
         return contents
 
     @staticmethod
@@ -364,10 +367,17 @@ class ModelClient:
         for msg in ModelClient.clean_memories(history):
             # Claude 消息仅支持 user/assistant；系统旁白（[系统操作] 前缀）降级为 user 保留内容
             role = 'user' if msg['role'] == 'system' else msg['role']
-            messages.append({
-                "role": role,
-                "content": ModelClient._to_claude_content(msg['content'])
-            })
+            content = ModelClient._to_claude_content(msg['content'])
+            if messages and messages[-1]['role'] == 'assistant' and role == 'assistant':
+                prev = messages[-1]['content']
+                prev_parts = prev if isinstance(prev, list) else [{'type': 'text', 'text': prev}]
+                next_parts = content if isinstance(content, list) else [{'type': 'text', 'text': content}]
+                messages[-1]['content'] = prev_parts + next_parts
+            else:
+                messages.append({
+                    "role": role,
+                    "content": content
+                })
         return messages
 
     @staticmethod

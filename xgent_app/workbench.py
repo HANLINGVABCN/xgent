@@ -259,6 +259,7 @@ class Workbench:
             'conversations/branch/preview', 'conversations/branch', 'conversations/lineage',
             'conversations/branch/apply-preview', 'conversations/branch/apply',
             'conversations/withdraw/preview', 'conversations/withdraw',
+            'conversations/retry',
             'conversations/draft',
         }
         if resource in branch_resources:
@@ -279,7 +280,8 @@ class Workbench:
                     return await service.update_draft(cid, data)
                 record_id = data.get('record_id')
                 if resource in {'conversations/branch/preview', 'conversations/branch',
-                                'conversations/withdraw/preview', 'conversations/withdraw'}:
+                                'conversations/withdraw/preview', 'conversations/withdraw',
+                                'conversations/retry'}:
                     if type(record_id) is not int or record_id <= 0:
                         raise WorkbenchError('缺少有效消息', 400)
                 if resource == 'conversations/branch/preview':
@@ -302,12 +304,33 @@ class Workbench:
                     async with self._mutation_lock:
                         async with get_conversations().file_maintenance_slot(cid):
                             result = await service.withdraw(cid, record_id, data)
+                    outbox = self.ns.get('get_web_outbox', lambda: None)()
+                    if outbox is not None:
+                        outbox.put({'type': 'conversation_withdrawn', 'conversation_id': cid,
+                                    'record_id': record_id, 'request_id': data.get('request_id')})
                     deleter = self.ns.get('_delete_withdrawn_telegram')
                     if callable(deleter):
                         self.background(deleter(result.get('telegram_native_message_ids', []),
                                                 result.get('telegram_logical_message_ids', []), data.get('request_id')))
                     await get_conversations().poll_once()
                     return result
+                if resource == 'conversations/retry':
+                    async with self._mutation_lock:
+                        async with get_conversations().file_maintenance_slot(cid):
+                            result = await service.prepare_retry_last_reply(cid, record_id)
+                    outbox = self.ns.get('get_web_outbox', lambda: None)()
+                    if outbox is not None:
+                        outbox.put({'type': 'conversation_withdrawn', 'conversation_id': cid,
+                                    'record_id': result['record_id'], 'request_id': data.get('request_id')})
+                    deleter = self.ns.get('_delete_withdrawn_telegram')
+                    if callable(deleter):
+                        self.background(deleter(result.get('telegram_native_message_ids', []),
+                                                result.get('telegram_logical_message_ids', []), data.get('request_id')))
+                    await get_conversations().poll_once()
+                    submit_retry = self.ns.get('_web_submit_retry')
+                    if callable(submit_retry) and outbox is not None:
+                        submit_retry(cid, outbox, resume_turn_id=result.get('resume_turn_id'))
+                    return {'ok': True, 'conversation_id': cid, 'record_id': result['record_id']}
                 raise WorkbenchError('对话分支接口不存在', 404)
             except BranchingError as exc:
                 raise WorkbenchError(str(exc), getattr(exc, 'status', 409)) from exc
@@ -524,34 +547,72 @@ class Workbench:
         if not forward: found.reverse()
         turn_ids = sorted({message.get('turn_id') for message in found if message.get('turn_id')})
         turn_info = {}
+        effective_final = {}
         if turn_ids:
             placeholders = ','.join('?' for _ in turn_ids)
             cur = await conn.execute(f'SELECT * FROM conversation_turns WHERE id IN ({placeholders})', turn_ids)
             turn_info = {row['id']: dict(row) for row in await cur.fetchall()}
             await cur.close()
+            cur = await conn.execute(
+                f"SELECT turn_id, MAX(id) AS last_id FROM global_messages WHERE turn_id IN ({placeholders}) "
+                "AND withdrawn=0 AND msg_type IN ('ai_reply','runtime_error') GROUP BY turn_id",
+                turn_ids,
+            )
+            latest_by_turn = {row['turn_id']: int(row['last_id']) for row in await cur.fetchall() if row['last_id'] is not None}
+            await cur.close()
+            for tid, turn in turn_info.items():
+                effective_final[tid] = max(turn.get('final_record_id') or 0, latest_by_turn.get(tid, 0)) or None
+        running_run = (await get_conversations().state()).get('runs', {}).get(current_scope().conversation_id)
+        last_retryable_id = None
+        if not running_run:
+            cur = await conn.execute(
+                "SELECT id, msg_type, metadata FROM global_messages WHERE session_id=? AND withdrawn=0 "
+                "AND msg_type IN ('ai_reply','runtime_error','user_text','user_file','user_photo','command') "
+                "ORDER BY id DESC LIMIT 20",
+                (current_scope().conversation_id,),
+            )
+            tail_rows = await cur.fetchall()
+            await cur.close()
+            for candidate in tail_rows:
+                try:
+                    meta = json.loads(candidate['metadata']) if isinstance(candidate['metadata'], str) else (candidate['metadata'] or {})
+                except (TypeError, ValueError):
+                    meta = {}
+                if isinstance(meta, dict) and (meta.get('ui_only') or meta.get('ui_audit')):
+                    continue
+                if candidate['msg_type'] in {'ai_reply', 'runtime_error'}:
+                    last_retryable_id = int(candidate['id'])
+                break
         for message in found:
             message.pop('conversation_actions', None)
             turn = turn_info.get(message.get('turn_id'))
             if not turn:
                 if message.get('role') == 'user' and message.get('msg_type') in {'user_text','user_file','user_photo','command'}:
                     message['conversation_actions'] = {'branch_mode': 'user', 'withdraw': True}
-                elif message.get('msg_type') == 'ai_reply':
-                    message['conversation_actions'] = {'branch_mode': 'assistant'}
+                elif message.get('msg_type') in {'ai_reply', 'runtime_error'}:
+                    actions = {'branch_mode': 'assistant'}
+                    if last_retryable_id is not None and message.get('id') == last_retryable_id:
+                        actions['retry'] = True
+                    message['conversation_actions'] = actions
                 continue
             if turn.get('status') in {'running', 'withdrawn'}:
                 continue
             if (message.get('role') == 'user' and message.get('msg_type') in {'user_text','user_file','user_photo','command'}
                     and turn.get('user_record_id') == message.get('id')):
                 message['conversation_actions'] = {'branch_mode': 'user', 'withdraw': True}
-            elif message.get('msg_type') == 'ai_reply' and turn.get('final_record_id') == message.get('id'):
-                message['conversation_actions'] = {'branch_mode': 'assistant'}
+            elif (message.get('msg_type') in {'ai_reply', 'runtime_error'}
+                  and effective_final.get(turn['id']) == message.get('id')):
+                actions = {'branch_mode': 'assistant'}
+                if last_retryable_id is not None and message.get('id') == last_retryable_id:
+                    actions['retry'] = True
+                message['conversation_actions'] = actions
         if await db.get_attachment_generation() != generation: return reset
         return {'messages': found, 'next_cursor': cursor,
                 'first_cursor': found[0]['history_cursor'] if found else None,
                 'last_cursor': found[-1]['history_cursor'] if found else None,
                 'conversation_id': current_scope().conversation_id,
                 'ui_generation': generation, 'ui_tombstones': tombstones, 'busy': self.ns['_web_is_busy'](),
-                'running': (await get_conversations().state()).get('runs', {}).get(current_scope().conversation_id)}
+                'running': running_run}
 
     async def search(self, data):
         if not str(data.get('q') or '').strip(): return {'messages': [], 'next_cursor': None}
@@ -973,7 +1034,7 @@ class Workbench:
                     if not math.isfinite(number) or number < 0: raise WorkbenchError('价格必须是非负有限数值')
         if key == 'model_merge_map' and (not isinstance(value, dict) or any(not isinstance(v, list) or not all(isinstance(x,str) for x in v) for v in value.values())):
             raise WorkbenchError('模型合并规则格式不正确')
-        if key in {'global_depth','stream_timeout','agent_command_timeout','agent_max_iterations','idle_message_interval','smart_match_threshold'}:
+        if key in {'global_depth','stream_timeout','agent_command_timeout','agent_max_iterations','auto_retry_max_attempts','idle_message_interval','smart_match_threshold'}:
             number = float(value)
             if not math.isfinite(number) or number < 0 or int(number) != number:
                 raise WorkbenchError('请输入非负整数')

@@ -988,6 +988,90 @@ async def cmd_depth_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
         parse_mode=constants.ParseMode.HTML
     )
 
+async def cmd_auto_retry(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """🔄 报错自动重试配置：/retry [on|off|次数|kw 关键词|reset]"""
+    if not await check_authorized_user_middleware(update, context):
+        return
+    await UserDataManager.init()
+    args = list(getattr(context, 'args', None) or [])
+    if not args:
+        await update.message.reply_text(
+            build_auto_retry_settings_text(),
+            reply_markup=get_auto_retry_settings_menu(),
+            parse_mode=constants.ParseMode.HTML,
+        )
+        return
+    head = str(args[0] or '').strip().lower()
+    if head in {'on', 'open', 'enable', 'true', '1', '开', '开启'}:
+        UserDataManager.set('auto_retry_enabled', True)
+        await UserDataManager.save_config('auto_retry_enabled', True)
+        await GlobalRecorder.record_system_op("报错自动重试切换为: 开启")
+    elif head in {'off', 'close', 'disable', 'false', '0', '关', '关闭'}:
+        UserDataManager.set('auto_retry_enabled', False)
+        await UserDataManager.save_config('auto_retry_enabled', False)
+        await GlobalRecorder.record_system_op("报错自动重试切换为: 关闭")
+    elif head in {'last', 'again', 'regen', '重试'}:
+        from xgent_app.conversation_branching import ConversationBranchService, BranchingError
+        db = await BotMemoryDB.get_instance()
+        cid = current_scope().conversation_id
+        service = ConversationBranchService(
+            db, code_root=AgentExecutor.WORK_DIR, storage_root=ArtifactManager.ROOT_DIR,
+        )
+        try:
+            prepared = await service.prepare_retry_last_reply(cid, None)
+        except BranchingError as exc:
+            await update.message.reply_text(f"⚠️ {exc}")
+            return
+        outbox = get_web_outbox() or globals().get('_web_external_outbox')
+        if outbox is not None:
+            outbox.put({'type': 'conversation_withdrawn', 'conversation_id': cid, 'record_id': prepared['record_id']})
+        deleter = globals().get('_delete_withdrawn_telegram')
+        if callable(deleter):
+            get_conversations().track_background(asyncio.create_task(deleter(
+                prepared.get('telegram_native_message_ids', []),
+                prepared.get('telegram_logical_message_ids', []),
+                None,
+            )))
+        async with conversation_operation(cid, execution=True, resume_turn_id=prepared.get('resume_turn_id')):
+            await process_conversation(update, context, "", retry_last=True)
+        return
+    elif head in {'reset', 'default', '恢复默认'}:
+        UserDataManager.set('auto_retry_keywords', DEFAULT_AUTO_RETRY_KEYWORDS)
+        await UserDataManager.save_config('auto_retry_keywords', DEFAULT_AUTO_RETRY_KEYWORDS)
+        await GlobalRecorder.record_system_op("已恢复默认报错自动重试关键词")
+    elif head in {'kw', 'keyword', 'keywords', '关键词'}:
+        raw = " ".join(args[1:]).strip()
+        keywords = normalize_auto_retry_keywords(raw, default="")
+        UserDataManager.set('auto_retry_keywords', keywords)
+        await UserDataManager.save_config('auto_retry_keywords', keywords)
+        await GlobalRecorder.record_system_op(f"设置报错自动重试关键词: {keywords or '（空）'}")
+    elif head in {'count', 'max', 'attempts', 'times', '次数'} and len(args) >= 2:
+        try:
+            attempts = parse_auto_retry_max_attempts(args[1])
+        except ValueError as exc:
+            await update.message.reply_text(f"⚠️ {exc}")
+            return
+        UserDataManager.set('auto_retry_max_attempts', attempts)
+        await UserDataManager.save_config('auto_retry_max_attempts', attempts)
+        await GlobalRecorder.record_system_op(f"设置报错自动重试次数: {attempts} 次")
+    else:
+        try:
+            attempts = parse_auto_retry_max_attempts(args[0])
+        except ValueError:
+            await update.message.reply_text(
+                "⚠️ 用法：/retry [on|off|次数|kw 429,502|reset]"
+            )
+            return
+        UserDataManager.set('auto_retry_max_attempts', attempts)
+        await UserDataManager.save_config('auto_retry_max_attempts', attempts)
+        await GlobalRecorder.record_system_op(f"设置报错自动重试次数: {attempts} 次")
+    await update.message.reply_text(
+        build_auto_retry_settings_text(),
+        reply_markup=get_auto_retry_settings_menu(),
+        parse_mode=constants.ParseMode.HTML,
+    )
+
+
 async def cmd_timeout_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await check_authorized_user_middleware(update, context):
         return

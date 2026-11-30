@@ -6,6 +6,7 @@ from contextvars import ContextVar
 import re
 
 MAX_ERROR_LINES = 50
+CONTEXT_ERROR_PREFIX = '[系统报错，非模型回复] '
 _ERROR_CONTEXT = ContextVar('xgent_error_context', default=None)
 _OMITTED = re.compile(r'^已折叠 (\d+) 行报错（永久省略）$')
 _WRAPPER = '完整上下文请求失败，未获得有效回复，也没有自动减少附件：'
@@ -31,6 +32,14 @@ def error_text(value) -> str:
     if omitted:
         result += f'\n已折叠 {omitted} 行报错（永久省略）'
     return result
+
+
+def context_error_text(value) -> str:
+    """Prefix runtime errors in model context so the model knows it is not its own reply."""
+    text = error_text(value)
+    if text.startswith(CONTEXT_ERROR_PREFIX):
+        return text
+    return CONTEXT_ERROR_PREFIX + text
 
 
 def error_context():

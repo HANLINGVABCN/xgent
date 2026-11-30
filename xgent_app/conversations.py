@@ -440,7 +440,8 @@ class ConversationManager:
 
     @contextlib.asynccontextmanager
     async def operation(self, conversation_id=None, *, execution=False, wait=False,
-                        expected=False, allow_archived=False, fresh=False, selector=None):
+                        expected=False, allow_archived=False, fresh=False, selector=None,
+                        resume_turn_id=None):
         inherited = current_scope(required=False)
         if isinstance(conversation_id, ConversationScope):
             scope = conversation_id
@@ -513,9 +514,9 @@ class ConversationManager:
             if acquired:
                 await self.poll_once()
             if acquired and self.code_root is not None and self.object_root is not None:
-                from .conversation_branching import begin_turn, bind_turn
+                from .conversation_branching import begin_turn, reopen_turn, bind_turn
                 db = await self.factory()
-                turn_id = await begin_turn(db, scope)
+                turn_id = await reopen_turn(db, scope, resume_turn_id) if resume_turn_id else await begin_turn(db, scope)
                 turn_guard = bind_turn(turn_id)
             with bind_conversation(scope), turn_guard:
                 try:

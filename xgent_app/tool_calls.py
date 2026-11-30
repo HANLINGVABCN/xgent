@@ -656,11 +656,17 @@ def wire_history(history, session, convert):
             content = msg.get('content', '')
             groups.setdefault(cid, []).extend(content if isinstance(content, list) else [{'type': 'text', 'text': content}])
     emitted, values = set(), []
+    awaiting_tool_reply = False
 
     def plain_message(role, content):
+        nonlocal awaiting_tool_reply
         if not content:
             return
         role = 'assistant' if role == 'model' else role
+        if awaiting_tool_reply:
+            awaiting_tool_reply = False
+            if role != 'assistant':
+                plain_message('assistant', '[系统提示：上一轮工具执行后请求中断，未生成模型回复。]')
         if provider in {'gemini', 'vertex'}:
             values.append({'role': 'model' if role == 'assistant' else 'user', 'parts': convert(content)})
         else:
@@ -677,6 +683,7 @@ def wire_history(history, session, convert):
             if signature in emitted:
                 continue
             emitted.add(signature)
+            awaiting_tool_reply = False
             calls = [normalize_history_call(c) for c in calls]
             continuation = copy.deepcopy(msg.get('_native_continuation')) if msg.get('native_binding') == session.binding else None
             if provider == 'claude':
@@ -730,6 +737,7 @@ def wire_history(history, session, convert):
                 # All required tool messages precede native attachments. Adding
                 # a user image between two tool results is invalid in Chat Completions.
                 values.append({'role': 'user', 'content': assets})
+            awaiting_tool_reply = True
         else:
             if calls:
                 plain_message(msg.get('role', 'user'), content)
@@ -744,6 +752,16 @@ def wire_history(history, session, convert):
                 merged[-1]['content'].extend(parts)
             else:
                 merged.append({'role': value['role'], 'content': parts})
+        return merged
+    if provider in {'gemini', 'vertex'}:
+        merged = []
+        for value in values:
+            if (merged and merged[-1]['role'] == 'model' and value['role'] == 'model'
+                    and not any('functionCall' in p for p in merged[-1].get('parts') or [])
+                    and not any('functionCall' in p for p in value.get('parts') or [])):
+                merged[-1]['parts'].extend(value['parts'])
+            else:
+                merged.append(value)
         return merged
     return values
 

@@ -57,15 +57,16 @@ export async function settingsView({logout,boot,health,state,render,dialog,close
     grid.append(visual,appearance,card('快捷操作',el('dl',{class:'wb-shortcuts-list'},...[['Ctrl / ⌘ K','搜索命令'],['Ctrl / ⌘ F','搜索全部历史'],['Enter','桌面发送消息'],['Shift / Alt + Enter','换行'],['Esc','关闭详情或弹窗']].map(([k,v])=>el('div',{class:'wb-detail-row'},el('dt',{},el('kbd',{},k)),el('dd',{},v)))),el('p',{class:'wb-note'},'触屏 Enter 始终换行。正在生成时仍可编辑草稿。')));
   }
   if(active==='conversation'||active==='agent'){
-    const conversation=[['response_mode','回复方式','select'],['thinking_level','思考深度','select'],['text_stitch_mode','文本拼接方式','select'],['global_depth','记忆深度','number'],['stream_timeout','流式超时（秒，0 为自动）','number']];
+    const conversation=[['response_mode','回复方式','select'],['thinking_level','思考深度','select'],['text_stitch_mode','文本拼接方式','select'],['global_depth','记忆深度','number'],['stream_timeout','流式超时（秒，0 为自动）','number'],['auto_retry_enabled','报错自动重试','bool'],['auto_retry_max_attempts','自动重试次数','number'],['auto_retry_keywords','触发重试的报错关键词','text']];
     const agent=[['agent_mode','Agent 模式','bool'],['agent_call_mode','工具调用方式','select'],['agent_max_iterations','最大迭代次数','number'],['agent_command_timeout','命令等待时间（秒）','number'],['smart_match_threshold','智能匹配阈值','number'],['idle_message_interval','空闲提示间隔（秒）','number']];
     const fields=active==='agent'?agent:conversation;const form=el('form');
-    const notes={"response_mode":"三端共用流式开关。网页和 CLI 实时显示，Bot 每约 3 秒更新一批正文；非流式等待完整结果。","thinking_level":"选择模型思考深度；不同模型支持范围不同。","text_stitch_mode":"控制连续回复的拼接方式。","global_depth":"参与后续请求的历史深度，不会删除聊天记录。","stream_timeout":"等待模型回复的超时；0 使用自动策略。","agent_mode":"允许 Agent 按现有权限执行工具。","agent_call_mode":"Tool call／正则围栏；切换影响下一次新请求，运行中的回合保持原模式。","agent_max_iterations":"本轮请求允许的最多 Agent 迭代次数。","agent_command_timeout":"命令等待时间，单位为秒。","smart_match_threshold":"命令智能匹配阈值，范围 0–100%。","idle_message_interval":"空闲状态提示的间隔，单位为秒。"};
+    const notes={"response_mode":"三端共用流式开关。网页和 CLI 实时显示，Bot 每约 3 秒更新一批正文；非流式等待完整结果。","thinking_level":"选择模型思考深度；不同模型支持范围不同。","text_stitch_mode":"控制连续回复的拼接方式。","global_depth":"参与后续请求的历史深度，不会删除聊天记录。","stream_timeout":"等待模型回复的超时；0 使用自动策略。","auto_retry_enabled":"模型请求尚未产出正文前若命中下方报错关键词，自动退避重试（默认开启）。","auto_retry_max_attempts":"单次请求最多自动重试次数（1–20）。","auto_retry_keywords":"用逗号或换行分隔，大小写不敏感。例如：429, 502, 503, RESOURCE_EXHAUSTED, upstream stream closed。","agent_mode":"允许 Agent 按现有权限执行工具。","agent_call_mode":"Tool call／正则围栏；切换影响下一次新请求，运行中的回合保持原模式。","agent_max_iterations":"本轮请求允许的最多 Agent 迭代次数。","agent_command_timeout":"命令等待时间，单位为秒。","smart_match_threshold":"命令智能匹配阈值，范围 0–100%。","idle_message_interval":"空闲状态提示的间隔，单位为秒。"};
     const rows=el('div',{class:'wb-setting-rows'});
     for(const [key,label,type] of fields){
       const control=type==='bool'?check(label,key,settings.values[key]):type==='select'?select(label,key,settings.options[key],settings.values[key]):field(label,key,settings.values[key],type);
       const input=control.querySelector('input,select');
-      if(type==='number'&&input){input.min=key==='global_depth'?'1':'0';input.step='1';if(key==='smart_match_threshold')input.max='100';}
+      if(type==='number'&&input){input.min=(key==='global_depth'||key==='auto_retry_max_attempts')?'1':'0';input.step='1';if(key==='smart_match_threshold')input.max='100';if(key==='auto_retry_max_attempts')input.max='20';}
+      if(key==='auto_retry_keywords'&&input)input.placeholder='429, 502, 503, RESOURCE_EXHAUSTED';
       const row=el('div',{class:'wb-setting-row'},
         el('div',{class:'wb-setting-info'},el('span',{class:'wb-setting-title'},label),el('p',{class:'wb-setting-note'},notes[key])),
         el('div',{class:'wb-setting-control'+(type==='bool'?' is-toggle':'')},control));

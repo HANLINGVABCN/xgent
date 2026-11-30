@@ -1187,6 +1187,62 @@ async def handle_button_click(update: Update, context: ContextTypes.DEFAULT_TYPE
                 parse_mode=constants.ParseMode.HTML
             )
 
+        elif data == "cmd_auto_retry":
+            await query.message.edit_text(
+                build_auto_retry_settings_text(),
+                reply_markup=get_auto_retry_settings_menu(),
+                parse_mode=constants.ParseMode.HTML
+            )
+
+        elif data == "toggle_auto_retry":
+            new_flag = not normalize_bool(UserDataManager.get('auto_retry_enabled', DEFAULT_AUTO_RETRY_ENABLED), DEFAULT_AUTO_RETRY_ENABLED)
+            UserDataManager.set('auto_retry_enabled', new_flag)
+            await UserDataManager.save_config('auto_retry_enabled', new_flag)
+            await GlobalRecorder.record_system_op(f"报错自动重试切换为: {'开启' if new_flag else '关闭'}")
+            await query.message.edit_text(
+                build_auto_retry_settings_text(),
+                reply_markup=get_auto_retry_settings_menu(),
+                parse_mode=constants.ParseMode.HTML
+            )
+
+        elif data == "set_auto_retry_attempts_custom":
+            UserDataManager.set('state', BotState.SET_AUTO_RETRY_MAX_ATTEMPTS)
+            await query.message.reply_text(
+                f"🔄 请输入自定义自动重试次数（{MIN_AUTO_RETRY_MAX_ATTEMPTS}–{MAX_AUTO_RETRY_MAX_ATTEMPTS}）。\n"
+                "例如: 3、5次。发送 cancel 取消。"
+            )
+
+        elif data.startswith("set_auto_retry_attempts_"):
+            attempts = normalize_auto_retry_max_attempts(data.rsplit("_", 1)[1])
+            UserDataManager.set('auto_retry_max_attempts', attempts)
+            await UserDataManager.save_config('auto_retry_max_attempts', attempts)
+            await GlobalRecorder.record_system_op(f"设置报错自动重试次数: {attempts} 次")
+            await query.message.edit_text(
+                build_auto_retry_settings_text(),
+                reply_markup=get_auto_retry_settings_menu(),
+                parse_mode=constants.ParseMode.HTML
+            )
+
+        elif data == "set_auto_retry_keywords_custom":
+            UserDataManager.set('state', BotState.SET_AUTO_RETRY_KEYWORDS)
+            current_kw = normalize_auto_retry_keywords(UserDataManager.get('auto_retry_keywords', DEFAULT_AUTO_RETRY_KEYWORDS))
+            await query.message.reply_text(
+                "🔄 请输入触发自动重试的报错关键词（逗号或换行分隔，大小写不敏感）。\n"
+                f"当前：{current_kw or '（空）'}\n"
+                "例如: 429, 502, 503, RESOURCE_EXHAUSTED, upstream stream closed\n"
+                "发送 cancel 取消。"
+            )
+
+        elif data == "reset_auto_retry_keywords":
+            UserDataManager.set('auto_retry_keywords', DEFAULT_AUTO_RETRY_KEYWORDS)
+            await UserDataManager.save_config('auto_retry_keywords', DEFAULT_AUTO_RETRY_KEYWORDS)
+            await GlobalRecorder.record_system_op("已恢复默认报错自动重试关键词")
+            await query.message.edit_text(
+                build_auto_retry_settings_text(),
+                reply_markup=get_auto_retry_settings_menu(),
+                parse_mode=constants.ParseMode.HTML
+            )
+
         elif data == "cmd_set_agent_max_iterations":
             current_iterations = UserDataManager.get('agent_max_iterations', DEFAULT_AGENT_MAX_ITERATIONS)
             await query.message.edit_text(

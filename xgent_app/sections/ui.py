@@ -547,6 +547,8 @@ def get_timeout_settings_menu():
     idle_interval = UserDataManager.get('idle_message_interval', DEFAULT_IDLE_MESSAGE_INTERVAL)
     global_depth = UserDataManager.get('global_depth', 30)
     smart_match = UserDataManager.get('smart_match_threshold', 90)
+    retry_on = normalize_bool(UserDataManager.get('auto_retry_enabled', DEFAULT_AUTO_RETRY_ENABLED), DEFAULT_AUTO_RETRY_ENABLED)
+    retry_max = normalize_auto_retry_max_attempts(UserDataManager.get('auto_retry_max_attempts', DEFAULT_AUTO_RETRY_MAX_ATTEMPTS))
     return InlineKeyboardMarkup([
         [InlineKeyboardButton(f"📊 深度：{global_depth}条", callback_data="cmd_set_global_depth"),
          InlineKeyboardButton(f"🎯 智能匹配：{smart_match}%", callback_data="cmd_set_smart_match")],
@@ -554,7 +556,8 @@ def get_timeout_settings_menu():
          InlineKeyboardButton(f"⌨️ 命令等待：{_fmt_command_timeout(command_timeout)}", callback_data="cmd_set_command_timeout")],
         [InlineKeyboardButton(f"🔁 Agent轮数：{_fmt_agent_max_iterations(agent_max_iterations)}", callback_data="cmd_set_agent_max_iterations"),
          InlineKeyboardButton(f"💭 空闲提醒：{_fmt_idle_message_interval(idle_interval)}", callback_data="cmd_set_idle_message_interval")],
-        [InlineKeyboardButton("💵 模型价格表", callback_data="menu_price_table")],
+        [InlineKeyboardButton(f"🔄 报错重试：{'开' if retry_on else '关'} ({retry_max}次)", callback_data="cmd_auto_retry"),
+         InlineKeyboardButton("💵 模型价格表", callback_data="menu_price_table")],
         [InlineKeyboardButton("🔙 返回", callback_data="menu_more_settings")]
     ])
 
@@ -565,6 +568,8 @@ def build_timeout_settings_text() -> str:
     idle_interval = UserDataManager.get('idle_message_interval', DEFAULT_IDLE_MESSAGE_INTERVAL)
     global_depth = UserDataManager.get('global_depth', 30)
     smart_match = UserDataManager.get('smart_match_threshold', 90)
+    retry_on = normalize_bool(UserDataManager.get('auto_retry_enabled', DEFAULT_AUTO_RETRY_ENABLED), DEFAULT_AUTO_RETRY_ENABLED)
+    retry_max = normalize_auto_retry_max_attempts(UserDataManager.get('auto_retry_max_attempts', DEFAULT_AUTO_RETRY_MAX_ATTEMPTS))
     return (
         "🎚️ <b>参数设置</b>\n"
         "━━━━━━━━━━━━━━\n"
@@ -573,11 +578,43 @@ def build_timeout_settings_text() -> str:
         f"💬 AI回复超时：<b>{_fmt_timeout(ai_timeout)}</b>\n"
         f"⌨️ 命令等待窗口：<b>{_fmt_command_timeout(command_timeout)}</b>\n"
         f"🔁 Agent最大轮数：<b>{_fmt_agent_max_iterations(agent_max_iterations)}</b>\n"
+        f"🔄 报错自动重试：<b>{'开启' if retry_on else '关闭'}（最多 {retry_max} 次）</b>\n"
         f"💭 空闲提醒间隔：<b>{_fmt_idle_message_interval(idle_interval)}</b>\n\n"
         "记忆深度按模型可见消息计数（不含 token 提示和轮次状态），不是问答轮数；智能匹配阈值控制协议块 nonce 相似度达到多少时容错执行（100% = 只精确匹配）；"
         "AI回复超时控制等待模型响应的时间；命令等待窗口控制 run 的最长等待，也是 shell 状态判断的硬上限；"
         "Agent最大轮数控制从最近一条真实用户消息开始，系统结果继续调用 AI 的累计次数；"
+        "报错自动重试会在命中设定关键词（如 429、502）且尚未出字时自动退避重试；"
         "空闲提醒间隔控制用户多久没发消息后自动生成一条提醒回复。"
+    )
+
+
+def get_auto_retry_settings_menu():
+    enabled = normalize_bool(UserDataManager.get('auto_retry_enabled', DEFAULT_AUTO_RETRY_ENABLED), DEFAULT_AUTO_RETRY_ENABLED)
+    current = normalize_auto_retry_max_attempts(UserDataManager.get('auto_retry_max_attempts', DEFAULT_AUTO_RETRY_MAX_ATTEMPTS))
+    def btn(n: int) -> InlineKeyboardButton:
+        return InlineKeyboardButton(f"{'✅ ' if current == n else ''}{n}次", callback_data=f"set_auto_retry_attempts_{n}")
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton(f"🔄 自动重试：{'✅ 已开启（点击关闭）' if enabled else '⛔ 已关闭（点击开启）'}", callback_data="toggle_auto_retry")],
+        [btn(1), btn(2), btn(3), btn(5)],
+        [InlineKeyboardButton("✍️ 自定义次数", callback_data="set_auto_retry_attempts_custom"),
+         InlineKeyboardButton("✍️ 设置关键词", callback_data="set_auto_retry_keywords_custom")],
+        [InlineKeyboardButton("♻️ 恢复默认关键词", callback_data="reset_auto_retry_keywords")],
+        [InlineKeyboardButton("🔙 返回", callback_data="menu_timeout_settings")]
+    ])
+
+
+def build_auto_retry_settings_text() -> str:
+    enabled = normalize_bool(UserDataManager.get('auto_retry_enabled', DEFAULT_AUTO_RETRY_ENABLED), DEFAULT_AUTO_RETRY_ENABLED)
+    attempts = normalize_auto_retry_max_attempts(UserDataManager.get('auto_retry_max_attempts', DEFAULT_AUTO_RETRY_MAX_ATTEMPTS))
+    keywords = normalize_auto_retry_keywords(UserDataManager.get('auto_retry_keywords', DEFAULT_AUTO_RETRY_KEYWORDS))
+    return (
+        "🔄 <b>报错自动重试设置</b>\n"
+        "━━━━━━━━━━━━━━\n"
+        f"状态：<b>{'开启' if enabled else '关闭'}</b>\n"
+        f"最大重试次数：<b>{attempts} 次</b>\n"
+        f"触发关键词：<code>{safe_text(keywords or '（空）')}</code>\n\n"
+        "模型尚未产出正文/工具调用前，若报错包含任一关键词（大小写不敏感），将自动退避重试。\n"
+        "也支持命令：<code>/retry on|off</code>、<code>/retry 次数</code>、<code>/retry kw 429, 502</code>、<code>/retry reset</code>。"
     )
 
 def get_smart_match_menu():

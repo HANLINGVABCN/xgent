@@ -66,7 +66,7 @@ async def main():
                 assert 'AttachmentContextError:' not in text and '没有自动减少附件' not in text
                 assert 'EOF' in frames
                 assert not any(r['msg_type']=='ai_reply' for r in rows)
-                assert any(m['content']==text and m['role']=='user' for m in context)
+                assert any(text in m['content'] and m['content'].startswith('[系统报错，非模型回复] ') and m['role']=='assistant' for m in context)
                 h.error=None
                 await h.turn('what failed?')
                 texts,_,_=unpack_request(h.requests[-1])
@@ -175,7 +175,7 @@ async def main():
             await h.db.close()
             await h.db._get_conn()
             context=await h.db.get_conversation_messages(100)
-            assert any(r['content']==once for r in context)
+            assert any(r['role']=='assistant' and r['content']=='[系统报错，非模型回复] '+once for r in context)
             old_generation=await h.db.get_attachment_generation()
             await h.db.clear_all_conversation_memory()
             old_error=ValueError('old failure')

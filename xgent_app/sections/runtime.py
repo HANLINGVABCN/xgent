@@ -257,6 +257,7 @@ def build_application() -> Any:
         ("compress", cmd_compress),
         ("depth", cmd_depth_menu),
         ("params", cmd_timeout_menu),
+        ("retry", cmd_auto_retry),
         ("thinking", cmd_thinking_menu),
         ("web", cmd_web_menu),
         ("agent", cmd_toggle_agent),

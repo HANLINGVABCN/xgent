@@ -671,6 +671,22 @@ async def begin_turn(db, scope, code_root: str | Path | None = None,
     return turn_id
 
 
+async def reopen_turn(db, scope, turn_id: str) -> str:
+    """Reopen an existing turn for retrying its last assistant response."""
+    if not turn_id:
+        return await begin_turn(db, scope)
+    async with db._transaction() as conn:
+        cursor = await conn.execute(
+            "UPDATE conversation_turns SET run_id=?,status='running',finished_at=NULL,error=NULL "
+            "WHERE id=? AND conversation_id=? AND status<>'withdrawn'",
+            (scope.run_id, turn_id, scope.conversation_id),
+        )
+        updated = cursor.rowcount
+    if updated:
+        return turn_id
+    return await begin_turn(db, scope)
+
+
 async def finish_turn(db, scope, turn_id: str, code_root: str | Path | None = None,
                       objects: str | Path | None = None,
                       status: str = 'completed', error: str | None = None) -> None:
@@ -693,7 +709,7 @@ async def finish_turn(db, scope, turn_id: str, code_root: str | Path | None = No
         return
     async with db._transaction() as write:
         cursor = await write.execute(
-            "SELECT MIN(id) first_id,MAX(CASE WHEN msg_type='ai_reply' THEN id END) final_id "
+            "SELECT MIN(id) first_id,MAX(CASE WHEN msg_type IN ('ai_reply','runtime_error') THEN id END) final_id "
             "FROM global_messages WHERE turn_id=?", (turn_id,))
         row = await cursor.fetchone()
         await cursor.close()
@@ -929,6 +945,19 @@ class ConversationBranchService:
             await asyncio.sleep(0.05)
         return dict(row) if row else None
 
+    async def _effective_final_record_id(self, turn: dict) -> int | None:
+        conn = await self.db._get_conn()
+        cursor = await conn.execute(
+            "SELECT MAX(id) last_id FROM global_messages WHERE turn_id=? AND withdrawn=0 "
+            "AND msg_type IN ('ai_reply','runtime_error')",
+            (turn['id'],),
+        )
+        row = await cursor.fetchone()
+        await cursor.close()
+        stored = turn.get('final_record_id') or 0
+        latest = int(row['last_id']) if row and row['last_id'] is not None else 0
+        return max(stored, latest) or None
+
     async def _anchor(self, conversation_id: str, record_id: int, mode: str):
         record = await self._record(conversation_id, record_id)
         turn = await self._turn(record.get('turn_id'))
@@ -940,9 +969,11 @@ class ConversationBranchService:
             snapshot_id = turn.get('before_snapshot_id') if turn and turn.get('snapshot_complete') else None
             boundary = (await self._turn_bounds(turn['id']))[0] - 1 if turn else record_id - 1
         elif mode == 'assistant':
-            if record['msg_type'] != 'ai_reply' or record['role'] != 'assistant':
-                raise BranchingError('只能从完整 AI 回答创建分支')
-            if turn and turn.get('final_record_id') != record_id:
+            if record['msg_type'] not in {'ai_reply', 'runtime_error'} or (
+                record['msg_type'] == 'ai_reply' and record['role'] != 'assistant'
+            ):
+                raise BranchingError('只能从完整 AI 回答或回合末尾报错创建分支')
+            if turn and await self._effective_final_record_id(turn) != record_id:
                 raise BranchingError('这不是该回合的最终 AI 回答')
             snapshot_id = turn.get('after_snapshot_id') if turn and turn.get('snapshot_complete') else None
             boundary = (await self._turn_bounds(turn['id']))[1] if turn else record_id
@@ -1489,6 +1520,147 @@ class ConversationBranchService:
                     'telegram_logical_message_ids': sorted(logical_ids)}
         await self._save_request(data.get('request_id'), 'withdraw', conversation_id, response)
         return response
+
+    async def prepare_retry_last_reply(self, conversation_id: str, record_id: int | None = None) -> dict:
+        """Withdraw only the conversation's last AI reply/error so it can be regenerated."""
+        session = await self._session(conversation_id)
+        if session.get('archived'):
+            raise BranchingError('归档对话不能重试，请先恢复到原分组。')
+        conn = await self.db._get_conn()
+        cursor = await conn.execute(
+            "SELECT COUNT(*) n FROM message_queue WHERE conversation_id=? AND status IN ('pending','paused','claimed')",
+            (conversation_id,),
+        )
+        queued = int((await cursor.fetchone())['n'])
+        await cursor.close()
+        cursor = await conn.execute(
+            "SELECT state FROM message_queue_controls WHERE conversation_id=?",
+            (conversation_id,),
+        )
+        control = await cursor.fetchone()
+        await cursor.close()
+        if queued or (control and control['state'] == 'ask'):
+            raise BranchingError('仍有待发消息或表单等待处理，请先完成后再重试。')
+        cursor = await conn.execute(
+            "SELECT COUNT(*) n FROM conversation_turns WHERE conversation_id=? AND status='running'",
+            (conversation_id,),
+        )
+        running = bool(int((await cursor.fetchone())['n']))
+        await cursor.close()
+        if running:
+            raise BranchingError('当前对话仍在执行，请等待回答结束或停止后再重试。')
+
+        cursor = await conn.execute(
+            "SELECT * FROM global_messages WHERE session_id=? AND withdrawn=0 "
+            "AND msg_type IN ('ai_reply','runtime_error','user_text','user_file','user_photo','command') "
+            "ORDER BY id DESC LIMIT 20",
+            (conversation_id,),
+        )
+        tail_rows = [dict(row) for row in await cursor.fetchall()]
+        await cursor.close()
+        latest = None
+        for candidate in tail_rows:
+            meta = _metadata(candidate.get('metadata'))
+            if meta.get('ui_only') or meta.get('ui_audit'):
+                continue
+            latest = candidate
+            break
+        if latest is None or latest['msg_type'] not in {'ai_reply', 'runtime_error'}:
+            raise BranchingError('只能重试最后一条 AI 回复')
+        target_id = int(latest['id'])
+        if record_id is not None and int(record_id) != target_id:
+            raise BranchingError('只能重试最后一条 AI 回复')
+
+        cursor = await conn.execute(
+            'SELECT id,metadata,msg_type,source_record_id,chat_id FROM global_messages '
+            'WHERE session_id=? AND withdrawn=0 AND id>=?',
+            (conversation_id, target_id),
+        )
+        native_ids, logical_ids = set(), set()
+        from .web_history import _section_ns
+        from .telegram_records import _bot_id, source_bot_id, INSTANCE, logical_message_belongs_to
+        namespace = _section_ns() or {}
+        expected_bot = _bot_id(namespace.get('_web_real_bot')) or source_bot_id()
+        outbox = namespace.get('get_web_outbox', lambda: None)()
+        for row in await cursor.fetchall():
+            metadata = _metadata(row['metadata'])
+            deliveries = [metadata.get(key) for key in ('telegram_delivery', 'telegram_native_parts')]
+            if row['source_record_id'] is not None and not any(
+                isinstance(item, dict) and item.get('conversation_id') == conversation_id
+                and item.get('record_id') == row['id'] for item in deliveries
+            ):
+                continue
+            for key in ('telegram_delivery', 'telegram_native_parts'):
+                delivery = metadata.get(key) or {}
+                if isinstance(delivery, dict) and (
+                    expected_bot is not None and delivery.get('bot_id') not in {None, expected_bot}
+                    or delivery.get('conversation_id') not in {None, conversation_id}
+                    or delivery.get('record_id') not in {None, row['id']}
+                    or delivery.get('chat_id') not in {None, row['chat_id']}
+                ):
+                    continue
+                if isinstance(delivery, dict):
+                    native_ids.update(mid for mid in delivery.get('ids', []) if type(mid) is int and mid > 0)
+            if metadata.get('telegram_logical_instance') == INSTANCE:
+                logical_ids.update(mid for mid in metadata.get('telegram_logical_ids', []) if type(mid) is int)
+            reply = metadata.get('telegram_reply') or {}
+            if isinstance(reply, dict) and metadata.get('telegram_logical_instance') == INSTANCE:
+                logical_ids.update(mid for mid in reply.get('message_ids', []) if type(mid) is int)
+            live = metadata.get('web_live')
+            if isinstance(live, dict) and outbox and live.get('epoch') == outbox.snapshot()['epoch']:
+                logical_ids.update(mid for mid in live.get('message_ids', []) if type(mid) is int)
+        await cursor.close()
+        logical_ids = {mid for mid in logical_ids if logical_message_belongs_to(mid, conversation_id)}
+
+        async with self.db._transaction() as conn:
+            cursor = await conn.execute(
+                'SELECT * FROM global_messages WHERE session_id=? AND withdrawn=0 AND id<? ORDER BY id',
+                (conversation_id, target_id),
+            )
+            remaining_rows = await cursor.fetchall()
+            await cursor.close()
+            model_rows = self.db.conversation_records_to_messages(remaining_rows)
+            if not model_rows:
+                raise BranchingError('缺少可重试的对话上下文')
+            await conn.execute(
+                'UPDATE global_messages SET withdrawn=1 WHERE session_id=? AND id>=?',
+                (conversation_id, target_id),
+            )
+            await conn.execute(
+                'UPDATE ui_messages SET withdrawn=1 WHERE conversation_id=? AND timestamp>=?',
+                (conversation_id, latest['timestamp']),
+            )
+            await conn.execute('DELETE FROM chat_messages WHERE session_id=?', (conversation_id,))
+            now = time.time()
+            for message in model_rows:
+                if isinstance(message.get('content'), str):
+                    await conn.execute(
+                        'INSERT INTO chat_messages(session_id,role,content,timestamp) VALUES(?,?,?,?)',
+                        (conversation_id, message['role'], message['content'], now),
+                    )
+            await conn.execute('UPDATE chat_sessions SET last_active=? WHERE id=?', (now, conversation_id))
+            resume_turn_id = latest.get('turn_id')
+            if resume_turn_id:
+                cursor = await conn.execute(
+                    'SELECT COUNT(*) n FROM global_messages WHERE session_id=? AND turn_id=? AND withdrawn=0',
+                    (conversation_id, resume_turn_id),
+                )
+                has_turn_rows = int((await cursor.fetchone())['n']) > 0
+                await cursor.close()
+                if not has_turn_rows:
+                    await conn.execute(
+                        "UPDATE conversation_turns SET status='withdrawn' WHERE id=?",
+                        (resume_turn_id,),
+                    )
+                    resume_turn_id = None
+        return {
+            'ok': True,
+            'conversation_id': conversation_id,
+            'record_id': target_id,
+            'resume_turn_id': resume_turn_id,
+            'telegram_native_message_ids': sorted(native_ids),
+            'telegram_logical_message_ids': sorted(logical_ids),
+        }
 
 
 _EFFECT_WARNINGS = {

@@ -325,11 +325,11 @@ class WebOutbox:
         view; their durable counterpart is served by display history.
         """
         kind = frame.get('type')
-        if kind in {'turn_end', 'turn_error', 'generation_end', 'history_reset', 'context_reset', 'conversation_deleted'}:
+        if kind in {'turn_end', 'turn_error', 'generation_end', 'history_reset', 'context_reset', 'conversation_deleted', 'conversation_withdrawn'}:
             cid, run_id = frame.get('conversation_id'), frame.get('run_id')
             for key, (saved, size) in list(self._inflight.items()):
                 if (not cid or saved.get('conversation_id') == cid) and (
-                    kind in {'history_reset', 'context_reset', 'conversation_deleted'} or saved.get('run_id') == run_id
+                    kind in {'history_reset', 'context_reset', 'conversation_deleted', 'conversation_withdrawn'} or saved.get('run_id') == run_id
                 ):
                     self._inflight.pop(key, None)
                     self._inflight_bytes -= size

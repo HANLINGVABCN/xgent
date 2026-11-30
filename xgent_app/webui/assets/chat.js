@@ -1375,6 +1375,7 @@ import {readHistory,canRetryHistory} from './history-loader.js';
     updateSendAvailability();
     btnStop.classList.toggle("hidden", !busy);
     botAvatar.classList.toggle("pulsing", busy);
+    log.querySelectorAll('.retry-message-action').forEach(btn => { btn.disabled = conversationBusy; });
     setConnState(currentConnState);
     var running=window.XGentConversations?.running;
     if (busy && (!running || running.conversation_id===selectedConversationId)) showTyping(); else hideTyping();
@@ -1687,19 +1688,45 @@ import {readHistory,canRetryHistory} from './history-loader.js';
   function setConversationActions(entry,message){
     if(message&&message.id==null&&Number.isSafeInteger(message.record_id))message={...message,id:message.record_id};
     if(!entry?.bubble||!message?.conversation_actions||!Number.isSafeInteger(message.id))return;
-    var bar=entry.bubble.querySelector('.msg-actions');if(!bar)return;
+    var bar=entry.bubble.querySelector('.msg-actions');
+    if(!bar&&entry.messageType==='runtime_error'){
+      bar=document.createElement('div');bar.className='msg-actions';
+      var btnCp=document.createElement('button');btnCp.className='act-btn copy-message-action';btnCp.type='button';
+      btnCp.title='复制全文';btnCp.setAttribute('aria-label','复制报错内容');btnCp.innerHTML=svgIcon('copy');
+      btnCp.addEventListener('click',function(e){e.stopPropagation();copyText(messageCopyText(entry)).then(function(){flashCopied(btnCp,false);}).catch(function(){toast('复制失败');});});
+      bar.appendChild(btnCp);
+      entry.actions=bar;
+      if(entry.footer)entry.footer.append(bar);else entry.bubble.appendChild(bar);
+    }
+    if(!bar)return;
     var actions=message.conversation_actions;
     entry.conversationActions=message;
+    if(message.turn_id)entry.row.dataset.turnId=String(message.turn_id);
     if(actions.branch_mode==='user'&&message.turn_id){
       var firstUser=log.querySelector(`.msg-row.user[data-turn-id="${CSS.escape(String(message.turn_id))}"]`);
       if(firstUser&&firstUser!==entry.row)return;
     }
     if(actions.branch_mode==='assistant'&&message.turn_id){
-      log.querySelectorAll(`.msg-row.ai[data-turn-id="${CSS.escape(String(message.turn_id))}"]`).forEach(row=>{
-        if(row!==entry.row)row.querySelectorAll('.conversation-action').forEach(btn=>btn.remove());
+      var turnSelector=`.msg-row.ai[data-turn-id="${CSS.escape(String(message.turn_id))}"], .msg-row.sys[data-turn-id="${CSS.escape(String(message.turn_id))}"]`;
+      log.querySelectorAll(turnSelector).forEach(row=>{
+        if(row!==entry.row){
+          row.querySelectorAll('.conversation-action').forEach(btn=>btn.remove());
+          if(row._chatEntry)syncMessageChrome(row._chatEntry);
+        }
       });
     }
     bar.querySelectorAll('.conversation-action').forEach(button=>button.remove());
+    if(actions.retry&&!window.XGentConversations?.archived){
+      log.querySelectorAll('.retry-message-action').forEach(btn=>{
+        var owner=btn.closest('.msg-row');
+        btn.remove();
+        if(owner&&owner!==entry.row&&owner._chatEntry)syncMessageChrome(owner._chatEntry);
+      });
+      var retry=conversationActionButton('rotate','重试此回复',()=>retryLastReply(message,retry));
+      retry.classList.add('retry-message-action');
+      retry.disabled=conversationBusy;
+      bar.appendChild(retry);
+    }
     if(actions.branch_mode&&!window.XGentConversations?.archived){
       var fork=conversationActionButton('fork-chat','分支到新聊天',()=>openBranchDialog(message,actions.branch_mode));
       fork.classList.add('branch-message-action');
@@ -1709,11 +1736,43 @@ import {readHistory,canRetryHistory} from './history-loader.js';
     syncMessageChrome(entry);
   }
 
+  async function retryLastReply(message,button){
+    if(window.XGentConversations?.archived){toast('归档对话不能重试，请先恢复。',true);return;}
+    if(conversationBusy){toast('当前对话正在执行，请等待完成或停止后再重试。',true);return;}
+    var cid=message.conversation_id||selectedConversationId;
+    var requestId=queueRequestId();
+    if(button)button.disabled=true;
+    try{
+      recentWithdrawRequests.add(requestId);
+      if(recentWithdrawRequests.size>50)recentWithdrawRequests.delete(recentWithdrawRequests.values().next().value);
+      await api('/api/workbench/conversations/retry',{method:'POST',body:JSON.stringify({conversation_id:cid,record_id:message.id,request_id:requestId})});
+      if(cid===selectedConversationId){
+        historyAnchor=null;viewingPast=false;newFrames=0;
+        setBusy(true);
+        await resync(true,true);
+      }
+      toast('正在重新生成最后一条回复…');
+    }catch(error){
+      recentWithdrawRequests.delete(requestId);
+      if(button)button.disabled=conversationBusy;
+      var stale=error&&(error.status===409||/最后一条|不存在|已撤回/.test(String(error.message||'')));
+      if(stale&&cid===selectedConversationId){
+        historyAnchor=null;viewingPast=false;newFrames=0;
+        resync(true,true).catch(function(){});
+      }
+      toast(error.message||'重试失败，请稍后再试',true);
+    }
+  }
+
   function reconcileUnboundUserMessages(){
     if(loggedOut||!selectedConversationId)return;
     const rows=Array.from(log.querySelectorAll('.msg-row.user')).filter(row=>!row.dataset.recordId||!row._chatEntry?.conversationActions);
-    if(!rows.length)return;
-    const cid=selectedConversationId,generation=historyGen,ids=rows.map(row=>row.dataset.recordId).filter(Boolean);
+    const errorRows=Array.from(log.querySelectorAll('.msg-row.sys[data-record-id]')).filter(row=>row._chatEntry?.messageType==='runtime_error'&&!row._chatEntry?.conversationActions);
+    const assistantTail=Array.from(log.querySelectorAll('.msg-row.ai[data-record-id], .msg-row.sys[data-record-id]'))
+      .filter(row=>row.classList.contains('ai')||row._chatEntry?.messageType==='runtime_error').slice(-1);
+    if(!rows.length&&!errorRows.length&&!assistantTail.length)return;
+    const cid=selectedConversationId,generation=historyGen;
+    const ids=Array.from(new Set([...rows,...errorRows,...assistantTail].map(row=>row.dataset.recordId).filter(Boolean)));
     const paths=[];
     if(rows.some(row=>!row.dataset.recordId))paths.push('/api/workbench/history?limit=50');
     for(let index=0;index<ids.length;index+=100)paths.push('/api/workbench/history?presentation_ids='+ids.slice(index,index+100).join(','));
@@ -1721,7 +1780,10 @@ import {readHistory,canRetryHistory} from './history-loader.js';
       if(cid!==selectedConversationId||generation!==historyGen)return;
       for(const data of results)for(const message of data.messages||[]){
         const existing=byMessageId['history:'+(message.record_id??message.id)];
-        if(existing)setConversationActions(existing,message);
+        if(existing){
+          if(message.turn_id)existing.row.dataset.turnId=String(message.turn_id);
+          setConversationActions(existing,message);
+        }
         else if(message.role==='user')putHistoryFrame(message,streamEpoch);
       }
     }).catch(function(){});
@@ -1739,7 +1801,7 @@ import {readHistory,canRetryHistory} from './history-loader.js';
     try{
       var preview=await api('/api/workbench/conversations/branch/preview',{method:'POST',body:JSON.stringify({conversation_id:cid,record_id:message.id,mode})});
       box.replaceChildren();
-      box.append(actionNode('p',mode==='user'?'新分支会停在这条消息之前，并把原文字放回输入框。':'新分支会保留到这次完整回答结束。'));
+      box.append(actionNode('p',mode==='user'?'新分支会停在这条消息之前，并把原文字放回输入框。':(message.msg_type==='runtime_error'?'新分支会保留到这条报错记录结束。':'新分支会保留到这次完整回答结束。')));
       box.append(actionNode('p','分支只复制对话记录，不复制或回滚任何本地文件。','wb-note'));
       if(preview.has_attachments)box.append(actionNode('p','原附件会作为不可变引用进入新分支草稿，不会覆盖来源附件。','wb-note'));
       var controls=actionNode('div',null,'wb-actions'),cancel=actionButton('取消',closeAction),confirm=actionButton('创建分支',async()=>{
@@ -1754,6 +1816,7 @@ import {readHistory,canRetryHistory} from './history-loader.js';
     }catch(error){box.replaceChildren(actionMessage(error.message,true),actionButton('关闭',closeAction));}
   }
 
+  var recentWithdrawRequests=new Set();
   async function openWithdrawDialog(message){
     var cid=message.conversation_id||selectedConversationId;
     var box=dialogSummary('正在检查撤回范围…',[]);showAction('撤回此消息及之后',box);
@@ -1771,13 +1834,39 @@ import {readHistory,canRetryHistory} from './history-loader.js';
         confirm.disabled=true;
         try{
           var requestId=confirm.dataset.requestId||(confirm.dataset.requestId=queueRequestId());
+          recentWithdrawRequests.add(requestId);
+          if(recentWithdrawRequests.size>50)recentWithdrawRequests.delete(recentWithdrawRequests.values().next().value);
           var result=await api('/api/workbench/conversations/withdraw',{method:'POST',body:JSON.stringify({conversation_id:cid,record_id:message.id,turn_id:preview.turn_id,current_digest:preview.current_digest,confirm:true,request_id:requestId})});
           restoreQueuedDraft(cid,result.draft?.text??message.content??message.text??'','withdraw:'+requestId);
           setServerDraft(cid,result.draft);
-          closeAction();if(cid===selectedConversationId)await resync(true,true);toast(result.telegram_sync_warning||'消息已撤回，原文已放回输入框',!!result.telegram_sync_warning);
+          closeAction();
+          if(cid===selectedConversationId){
+            historyAnchor=null;viewingPast=false;newFrames=0;
+            await resync(true,true);
+          }
+          toast(result.telegram_sync_warning||'消息已撤回，原文已放回输入框',!!result.telegram_sync_warning);
+        }catch(error){
+          recentWithdrawRequests.delete(confirm.dataset.requestId);
+          var stale=error&&(error.status===409||/不存在|已撤回/.test(String(error.message||'')));
+          if(stale&&cid===selectedConversationId){
+            historyAnchor=null;viewingPast=false;newFrames=0;
+            resync(true,true).catch(function(){});
+          }
+          box.replaceChildren(actionMessage(error.message||'撤回失败，请重试',true),
+            ...(stale?[actionNode('p','已自动同步最新对话记录。','wb-note')]:[]),
+            actionButton('关闭',closeAction));
         }finally{confirm.disabled=false;}
       },'danger');controls.append(actionButton('取消',closeAction),confirm);box.append(controls);
-    }catch(error){box.replaceChildren(actionMessage(error.message,true),actionButton('关闭',closeAction));}
+    }catch(error){
+      var stale=error&&(error.status===409||/不存在|已撤回/.test(String(error.message||'')));
+      if(stale&&cid===selectedConversationId){
+        historyAnchor=null;viewingPast=false;newFrames=0;
+        resync(true,true).catch(function(){});
+      }
+      box.replaceChildren(actionMessage(error.message,true),
+        ...(stale?[actionNode('p','检测到消息状态已变化，已自动同步最新对话记录。','wb-note')]:[]),
+        actionButton('关闭',closeAction));
+    }
   }
 
   async function openApplyBranchDialog(){
@@ -2016,6 +2105,7 @@ import {readHistory,canRetryHistory} from './history-loader.js';
       removeEntry(d);
       delete byMessageId[deletedId];
     } else if (frame.type === "user_message") {
+      log.querySelectorAll('.retry-message-action').forEach(btn=>btn.remove());
       putTextFrame("user", frame);
       hideTyping();
     } else if (frame.type === "notice") {
@@ -2064,6 +2154,13 @@ import {readHistory,canRetryHistory} from './history-loader.js';
         reconcileAfterTurn = false;
         // Restore failures and retry controls are durable after the archive switch.
         if (frame.committed) resync(true,true).catch(function(){});
+      }
+    } else if (frame.type === "conversation_withdrawn") {
+      if (frame.request_id && recentWithdrawRequests.has(frame.request_id)) return;
+      if (!frame.conversation_id || frame.conversation_id === selectedConversationId) {
+        historyAnchor = null; viewingPast = false; newFrames = 0;
+        pendingFrames = [];
+        resync(true, true).catch(function () {});
       }
     } else if (frame.type === "history_reset" || frame.type === "context_reset") {
       cancelUploads("记忆已清空");
@@ -3305,6 +3402,9 @@ import {readHistory,canRetryHistory} from './history-loader.js';
     { key: "text_stitch_mode", label: "文字拼接模式", type: "select" },
     { key: "global_depth", label: "全局记忆轮数", type: "number", min: 1 },
     { key: "agent_max_iterations", label: "Agent 最大迭代轮数", type: "number", min: 1 },
+    { key: "auto_retry_enabled", label: "报错自动重试", type: "bool" },
+    { key: "auto_retry_max_attempts", label: "自动重试次数", type: "number", min: 1 },
+    { key: "auto_retry_keywords", label: "触发重试关键词", type: "text" },
     { key: "stream_timeout", label: "流式回复超时(秒, 0=不限)", type: "number", min: 0 },
     { key: "agent_command_timeout", label: "命令等待超时(秒)", type: "number", min: 5 },
     { key: "idle_message_interval", label: "空闲提醒间隔(秒, 0=关闭)", type: "number", min: 0 },
