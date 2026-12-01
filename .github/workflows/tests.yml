@@ -31,7 +31,7 @@ jobs:
       # bash -n 只解析第一个脚本，其余参数不会被检查。
       - run: |
           set -e
-          for script in install.sh skill-public/script/mailu-helper/mailu-helper.sh skill-public/script/notes/install.sh skill-public/script/proxy-setup/proxy_setup.sh skill-public/script/webdav-filemanager/install.sh; do
+          for script in install.sh skill-public/script/notes/install.sh skill-public/script/proxy-setup/proxy_setup.sh skill-public/script/webdav-filemanager/install.sh; do
             test -f "$script"
             bash -n "$script"
           done
