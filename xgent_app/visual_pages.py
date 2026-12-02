@@ -7,7 +7,7 @@ import html
 import json
 from pathlib import Path
 import re
-from urllib.parse import urlencode,urlsplit,urlunsplit
+from urllib.parse import parse_qsl,urlencode,urlsplit,urlunsplit
 
 MAX_SOURCE_BYTES=256*1024
 
@@ -113,11 +113,52 @@ def telegram_source(data):
     return text,shortened
 
 
-def webapp_url(public_url,cid,record_id):
+def has_telegram_webapp(settings=None,ns=None):
+    if settings is None or ns is None:
+        from .web_history import _section_ns
+        ns=ns or _section_ns()
+        if not ns:return False
+        settings=settings or ns.get('UserDataManager')
+    if not settings or not ns:return False
+    normalize=ns.get('normalize_bool')
+    if normalize is None:
+        def normalize(value,default=False):
+            if isinstance(value,bool):return value
+            if value is None:return default
+            return str(value).strip().lower() in {'1','true','yes','on'}
+    if not normalize(settings.get('web_enabled',False),False):return False
+    if not normalize(settings.get('_web_has_password',False),False):return False
+    return webapp_url(settings.get('web_public_url',''),'probe',1) is not None
+
+
+def telegram_page_summary(data,*,pending=False):
+    fmt=str((data or {}).get('format') or 'html').lower()
+    fmt_label='SVG' if fmt=='svg' else 'HTML'
+    title=html.escape(str((data or {}).get('title') or '渲染页面').strip() or '渲染页面')
+    if pending:
+        return f'<blockquote>⏳ <b>{title}</b> · 正在生成 {fmt_label} 页面…</blockquote>'
+    if fmt=='svg':
+        return f'<blockquote>🎨 <b>{title}</b> · SVG 矢量图</blockquote>'
+    return f'<blockquote>🧩 <b>{title}</b> · HTML 交互页面</blockquote>'
+
+
+def telegram_page_block(data,*,compact=None):
+    if compact is None:
+        compact=has_telegram_webapp()
+    if compact:
+        validate_visual(data)
+        return telegram_page_summary(data)
+    return telegram_source(data)[0]
+
+
+def webapp_url(public_url,cid,record_id,index=0):
     parsed=urlsplit(str(public_url or ''))
     if parsed.scheme!='https' or not parsed.hostname or parsed.username or parsed.password:return None
-    return urlunsplit((parsed.scheme,parsed.netloc,parsed.path or '/',parsed.query,
-                      '/chat?'+urlencode({'conversation':cid,'visual':record_id,'visual_full':'1'})))
+    base_path=(parsed.path or '').rstrip('/')
+    target_path=f'{base_path}/visual'
+    params=dict(parse_qsl(parsed.query,keep_blank_values=True))
+    params.update({'conversation':str(cid),'record':str(record_id),'index':str(int(index))})
+    return urlunsplit((parsed.scheme,parsed.netloc,target_path,urlencode(params),''))
 
 
 @dataclass
@@ -149,35 +190,80 @@ async def read_visual(db,cid,record_id,storage_root,*,download=False,index=0):
     return {'version':2,**spec}
 
 
+def _merge_markup(existing_markup,extra_rows):
+    from telegram import InlineKeyboardMarkup
+    rows=[];seen=set()
+    for source_rows in (getattr(existing_markup,'inline_keyboard',()) or (),extra_rows):
+        for row in source_rows:
+            kept=[]
+            for btn in row:
+                sig=(getattr(btn,'text',None),getattr(btn,'callback_data',None),
+                     getattr(btn,'url',None),getattr(getattr(btn,'web_app',None),'url',None))
+                if sig not in seen:
+                    seen.add(sig);kept.append(btn)
+            if kept:rows.append(kept)
+    return InlineKeyboardMarkup(rows) if rows else None
+
+
 async def deliver_reply_pages(ns,context,row,facts):
     """Only client delivery; no tool result, Agent operation or model continuation."""
     from .presentation import message_presentation,metadata_dict
+    from .visual_preview import render_visual_preview
     from telegram import InlineKeyboardButton,InlineKeyboardMarkup,WebAppInfo
     pages=metadata_dict(row.get('metadata')).get('rendered_pages') or []
     if not pages or facts.get('pages_delivered'):return
     facts['pages_delivered']=True;db=await ns['BotMemoryDB'].get_instance()
-    controls=[];cid=row['session_id'];settings=ns['UserDataManager'];ids=[];chat_id=row.get('chat_id') or ns['BotConfig'].AUTHORIZED_USER_ID
-    for page in pages:
-        public=settings.get('web_public_url','')
-        if ns['normalize_bool'](settings.get('web_enabled',False),False) and ns['normalize_bool'](settings.get('_web_has_password',False),False):
-            url=webapp_url(public,cid,row['id'])
-            if url:
-                url+='&visual_index='+str(page['index'])
-                controls.append([InlineKeyboardButton('打开渲染页面'+(' · '+page['title'] if len(pages)>1 else ''),web_app=WebAppInfo(url=url))])
-    markup=InlineKeyboardMarkup(controls) if controls else None
+    fallback_controls=[];cid=row['session_id'];settings=ns['UserDataManager'];ids=[];chat_id=row.get('chat_id') or ns['BotConfig'].AUTHORIZED_USER_ID
+    webapp_ready=has_telegram_webapp(settings=settings,ns=ns)
+    public=settings.get('web_public_url','')
     with message_presentation({'kind':'ai_reply','purpose':'chat','audience':['telegram','cli'],'model_context':False}):
-        if markup:
-            mid=next(iter(facts.get('message_ids') or []),None)
-            if mid:
-                await context.bot.edit_message_reply_markup(chat_id=chat_id,message_id=mid,reply_markup=markup)
         for page in pages:
             spec=await read_visual(db,cid,row['id'],ns['ArtifactManager'].ROOT_DIR,index=page['index'])
-            _,truncated=telegram_source(spec)
-            if not truncated:continue
-            with open(page['source_path'],'rb') as source:
-                sent=await context.bot.send_document(chat_id=chat_id,document=source,filename='page.'+page['format'],
-                    caption='完整源码：'+page['title'],reply_markup=markup)
-            if sent:ids.append(sent.message_id)
+            title=str(page.get('title') or spec.get('title') or '渲染页面')
+            fmt=str(page.get('format') or spec.get('format') or 'html').lower()
+            page_button=None
+            page_markup=None
+            if webapp_ready:
+                url=webapp_url(public,cid,row['id'],index=page['index'])
+                if url:
+                    prefix='🎨 打开高清预览' if fmt=='svg' else '🎮 打开交互预览'
+                    short_title=title[:24]+('…' if len(title)>24 else '')
+                    label=f'{prefix} · {short_title}' if short_title else prefix
+                    page_button=InlineKeyboardButton(label,web_app=WebAppInfo(url=url))
+                    page_markup=InlineKeyboardMarkup([[page_button]])
+            preview_bytes=await render_visual_preview(spec)
+            if preview_bytes:
+                saved_preview=ns['ArtifactManager'].save_generated_media(
+                    f'visual-preview-{page["index"]}.png',preview_bytes,'image/png')
+                fmt_label='SVG 预览' if fmt=='svg' else 'HTML 预览'
+                caption=f'<b>{html.escape(title)}</b> · {fmt_label}'
+                if page_markup is not None:
+                    caption+='\n<i>点击下方按钮打开独立交互视图</i>'
+                with open(saved_preview['abs_path'],'rb') as preview_file:
+                    sent=await context.bot.send_photo(
+                        chat_id=chat_id,photo=preview_file,caption=caption,
+                        parse_mode='HTML',reply_markup=page_markup)
+                if sent:ids.append(sent.message_id)
+            elif page_button is not None:
+                fallback_controls.append([page_button])
+
+            if not webapp_ready:
+                _,truncated=telegram_source(spec)
+                if truncated:
+                    with open(page['source_path'],'rb') as source:
+                        sent=await context.bot.send_document(
+                            chat_id=chat_id,document=source,filename='page.'+fmt,
+                            caption='完整源码：'+title,reply_markup=page_markup)
+                    if sent:ids.append(sent.message_id)
+
+        if fallback_controls:
+            msg_ids=facts.get('message_ids') or []
+            mid=msg_ids[-1] if msg_ids else None
+            if mid:
+                existing=getattr(getattr(context.bot,'messages',{}).get(mid),'reply_markup',None)
+                merged=_merge_markup(existing,fallback_controls)
+                if merged:
+                    await context.bot.edit_message_reply_markup(chat_id=chat_id,message_id=mid,reply_markup=merged)
     if ids:
         from .telegram_records import bind_record
         await bind_record(db,row,ids)

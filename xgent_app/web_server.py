@@ -561,6 +561,8 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                 self._serve_index()
             elif path == "/terminal":
                 self._serve_terminal()
+            elif path == "/visual":
+                self._serve_visual()
             elif path in VENDOR_ASSETS:
                 self._serve_vendor_asset(path)
             elif path.startswith("/api/media/"):
@@ -679,6 +681,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         allowed.add('command-output.js')
         allowed.add('viewport.js')
         allowed.add('history-loader.js')
+        allowed.update({'visual-viewer.js', 'visual-viewer.css'})
         if name not in allowed:
             self._send_json({"error": "not found"}, status=404)
             return
@@ -1503,6 +1506,35 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             self._send_html(b"<h1>terminal.html missing</h1>", status=500)
             return
         self._send_html(body)
+
+    def _serve_visual(self) -> None:
+        if not self.config.is_web_enabled():
+            body = (
+                '<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">'
+                '<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">'
+                '<title>XGent · 页面预览</title><style>'
+                ':root{color-scheme:dark}*{box-sizing:border-box;margin:0;padding:0}'
+                'body{height:100dvh;display:flex;align-items:center;justify-content:center;'
+                'background:#111725;color:#e6ebf5;font-family:system-ui,-apple-system,sans-serif;padding:20px}'
+                '.card{background:#192133;border:1px solid #2b364a;border-radius:16px;'
+                'padding:36px 28px;width:min(380px,92vw);text-align:center}'
+                '.card h1{font-size:18px;font-weight:600;margin-bottom:8px}'
+                '.card p{color:#a5b3cc;font-size:13px;line-height:1.6}'
+                '</style></head><body><div class="card">'
+                '<h1>Web 服务未开启</h1>'
+                '<p>请在 Telegram /start \u2192 Web 里开启 Web Chat 后再打开页面预览。</p>'
+                '</div></body></html>'
+            )
+            self._send_html(body.encode('utf-8'))
+            return
+        visual_path = os.path.join(STATIC_DIR, "visual.html")
+        try:
+            with open(visual_path, "rb") as handle:
+                body = handle.read()
+        except OSError:
+            self._send_html(b"<h1>visual.html missing</h1>", status=500)
+            return
+        self._send_html(_version_asset_references(body))
 
     def _handle_output_page(self) -> None:
         if not self._require_auth() or not self._require_web_enabled():

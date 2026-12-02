@@ -933,6 +933,13 @@ async def deliver_op_to_bot(bot: Any, op: Op, native_id: Optional[int], *,
 
             _hb_task = asyncio.create_task(_upload_action_heartbeat())
             try:
+                media_extra = dict(extra)
+                rm = markup()
+                if rm is not None:
+                    media_extra["reply_markup"] = rm
+                pm = payload.get("parse_mode")
+                if pm:
+                    media_extra["parse_mode"] = pm
                 if handle is None:
                     path = payload.get("path")
                     if path:
@@ -948,7 +955,7 @@ async def deliver_op_to_bot(bot: Any, op: Op, native_id: Optional[int], *,
                             str(path), **payload['local_api'],
                             filename=payload.get('filename') or os.path.basename(str(path)),
                             send_document=method('send_document'), logger=logger,
-                            chat_id=op.chat_id, caption=payload.get('caption'), **extra,
+                            chat_id=op.chat_id, caption=payload.get('caption'), **media_extra,
                         )
                         return getattr(result, 'message_id', None)
                     opened = open(str(path), "rb")
@@ -957,16 +964,16 @@ async def deliver_op_to_bot(bot: Any, op: Op, native_id: Optional[int], *,
                     if kind == OP_DOCUMENT:
                         if media_kind and callable(getattr(bot,'send_'+media_kind,None)):
                             result=await method('send_'+media_kind)(chat_id=op.chat_id,
-                                **{media_kind:handle},caption=payload.get('caption'),**extra)
+                                **{media_kind:handle},caption=payload.get('caption'),**media_extra)
                         else:
                             result = await method("send_document")(
                                 chat_id=op.chat_id, document=handle,
                                 filename=payload.get("filename"),
-                                caption=payload.get("caption"), **extra)
+                                caption=payload.get("caption"), **media_extra)
                     else:
                         result = await method("send_photo")(
                             chat_id=op.chat_id, photo=handle,
-                            caption=payload.get("caption"), **extra)
+                            caption=payload.get("caption"), **media_extra)
                 finally:
                     if opened is not None:
                         with contextlib.suppress(Exception):
@@ -1325,6 +1332,8 @@ class MirrorBot:
                             caption: Optional[str] = None, filename: Optional[str] = None,
                             relay_message_id: Any = None,
                             _local_api: Optional[Dict[str, str]] = None,
+                            reply_markup: Any = None,
+                            parse_mode: Any = None,
                             **kwargs: Any) -> WebMessage:
         target = int(chat_id) if chat_id is not None else self.chat_id
         display_name = _media_filename(document, filename)
@@ -1337,23 +1346,33 @@ class MirrorBot:
         if local_path is not None:
             token = MEDIA_TOKEN_REGISTRY.register(local_path, display_name)
             download_url = f"/api/media/{token}"
+        flat_markup = _markup_to_frame(reply_markup)
         self._emit("document", message_id=message_id,
                    filename=display_name,
                    caption=str(caption) if caption else None,
-                   download_url=download_url)
+                   download_url=download_url,
+                   reply_markup=flat_markup)
+        transient = {} if local_path is not None else {"document": document}
+        if reply_markup is not None:
+            transient["reply_markup"] = reply_markup
         self._offer(OP_DOCUMENT, logical_id=message_id, chat_id=target,
                     durable=local_path is not None, payload={
                         "path": local_path,
                         "filename": filename,
                         "caption": caption,
+                        "parse_mode": str(parse_mode) if parse_mode else None,
+                        "reply_markup": flat_markup,
                         "local_api": dict(_local_api) if _local_api else None,
                         "kwargs": self._passthrough(kwargs),
-                    }, transient={} if local_path is not None else {"document": document})
-        return WebMessage(self, message_id, target, str(caption or ""))
+                    }, transient=transient)
+        return WebMessage(self, message_id, target, str(caption or ""), reply_markup)
 
     async def send_photo(self, chat_id: Optional[int] = None, photo: Any = None,
                          caption: Optional[str] = None,
-                         relay_message_id: Any = None, **kwargs: Any) -> WebMessage:
+                         relay_message_id: Any = None,
+                         reply_markup: Any = None,
+                         parse_mode: Any = None,
+                         **kwargs: Any) -> WebMessage:
         target = int(chat_id) if chat_id is not None else self.chat_id
         local_path = _local_path_from_send_arg(photo)
         display_name = _media_filename(photo, fallback="image")
@@ -1362,17 +1381,24 @@ class MirrorBot:
         if local_path is not None:
             token = MEDIA_TOKEN_REGISTRY.register(local_path, display_name)
             download_url = f"/api/media/{token}"
+        flat_markup = _markup_to_frame(reply_markup)
         self._emit("photo", message_id=message_id,
                    filename=display_name,
                    caption=str(caption) if caption else None,
-                   download_url=download_url)
+                   download_url=download_url,
+                   reply_markup=flat_markup)
+        transient = {} if local_path is not None else {"photo": photo}
+        if reply_markup is not None:
+            transient["reply_markup"] = reply_markup
         self._offer(OP_PHOTO, logical_id=message_id, chat_id=target,
                     durable=local_path is not None, payload={
                         "path": local_path,
                         "caption": caption,
+                        "parse_mode": str(parse_mode) if parse_mode else None,
+                        "reply_markup": flat_markup,
                         "kwargs": self._passthrough(kwargs),
-                    }, transient={} if local_path is not None else {"photo": photo})
-        return WebMessage(self, message_id, target, str(caption or ""))
+                    }, transient=transient)
+        return WebMessage(self, message_id, target, str(caption or ""), reply_markup)
 
     async def finalize_generated_group(self, chat_id, message_id, artifacts, text, details, target_record_id):
         from .telegram_native import OP_NATIVE_MEDIA

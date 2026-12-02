@@ -1,0 +1,171 @@
+"""Browser E2E tests for the standalone lightweight /visual Telegram Mini App page."""
+import hashlib
+import hmac
+import json
+import time
+import urllib.parse
+from pathlib import Path
+
+import pytest
+
+from tests.test_full_output_web import full_output_server  # noqa: F401
+from xgent_app.visual_pages import VisualSourceDownload
+from xgent_app.web_auth import hash_password
+
+HTML_SOURCE = """<!doctype html><html><head><style>
+body{margin:0;padding:24px;background:#eef2ff;font-family:system-ui}
+button{padding:10px 16px;border-radius:8px;border:0;background:#4f46e5;color:#fff}
+</style></head><body>
+<h1>独立预览页</h1>
+<button id="act">点我</button>
+<span id="state">待点击</span>
+<script>
+document.getElementById('act').onclick=()=>document.getElementById('state').textContent='已触发';
+try{parent.document.body.dataset.leaked='1';}catch(e){window.parentBlocked=true;}
+fetch('/api/session').catch(()=>{window.netBlocked=true;});
+</script></body></html>"""
+
+SVG_SOURCE = """<svg viewBox="0 0 240 160" xmlns="http://www.w3.org/2000/svg">
+<rect width="240" height="160" rx="16" fill="#0f172a"/>
+<circle cx="120" cy="80" r="46" fill="#38bdf8"/>
+</svg>"""
+
+
+def _sign_init_data(token: str, user_id: int) -> str:
+    fields = {
+        "auth_date": str(int(time.time())),
+        "query_id": "AAG_TEST",
+        "user": json.dumps({"id": user_id, "first_name": "Han"}, separators=(",", ":")),
+    }
+    check = "\n".join(f"{k}={fields[k]}" for k in sorted(fields))
+    secret = hmac.new(b"WebAppData", token.encode(), hashlib.sha256).digest()
+    sig = hmac.new(secret, check.encode(), hashlib.sha256).hexdigest()
+    return urllib.parse.urlencode({**fields, "hash": sig})
+
+
+@pytest.mark.parametrize("width", [390, 1280])
+def test_standalone_visual_viewer_initdata_sandbox_svg_zoom_and_archived(full_output_server, width, tmp_path):
+    playwright = pytest.importorskip("playwright.sync_api")
+    with playwright.sync_playwright() as p:
+        if not Path(p.chromium.executable_path).exists():
+            pytest.skip("Chromium unavailable")
+
+        server = full_output_server[0]
+        server.config.bot_token = "123456:TEST_MINIAPP_TOKEN"
+        server.config.authorized_user_id = 8748544183
+        server.config.password_hash = hash_password("temporary-test-only")
+
+        archived_svg = tmp_path / "archived.svg"
+        archived_svg.write_text(SVG_SOURCE, encoding="utf-8")
+
+        async def mock_workbench(method, resource, data):
+            cid = data.get("conversation_id")
+            rid = str(data.get("record_id"))
+            idx = str(data.get("index", "0"))
+            if resource == "visual" and cid == "conv_html" and rid == "101":
+                return {
+                    "version": 2,
+                    "format": "html",
+                    "title": "HTML 独立页面",
+                    "width": 800,
+                    "height": 600,
+                    "source": HTML_SOURCE,
+                }
+            if resource == "visual" and cid == "conv_archived" and rid == "202" and idx == "1":
+                return {
+                    "version": 2,
+                    "format": "svg",
+                    "title": "已归档 SVG 图形",
+                    "width": 800,
+                    "height": 600,
+                    "source": SVG_SOURCE,
+                }
+            if resource == "visual/source":
+                return VisualSourceDownload(archived_svg, "render.svg", "image/svg+xml")
+            raise AssertionError((method, resource, data))
+
+        server.config.workbench = mock_workbench
+        base = f"http://127.0.0.1:{server.config.port}"
+        init_data = _sign_init_data(server.config.bot_token, server.config.authorized_user_id)
+
+        browser = p.chromium.launch(headless=True)
+        try:
+            # Test real /vendor/telegram-web-app.js parsing via #tgWebAppData= hash
+            # and capture native bridge events via TelegramWebviewProxy.
+            context = browser.new_context(viewport={"width": width, "height": 844})
+            context.route("**/*", lambda r: r.continue_() if r.request.url.startswith(base) else r.abort())
+            context.add_init_script(
+                """
+                window.__tgPosted = [];
+                window.TelegramWebviewProxy = {
+                  postEvent(name, data) {
+                    window.__tgPosted.push([name, data]);
+                  }
+                };
+                """
+            )
+            tg_hash = (
+                "#tgWebAppData=" + urllib.parse.quote(init_data, safe="")
+                + "&tgWebAppVersion=7.0&tgWebAppPlatform=tdesktop"
+                + "&tgWebAppThemeParams=" + urllib.parse.quote(json.dumps({"bg_color": "#111725"}), safe="")
+            )
+
+            page = context.new_page()
+            errors = []
+            page.on("pageerror", lambda err: errors.append(str(err)))
+
+            # 1. HTML visual via initData (never loads heavy chat UI or password dialog)
+            page.goto(f"{base}/visual?conversation=conv_html&record=101&index=0{tg_hash}")
+            frame = page.frame_locator("#viewer-frame")
+            frame.get_by_role("button", name="点我").wait_for(timeout=8000)
+            assert page.locator("#loginOverlay").is_hidden()
+            assert page.locator("#viewer-badge").inner_text() == "HTML"
+            assert page.locator("#viewer-title").inner_text() == "HTML 独立页面"
+            assert page.locator("#viewer-frame").get_attribute("sandbox") == "allow-scripts"
+            posted_names = page.evaluate("() => window.__tgPosted.map(item => item[0])")
+            assert "web_app_ready" in posted_names
+            assert "web_app_expand" in posted_names
+            assert "web_app_setup_back_button" in posted_names
+            assert page.evaluate("() => document.getElementById('log') === null")
+            assert "/api/workbench/visual/source?" in (page.locator("#btn-download").get_attribute("href") or "")
+            assert "/#/chat?conversation=conv_html&visual=101&visual_full=1&visual_index=0" in (
+                page.locator("#btn-open-chat").get_attribute("href") or ""
+            )
+
+            frame.get_by_role("button", name="点我").click()
+            assert frame.locator("#state").inner_text() == "已触发"
+            assert page.locator("#viewer-frame").content_frame.locator("body").evaluate("() => window.parentBlocked === true")
+            assert page.locator("#viewer-frame").content_frame.locator("body").evaluate("() => window.netBlocked === true")
+            assert page.locator("body").get_attribute("data-leaked") is None
+
+            # Toggle source preserves interactive state when returning to preview
+            page.get_by_role("button", name="源码").click()
+            assert page.locator("#viewer-source").is_visible()
+            assert "HTML 独立页面" in page.locator("#viewer-title").inner_text()
+            assert "<h1>独立预览页</h1>" in page.locator("#viewer-source code").text_content()
+            page.get_by_role("button", name="预览").click()
+            assert frame.locator("#state").inner_text() == "已触发"
+
+            # 2. Archived SVG visual with zoom controls
+            page.goto(f"{base}/visual?conversation=conv_archived&record=202&index=1")
+            svg_frame = page.frame_locator("#viewer-frame")
+            svg_frame.locator("svg").wait_for(timeout=8000)
+            assert page.locator("#viewer-badge").inner_text() == "SVG"
+            assert page.locator("#viewer-zoom-controls").is_visible()
+            initial_w = svg_frame.locator("svg").evaluate("el => el.getBoundingClientRect().width")
+            page.get_by_role("button", name="放大").click()
+            page.wait_for_function(
+                "(w) => document.getElementById('viewer-frame')?.contentWindow && true",
+                arg=initial_w,
+            )
+            svg_frame.locator("svg").wait_for()
+            page.wait_for_timeout(100)
+            zoomed_w = svg_frame.locator("svg").evaluate("el => el.getBoundingClientRect().width")
+            assert zoomed_w > initial_w
+            page.get_by_role("button", name="恢复自适应").click()
+            page.wait_for_timeout(100)
+            reset_w = svg_frame.locator("svg").evaluate("el => el.getBoundingClientRect().width")
+            assert abs(reset_w - initial_w) < 2
+            assert not errors, errors
+        finally:
+            browser.close()

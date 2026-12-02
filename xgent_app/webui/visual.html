@@ -1,0 +1,66 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" media="(prefers-color-scheme: light)" content="#f5f6fb">
+<meta name="theme-color" media="(prefers-color-scheme: dark)" content="#111725">
+<title>XGent · 页面预览</title>
+<link rel="icon" type="image/svg+xml" href="/assets/logo.svg">
+<script>try{const t=localStorage.getItem('xgent-theme'),p=localStorage.getItem('xgent-theme-palette');document.documentElement.dataset.theme=t==='dark'||(!t&&matchMedia('(prefers-color-scheme: dark)').matches)?'dark':'light';document.documentElement.dataset.palette=['neon','slate','gold','mono','duo','forest'].includes(p)?p:'neon';}catch{document.documentElement.dataset.palette='neon';}</script>
+<script defer src="/vendor/telegram-web-app.js"></script>
+<link rel="stylesheet" href="/assets/design-system.css">
+<link rel="stylesheet" href="/assets/themes.css">
+<link rel="stylesheet" href="/assets/visual-viewer.css">
+</head>
+<body class="viewer-body">
+<header id="viewer-bar" aria-label="预览工具栏">
+  <div class="viewer-identity">
+    <span id="viewer-badge" class="viewer-badge" hidden>HTML</span>
+    <strong id="viewer-title">页面预览</strong>
+  </div>
+  <div class="viewer-actions">
+    <div id="viewer-zoom-controls" class="viewer-zoom-group" hidden aria-label="矢量图缩放">
+      <button id="btn-zoom-out" class="viewer-btn viewer-icon-btn" type="button" title="缩小" aria-label="缩小">−</button>
+      <button id="btn-zoom-reset" class="viewer-btn" type="button" title="恢复自适应" aria-label="恢复自适应">适应</button>
+      <button id="btn-zoom-in" class="viewer-btn viewer-icon-btn" type="button" title="放大" aria-label="放大">+</button>
+    </div>
+    <button id="btn-source" class="viewer-btn" type="button" aria-pressed="false" title="查看源码">源码</button>
+    <button id="btn-copy" class="viewer-btn" type="button" title="复制源码">复制</button>
+    <a id="btn-download" class="viewer-btn" download title="下载源码" hidden>下载</a>
+    <a id="btn-open-chat" class="viewer-btn viewer-btn-primary" href="/#/chat" title="在完整对话中查看">对话</a>
+  </div>
+</header>
+
+<main id="viewer-stage" aria-label="页面内容">
+  <div id="viewer-loading" class="viewer-state" role="status">
+    <div class="viewer-spinner" aria-hidden="true"></div>
+    <span>正在加载渲染页面…</span>
+  </div>
+  <div id="viewer-error" class="viewer-state viewer-error" role="alert" hidden>
+    <p id="viewer-error-text">页面加载失败</p>
+    <button id="btn-retry" class="viewer-btn viewer-btn-primary" type="button">重新加载</button>
+  </div>
+  <div id="viewer-frame-wrap" hidden>
+    <iframe id="viewer-frame" sandbox="allow-scripts" referrerpolicy="no-referrer" title="渲染页面"></iframe>
+  </div>
+  <pre id="viewer-source" class="viewer-source" hidden><code></code></pre>
+</main>
+
+<div id="loginOverlay" class="viewer-login-overlay" hidden>
+  <form id="viewer-login-form" class="viewer-login-card" autocomplete="on">
+    <h2>访问验证</h2>
+    <p id="login-sub" class="viewer-login-sub">请输入访问密码以查看页面</p>
+    <div id="login-err" class="viewer-login-err" role="alert"></div>
+    <input id="pw" type="password" aria-label="访问密码" placeholder="访问密码" autocomplete="current-password">
+    <input id="otp" type="text" aria-label="动态验证码或恢复码" placeholder="动态验证码或恢复码" autocomplete="one-time-code" maxlength="32" hidden>
+    <button id="login-back" type="button" class="viewer-btn" hidden>返回密码登录</button>
+    <button id="btn-login" type="submit" class="viewer-btn viewer-btn-primary">登录并打开</button>
+  </form>
+</div>
+
+<div id="toast" class="viewer-toast" role="status" aria-live="polite"></div>
+
+<script type="module" src="/assets/visual-viewer.js"></script>
+</body>
+</html>

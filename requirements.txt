@@ -30,3 +30,5 @@ imageio-ffmpeg>=0.6.0,<1.0
 # protocol blocks. Pure-Python + wcwidth, Windows/Termux-friendly. Optional at
 # runtime — the CLI falls back to the legacy line renderer if it is missing.
 prompt_toolkit>=3,<4
+# Headless browser used to render Telegram HTML/SVG preview snapshots; degrades gracefully if unavailable.
+playwright>=1.50,<2.0

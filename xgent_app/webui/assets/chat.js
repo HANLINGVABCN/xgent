@@ -1568,7 +1568,8 @@ import {readHistory,canRetryHistory} from './history-loader.js';
     if (entry && entry.rawText !== undefined && entry.role === newRole) {
       if(entry.displayKey!==displayKey || (!frame.web_display &&
           (entry.rawText!==frame.text || entry.parseMode!==frame.parse_mode))){
-        const streamEdit = frame.type === 'edit' && frame.record_id == null && !frame.reply_complete;
+        const hasVisual = !!(frame.visual_pages || frame.web_display?.segments?.some(s => Number.isSafeInteger(s.visual_index)));
+        const streamEdit = frame.type === 'edit' && frame.record_id == null && !frame.reply_complete && !hasVisual;
         if (streamEdit && typeof requestAnimationFrame === 'function') {
           entry._pendingPaint = {role: newRole, text: frame.text, parseMode: frame.parse_mode, webDisplay: frame.web_display};
           if (!entry._paintRaf) {

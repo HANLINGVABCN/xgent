@@ -1036,6 +1036,22 @@ install_requirements() {
     cp -f requirements.txt "$REQUIREMENTS_SNAPSHOT" 2>/dev/null || true
     success "依赖安装完成"
     print_core_versions
+    ensure_visual_preview_browser
+}
+
+ensure_visual_preview_browser() {
+    if ! python -c 'import playwright' >/dev/null 2>&1; then
+        return 0
+    fi
+    if python -c 'from pathlib import Path; from playwright.sync_api import sync_playwright; p = sync_playwright().start(); exe = p.chromium.executable_path; p.stop(); assert Path(exe).exists()' >/dev/null 2>&1; then
+        return 0
+    fi
+    info "[playwright] 正在安装 Telegram HTML/SVG 预览图渲染所需的 Chromium..."
+    if python -m playwright install chromium >/dev/null 2>&1; then
+        success "Chromium 预览渲染器已就绪（如需中文截图字体，请确保系统已安装如 fonts-noto-cjk）"
+    else
+        warn "   Chromium 自动安装失败；Telegram 预览图将自动降级为仅发送链接按钮，不影响主服务运行。"
+    fi
 }
 
 # ==========================================================================
