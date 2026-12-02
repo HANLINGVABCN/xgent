@@ -134,6 +134,8 @@ def test_archived_chat_can_be_entered_from_settings_without_restore(browser_cont
 def test_complete_output_can_close_during_loading(full_output_server):
     playwright=pytest.importorskip('playwright.sync_api');server,_,_,_=full_output_server;base=f'http://127.0.0.1:{server.config.port}'
     with playwright.sync_playwright() as p:
+        if not Path(p.chromium.executable_path).exists():
+            pytest.skip('Chromium unavailable')
         browser=p.chromium.launch(headless=True);context=browser.new_context()
         context.route('**/*',lambda r:r.continue_() if r.request.url.startswith(base) else r.abort())
         assert context.request.post(base+'/api/login',data={'password':'temporary-test-only'}).ok

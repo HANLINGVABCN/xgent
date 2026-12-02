@@ -65,6 +65,8 @@ def test_retired_mode_preserves_history_raw_reply_and_fragment_identity(reply_ca
 
 
 def browser_session(server,p):
+    if not Path(p.chromium.executable_path).exists():
+        pytest.skip('Chromium unavailable')
     base=f'http://127.0.0.1:{server.config.port}'
     browser=p.chromium.launch(headless=True)
     context=browser.new_context()
