@@ -6,8 +6,10 @@ import html
 import io
 import logging
 import os
+from pathlib import Path
 import re
 import shutil
+import tempfile
 import weakref
 from typing import Any, Dict, Optional, Tuple
 
@@ -256,15 +258,25 @@ async def close_preview_browser() -> None:
 
 
 def _find_system_chromium() -> Optional[str]:
-    for name in ("chromium", "chromium-browser", "google-chrome", "msedge"):
+    for name in ("chromium", "chromium-browser", "google-chrome", "google-chrome-stable", "msedge"):
         found = shutil.which(name)
         if found:
             return found
+    for candidate in (
+        "/usr/bin/chromium",
+        "/usr/bin/chromium-browser",
+        "/usr/bin/google-chrome",
+        "/usr/bin/google-chrome-stable",
+        "/snap/bin/chromium",
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        "/Applications/Chromium.app/Contents/MacOS/Chromium",
+    ):
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
     return None
 
 
 async def _ensure_browser(state: Dict[str, Any]) -> Any:
-    global _NO_BROWSER_WARNED
     browser = state.get("browser")
     if browser is not None and browser.is_connected():
         return browser
@@ -277,9 +289,6 @@ async def _ensure_browser(state: Dict[str, Any]) -> Any:
         try:
             from playwright.async_api import async_playwright
         except ImportError:
-            if not _NO_BROWSER_WARNED:
-                logger.info("未安装 playwright，跳过服务端 HTML/SVG 预览图生成")
-                _NO_BROWSER_WARNED = True
             return None
 
         pw = await async_playwright().start()
@@ -299,9 +308,7 @@ async def _ensure_browser(state: Dict[str, Any]) -> Any:
                 browser = await pw.chromium.launch(headless=True, executable_path=exe, args=launch_args)
         except Exception as exc:
             await pw.stop()
-            if not _NO_BROWSER_WARNED:
-                logger.warning("Chromium 不可用，跳过服务端 HTML/SVG 预览图生成: %s", exc)
-                _NO_BROWSER_WARNED = True
+            logger.debug("Playwright Chromium 启动失败，尝试系统命令降级: %s", exc)
             return None
 
         state["playwright"] = pw
@@ -399,8 +406,83 @@ async def _render_with_playwright(spec: Dict[str, Any], timeout: float) -> Optio
     return await asyncio.wait_for(_run(), timeout=timeout)
 
 
+async def _render_with_chromium_cli(spec: Dict[str, Any], timeout: float) -> Optional[bytes]:
+    """Zero-Playwright fallback using system Chromium/Chrome/Edge headless screenshot."""
+    exe = _find_system_chromium()
+    if not exe:
+        return None
+    doc, vw, vh, _ = _build_preview_document(spec)
+    with tempfile.TemporaryDirectory(prefix="xgent-visual-cli-") as tmp_dir:
+        tmp_path = Path(tmp_dir)
+        html_path = tmp_path / "preview.html"
+        png_path = tmp_path / "preview.png"
+        profile_dir = tmp_path / "profile"
+        profile_dir.mkdir(exist_ok=True)
+        html_path.write_text(doc, encoding="utf-8")
+        proc = await asyncio.create_subprocess_exec(
+            exe,
+            "--headless",
+            "--no-sandbox",
+            "--disable-gpu",
+            "--disable-dev-shm-usage",
+            "--disable-background-networking",
+            "--host-resolver-rules=MAP * ~NOTFOUND",
+            "--hide-scrollbars",
+            f"--user-data-dir={profile_dir}",
+            f"--window-size={vw},{vh}",
+            "--force-device-scale-factor=2",
+            f"--screenshot={png_path}",
+            html_path.as_uri(),
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        try:
+            await asyncio.wait_for(proc.communicate(), timeout=timeout)
+        except asyncio.TimeoutError:
+            proc.kill()
+            await proc.wait()
+            return None
+        if proc.returncode != 0 or not png_path.is_file():
+            return None
+        raw_png = png_path.read_bytes()
+        if not raw_png:
+            return None
+        return _normalize_preview_png(raw_png)
+
+
+async def _render_svg_with_rsvg_convert(spec: Dict[str, Any], timeout: float) -> Optional[bytes]:
+    """Lightweight static SVG fallback when librsvg2-bin (rsvg-convert) is installed."""
+    if spec.get("format") != "svg":
+        return None
+    source = str(spec.get("source") or "")
+    if _DYNAMIC_SVG_RE.search(source):
+        return None
+    exe = shutil.which("rsvg-convert")
+    if not exe:
+        return None
+    vw, _ = _svg_dimensions(source, int(spec.get("width") or 800), int(spec.get("height") or 600))
+    proc = await asyncio.create_subprocess_exec(
+        exe,
+        "--format=png",
+        f"--width={vw * 2}",
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.DEVNULL,
+    )
+    try:
+        stdout, _ = await asyncio.wait_for(proc.communicate(source.encode("utf-8")), timeout=timeout)
+    except asyncio.TimeoutError:
+        proc.kill()
+        await proc.wait()
+        return None
+    if proc.returncode != 0 or not stdout:
+        return None
+    return _normalize_preview_png(stdout)
+
+
 async def render_visual_preview(spec: Dict[str, Any], *, timeout: float = DEFAULT_TIMEOUT_SECONDS) -> Optional[bytes]:
     """Render an HTML/SVG visual page spec to a Telegram-ready PNG, or None."""
+    global _NO_BROWSER_WARNED
     if not is_preview_enabled():
         return None
     if not isinstance(spec, dict) or not str(spec.get("source") or "").strip():
@@ -409,7 +491,27 @@ async def render_visual_preview(spec: Dict[str, Any], *, timeout: float = DEFAUL
     if fast is not None:
         return fast
     try:
-        return await _render_with_playwright(spec, timeout)
+        rendered = await _render_with_playwright(spec, timeout)
+        if rendered is not None:
+            return rendered
     except Exception as exc:
-        logger.warning("生成 HTML/SVG 预览图失败，已自动降级: %s", exc)
-        return None
+        logger.warning("Playwright 生成 HTML/SVG 预览图失败，尝试降级引擎: %s", exc)
+    try:
+        rendered = await _render_with_chromium_cli(spec, timeout)
+        if rendered is not None:
+            return rendered
+    except Exception as exc:
+        logger.debug("系统 Chromium 命令行生成预览图失败: %s", exc)
+    try:
+        rendered = await _render_svg_with_rsvg_convert(spec, timeout)
+        if rendered is not None:
+            return rendered
+    except Exception as exc:
+        logger.debug("rsvg-convert 生成 SVG 预览图失败: %s", exc)
+    if not _NO_BROWSER_WARNED:
+        logger.warning(
+            "未检测到可用的 Playwright 或系统 Chromium，已跳过 HTML/SVG 预览截图；"
+            "请执行 pip install playwright && playwright install chromium（或安装系统 chromium）启用截图预览"
+        )
+        _NO_BROWSER_WARNED = True
+    return None

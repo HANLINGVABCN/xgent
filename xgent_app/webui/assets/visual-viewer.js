@@ -260,8 +260,6 @@ function renderPage(page) {
   const chatParams = new URLSearchParams({
     conversation: conversationId,
     visual: recordId,
-    visual_full: '1',
-    visual_index: pageIndex,
   });
   btnOpenChat.href = '/#/chat?' + chatParams.toString();
 

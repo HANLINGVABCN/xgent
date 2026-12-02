@@ -1681,6 +1681,10 @@ def install_tg_to_web_mirror(real_bot: Any, outbox: WebOutbox):
     def emit(frame_type: str, **fields: Any) -> None:
         if _outbound_telegram.get():
             return
+        from xgent_app.message_policy import current_policy
+        policy = current_policy()
+        if policy is not None and not policy.allows('web') and frame_type in {'photo', 'document'}:
+            return
         frame: Dict[str, Any] = {"type": frame_type, "ts": time.time()}
         frame.update(fields)
         if outbox is not None:

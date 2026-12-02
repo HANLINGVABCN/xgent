@@ -71,12 +71,91 @@ def test_telegram_complete_fold_and_explicit_long_excerpt():
 
 def test_telegram_compact_summary_vs_fallback_source():
     part = scan_pages(RAW)[1]
-    compact = telegram_page_block(part, compact=True)
-    assert 'HTML 交互页面' in compact and '页面标题' in compact and '<button' not in compact
+    expected_chars = f'{len(SOURCE.strip()):,} 字符'
+    unified = telegram_page_block(part)
+    assert '🧩' in unified and 'HTML 交互页面' in unified and '页面标题' in unified
+    assert expected_chars in unified and '生成中' not in unified and '<button' not in unified
     fallback = telegram_page_block(part, compact=False)
     assert '<blockquote expandable>' in fallback and html.escape(SOURCE) in fallback
-    svg_pending = telegram_page_summary({'format': 'svg', 'title': '矢量图<test>'}, pending=True)
-    assert 'SVG' in svg_pending and '&lt;test&gt;' in svg_pending
+    svg_pending = telegram_page_summary({'format': 'svg', 'title': '矢量图<test>', 'source': '<svg><rect/></svg>'}, pending=True)
+    assert '🎨' in svg_pending and 'SVG 矢量图' in svg_pending and '&lt;test&gt;' in svg_pending
+    assert '18 字符 · 生成中…' in svg_pending
+    svg_done = telegram_page_summary({'format': 'svg', 'title': '矢量图<test>', 'source': '<svg><rect/></svg>'}, pending=False)
+    assert svg_pending.replace(' · 生成中…', '') == svg_done
+
+
+def test_legacy_chunks_and_background_stream_stay_in_single_message_with_char_count():
+    from unittest.mock import patch
+    from tests.telegram_rich_probe import RichCapture
+    from tests.test_telegram_native import operation
+    from xgent_app.stop_targets import begin_phase, end_phase
+    from xgent_app.telegram_native import OP_NATIVE_CONTROL, OP_NATIVE_DRAFT, OP_NATIVE_RENDER
+    from xgent_app.telegram_rich import legacy_chunks, render_rich
+    from xgent_app.web_bridge import deliver_op_to_bot
+
+    long_svg = '<svg viewBox="0 0 200 200">' + ('<circle cx="50" cy="50" r="10"/>' * 160) + '</svg>'
+    partial = '前文问候。\n```xgent-svg 白猫简笔画\n' + long_svg[:1200]
+    complete = '前文问候。\n```xgent-svg 白猫简笔画\n' + long_svg + '\n```\n后文补充。'
+
+    pending_chunks = legacy_chunks(partial, generating=True)
+    final_chunks = legacy_chunks(complete, generating=False)
+    assert len(pending_chunks) == 1, pending_chunks
+    assert len(final_chunks) == 1, final_chunks
+    assert '前文问候' in pending_chunks[0] and '🎨' in pending_chunks[0] and '1,200 字符 · 生成中…' in pending_chunks[0]
+    assert '前文问候' in final_chunks[0] and '后文补充' in final_chunks[0]
+    assert f'{len(long_svg):,} 字符' in final_chunks[0] and '生成中' not in final_chunks[0]
+
+    async def exercise():
+        native = RichCapture()
+        ref = begin_phase('run', 'model')
+        waiting = operation(OP_NATIVE_CONTROL, ref, durable=False)
+        waiting.payload['telegram_native'].update(mode='background', raw='')
+        await deliver_op_to_bot(native, waiting, None)
+        assert len(native.messages) == 1
+        only_id = next(iter(native.messages))
+
+        clock = [100.0]
+
+        async def sleep(delay):
+            clock[0] += delay
+
+        with patch('xgent_app.telegram_native.time.monotonic', side_effect=lambda: clock[0]), \
+                patch('xgent_app.telegram_native.asyncio.sleep', new=AsyncMock(side_effect=sleep)):
+            draft1 = operation(OP_NATIVE_DRAFT, ref, durable=False)
+            draft1.payload['telegram_native'].update(
+                mode='background', raw=partial,
+                html=render_rich(partial, generating=True),
+                fallback=legacy_chunks(partial, generating=True),
+            )
+            await deliver_op_to_bot(native, draft1, None)
+            assert list(native.messages) == [only_id]
+            assert '🎨' in native.messages[only_id]['text'] and '1,200 字符 · 生成中…' in native.messages[only_id]['text']
+            assert '前文问候' in native.messages[only_id]['text']
+
+            clock[0] += 5.0
+            draft2 = operation(OP_NATIVE_DRAFT, ref, durable=False)
+            draft2.payload['telegram_native'].update(
+                mode='background', raw=complete,
+                html=render_rich(complete, generating=True),
+                fallback=legacy_chunks(complete, generating=True),
+            )
+            await deliver_op_to_bot(native, draft2, None)
+            assert list(native.messages) == [only_id]
+            assert f'{len(long_svg):,} 字符' in native.messages[only_id]['text']
+            assert '后文补充' in native.messages[only_id]['text']
+
+        end_phase('run', ref)
+        final = operation(OP_NATIVE_RENDER, ref, html=render_rich(complete, generating=False))
+        final.payload['telegram_native'].update(
+            mode='background', raw=complete, fallback=legacy_chunks(complete, generating=False),
+        )
+        mid = await deliver_op_to_bot(native, final, None)
+        assert mid == only_id and list(native.messages) == [only_id]
+        assert not any(method == 'deleteMessage' for method, _ in native.api_calls)
+        assert f'{len(long_svg):,} 字符' in native.messages[only_id]['text']
+        assert '生成中' not in native.messages[only_id]['text']
+
+    asyncio.run(exercise())
 
 
 def test_sources_require_record_owner_and_unchanged_checksum(tmp_path):
@@ -147,11 +226,16 @@ def test_delivery_fallback_without_preview_and_without_public_url(tmp_path):
         + f'print(json.dumps(asyncio.run(exercise(bot,{str(tmp_path / "noprev")!r},"openai","foreground",long_source=True,preview_bytes=b""))))'
     )
     assert all(no_preview.values()), no_preview
-    no_public = run_in_app(
+    no_public_short = run_in_app(
         'import asyncio\nfrom tests.visual_pages_probe import exercise\n'
-        + f'print(json.dumps(asyncio.run(exercise(bot,{str(tmp_path / "nopub")!r},"openai","foreground",long_source=True,public_url=""))))'
+        + f'print(json.dumps(asyncio.run(exercise(bot,{str(tmp_path / "nopub_short")!r},"openai","foreground",long_source=False,public_url=""))))'
     )
-    assert all(no_public.values()), no_public
+    assert all(no_public_short.values()), no_public_short
+    no_public_long = run_in_app(
+        'import asyncio\nfrom tests.visual_pages_probe import exercise\n'
+        + f'print(json.dumps(asyncio.run(exercise(bot,{str(tmp_path / "nopub_long")!r},"openai","foreground",long_source=True,public_url=""))))'
+    )
+    assert all(no_public_long.values()), no_public_long
 
 
 def test_global_prompt_teaches_special_fence_as_output_format():

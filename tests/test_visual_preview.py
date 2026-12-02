@@ -149,3 +149,48 @@ def test_real_chromium_renders_svg_and_html_and_blocks_external_requests():
             await close_preview_browser()
 
     asyncio.run(run_all())
+
+
+def test_tg_to_web_mirror_respects_telegram_only_audience_for_media(tmp_path):
+    from xgent_app.presentation import message_presentation
+    from xgent_app.web_bridge import install_tg_to_web_mirror
+
+    photo_path = tmp_path / "preview.png"
+    photo_path.write_bytes(_make_png(64, 64, mode="RGB", color=(10, 20, 30)))
+
+    class FakeTgBot:
+        async def send_photo(self, chat_id, photo, caption=None, **kwargs):
+            return type("Msg", (), {"message_id": 501})()
+
+        async def send_document(self, chat_id, document, caption=None, **kwargs):
+            return type("Msg", (), {"message_id": 502})()
+
+    async def exercise():
+        outbox = WebOutbox()
+        bot = FakeTgBot()
+        release = install_tg_to_web_mirror(bot, outbox)
+        try:
+            with message_presentation({"kind": "ai_reply", "purpose": "chat", "audience": ["telegram", "cli"], "model_context": False}):
+                with open(photo_path, "rb") as f:
+                    await bot.send_photo(chat_id=1, photo=f, caption="<b>预览</b>", parse_mode="HTML")
+                with open(photo_path, "rb") as f:
+                    await bot.send_document(chat_id=1, document=f, filename="page.html", caption="源码")
+            assert not outbox.snapshot()["frames"]
+        finally:
+            release()
+
+    asyncio.run(exercise())
+
+
+def test_render_visual_preview_gracefully_returns_none_when_all_engines_missing(monkeypatch):
+    import xgent_app.visual_preview as vp
+
+    async def _none(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr(vp, "_try_resvg_static_svg", lambda spec: None)
+    monkeypatch.setattr(vp, "_render_with_playwright", _none)
+    monkeypatch.setattr(vp, "_render_with_chromium_cli", _none)
+    monkeypatch.setattr(vp, "_render_svg_with_rsvg_convert", _none)
+    out = asyncio.run(vp.render_visual_preview({"format": "html", "source": "<h1>hi</h1>"}))
+    assert out is None

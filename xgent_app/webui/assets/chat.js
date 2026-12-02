@@ -2310,6 +2310,10 @@ import {readHistory,canRetryHistory} from './history-loader.js';
         if (first || reset) {
           await resync();
           if (generation !== streamGeneration) return;
+          if (streamEpoch === null || (reset && streamEpoch !== data.epoch)) {
+            streamEpoch = data.epoch;
+            streamCursor = data.cursor;
+          }
           if (reset) toast("连接已恢复，已重新同步历史记录");
         }
         if (!first && !reset) {

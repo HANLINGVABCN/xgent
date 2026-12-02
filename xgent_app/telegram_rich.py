@@ -355,23 +355,47 @@ def render_rich(text, *, generating=False, details=None, native_prose=False):
     return split_blocks(blocks)
 
 
+def _pack_legacy_html_parts(parts, limit=3900):
+    from .protocols import _telegram_units
+    chunks, current = [], ''
+    for part in parts:
+        piece = str(part or '').strip('\n')
+        if not piece.strip():
+            continue
+        if not current:
+            current = piece
+        elif _telegram_units(current) + 1 + _telegram_units(piece) <= limit:
+            current = current + '\n' + piece
+        else:
+            chunks.append(current)
+            current = piece
+    if current:
+        chunks.append(current)
+    return chunks or [' ']
+
+
 def legacy_chunks(text, *, generating=False):
     """The existing conservative fallback remains a transport capability choice."""
     from .web_history import _section_ns
     ns = _section_ns()
-    from .visual_pages import scan_pages,telegram_page_block,telegram_page_summary
-    parts=scan_pages(text,generating=generating)
-    if any(part['kind']!='text' for part in parts):
-        chunks=[]
-        for part in parts:
-            if part['kind']=='page':chunks.append(telegram_page_block(part))
-            elif part['kind']=='pending':chunks.append(telegram_page_summary(part,pending=True))
-            else:chunks.extend(legacy_chunks(part['text'],generating=generating))
-        return chunks or [' ']
     if ns:
         value = ns['_folded_display_html'](str(text), hide_unclosed=generating)
         return ns['split_html_for_telegram'](value or ' ', 3900)
+    from .visual_pages import scan_pages, telegram_page_block, telegram_page_summary
     from .telegram_chat import escaped_chunks
+    parts = scan_pages(text, generating=generating)
+    if any(part['kind'] != 'text' for part in parts):
+        rendered = []
+        for part in parts:
+            if part['kind'] == 'page':
+                rendered.append(telegram_page_block(part))
+            elif part['kind'] == 'pending':
+                rendered.append(telegram_page_summary(part, pending=True))
+            else:
+                for piece in escaped_chunks(part['text'], 3800):
+                    if piece.strip():
+                        rendered.append(piece)
+        return _pack_legacy_html_parts(rendered, 3900)
     return escaped_chunks(str(text) or ' ', 3800)
 
 

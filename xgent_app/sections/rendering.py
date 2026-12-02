@@ -550,11 +550,18 @@ def _try_parse_text_table_in_codeblock(code: str) -> Optional[str]:
     return _build_table_pre_block(table_rows)
 
 
-def markdown_to_telegram_html(text: str) -> str:
-    from xgent_app.visual_pages import scan_pages,telegram_page_block
-    parts=scan_pages(text)
-    if any(part['kind']=='page' for part in parts):
-        return '\n'.join(telegram_page_block(part) if part['kind']=='page' else markdown_to_telegram_html(part['text']) for part in parts)
+def markdown_to_telegram_html(text: str, *, generating: bool = False) -> str:
+    from xgent_app.visual_pages import scan_pages,telegram_page_block,telegram_page_summary
+    parts=scan_pages(text,generating=generating)
+    if any(part['kind']!='text' for part in parts):
+        rendered=[]
+        for part in parts:
+            if part['kind']=='page':rendered.append(telegram_page_block(part))
+            elif part['kind']=='pending':rendered.append(telegram_page_summary(part,pending=True))
+            else:
+                piece=markdown_to_telegram_html(part['text'],generating=generating)
+                if piece.strip():rendered.append(piece.strip('\n'))
+        return '\n'.join(rendered)
     """将 Markdown 转换为 Telegram 兼容的 HTML。
 
     支持：代码块、行内代码、粗体、斜体、删除线、链接、标题、引用、列表。
@@ -813,8 +820,14 @@ def _folded_display_html(response: str, hide_unclosed: bool = False, monospace: 
     from xgent_app.visual_pages import scan_pages,telegram_page_block,telegram_page_summary
     parts=scan_pages(response,generating=hide_unclosed)
     if any(part['kind']!='text' for part in parts):
-        return '\n'.join(telegram_page_block(part) if part['kind']=='page' else telegram_page_summary(part,pending=True) if part['kind']=='pending'
-                         else _folded_display_html(part['text'],hide_unclosed=hide_unclosed,monospace=monospace,raw_copy=raw_copy) for part in parts)
+        rendered=[]
+        for part in parts:
+            if part['kind']=='page':rendered.append(telegram_page_block(part))
+            elif part['kind']=='pending':rendered.append(telegram_page_summary(part,pending=True))
+            else:
+                piece=_folded_display_html(part['text'],hide_unclosed=hide_unclosed,monospace=monospace,raw_copy=raw_copy)
+                if piece.strip():rendered.append(piece.strip('\n'))
+        return '\n'.join(rendered)
     if session is not None and session.mode == 'toolcall':
         return markdown_to_telegram_html(response)
     folded = ai_html(response, _presentation_mode(), markdown_to_telegram_html,
@@ -1067,15 +1080,27 @@ class TelegramStreamRenderer:
         """把要「显示」的原始文本按开关脱敏；关或无块时原样返回，绝不改累加器。
 
         仅用于「长度估算」与「去重基准」：折叠开时返回一行占位（短、静止），
-        流式期间消息不抖动。真正发送的 HTML 由 _display_html 产出。
+        流式期间消息不抖动；HTML/SVG 渲染页面同步折叠为带字符数的纯文本摘要，
+        防止长源码触发流式误分段。真正发送的 HTML 由 _display_html 产出。
 
         hide_unclosed=True 仅流式中途用（已 BEGIN 未 END 的尾巴折「生成中…」）；
         hide_unclosed=False 定稿用（未闭合 / 截断 / 写错的块原样完整显示、不折叠，
         防止把整段回复吞成一行）。
         """
+        from xgent_app.visual_pages import scan_pages, telegram_page_plain_summary
+        parts = scan_pages(raw, generating=hide_unclosed)
+        if any(part['kind'] != 'text' for part in parts):
+            collapsed = '\n'.join(
+                telegram_page_plain_summary(part, pending=(part['kind'] == 'pending'))
+                if part['kind'] != 'text' else part['text'].strip('\n')
+                for part in parts
+                if part['kind'] != 'text' or part['text'].strip()
+            )
+        else:
+            collapsed = raw
         if not self._hide_blocks:
-            return raw
-        return ProtocolParser.redact_protocol_blocks(raw, hide_unclosed=hide_unclosed)
+            return collapsed
+        return ProtocolParser.redact_protocol_blocks(collapsed, hide_unclosed=hide_unclosed)
 
     def _display_html(self, raw: str, hide_unclosed: bool) -> str:
         """要显示的原始文本 → 最终 Telegram-HTML（直发 parse_mode=HTML，不再二次转义）。
@@ -1086,7 +1111,7 @@ class TelegramStreamRenderer:
         只改显示：current_text / response_parts / finish() 恒为原始文本。
         """
         if not self._hide_blocks:
-            return markdown_to_telegram_html(raw)
+            return markdown_to_telegram_html(raw, generating=hide_unclosed)
         return _folded_display_html(raw, hide_unclosed=hide_unclosed)
 
 
@@ -1209,7 +1234,7 @@ class TelegramStreamRenderer:
                 except Exception:
                     pass
             # 网页会话或 Rich 固化失败：降级为 HTML 编辑（经 context.bot）
-            html_visible = markdown_to_telegram_html(visible_text)
+            html_visible = self._display_html(self.current_text or partial, hide_unclosed=False)
             stopped_text = html_visible + "\n\n\u23f9\ufe0f 已停止，保留以上已生成内容。"
         else:
             stopped_text = "\u23f9\ufe0f 已停止，还没有生成可保留的内容。"
@@ -1260,7 +1285,7 @@ class TelegramStreamRenderer:
         # 网页会话或 Rich 固化失败：降级为 HTML 编辑（经 context.bot，网页收 edit 帧）
         if self.live_edit_enabled:
             try:
-                html_text = markdown_to_telegram_html(display)
+                html_text = self._display_html(self.current_text, hide_unclosed=False)
                 await safe_edit_text(self.current_msg, html_text, reply_markup=None,
                                      parse_mode=constants.ParseMode.HTML)
             except Exception as e:

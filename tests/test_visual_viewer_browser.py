@@ -128,7 +128,7 @@ def test_standalone_visual_viewer_initdata_sandbox_svg_zoom_and_archived(full_ou
             assert "web_app_setup_back_button" in posted_names
             assert page.evaluate("() => document.getElementById('log') === null")
             assert "/api/workbench/visual/source?" in (page.locator("#btn-download").get_attribute("href") or "")
-            assert "/#/chat?conversation=conv_html&visual=101&visual_full=1&visual_index=0" in (
+            assert "/#/chat?conversation=conv_html&visual=101" == (
                 page.locator("#btn-open-chat").get_attribute("href") or ""
             )
 
@@ -166,6 +166,110 @@ def test_standalone_visual_viewer_initdata_sandbox_svg_zoom_and_archived(full_ou
             page.wait_for_timeout(100)
             reset_w = svg_frame.locator("svg").evaluate("el => el.getBoundingClientRect().width")
             assert abs(reset_w - initial_w) < 2
+            assert not errors, errors
+        finally:
+            browser.close()
+
+
+@pytest.mark.parametrize("width", [390, 1280])
+def test_visual_viewer_open_chat_returns_stably_without_reconnect_loop(full_output_server, width):
+    playwright = pytest.importorskip("playwright.sync_api")
+    with playwright.sync_playwright() as p:
+        if not Path(p.chromium.executable_path).exists():
+            pytest.skip("Chromium unavailable")
+
+        server = full_output_server[0]
+        server.config.bot_token = "123456:TEST_MINIAPP_TOKEN"
+        server.config.authorized_user_id = 8748544183
+        server.config.password_hash = hash_password("temporary-test-only")
+        history_calls = []
+
+        async def mock_workbench(method, resource, data):
+            if resource == "visual":
+                return {
+                    "version": 2,
+                    "format": "html",
+                    "title": "返回对话测试页",
+                    "width": 800,
+                    "height": 600,
+                    "source": HTML_SOURCE,
+                }
+            if resource == "conversations":
+                return {
+                    "current_chat_id": "conv_html",
+                    "revision": 1,
+                    "items": [{
+                        "id": "conv_html",
+                        "name": "测试对话",
+                        "generation": 1,
+                        "archived": 0,
+                        "group_id": "ungrouped",
+                        "created_at": time.time(),
+                    }],
+                    "groups": [],
+                }
+            if resource == "history":
+                history_calls.append(dict(data))
+                return {
+                    "conversation_id": "conv_html",
+                    "messages": [{
+                        "id": 101,
+                        "role": "assistant",
+                        "msg_type": "ai_reply",
+                        "content": "这是带有视觉页面的消息",
+                        "timestamp": time.time(),
+                    }],
+                    "next_cursor": None,
+                    "ui_generation": 1,
+                    "ui_tombstones": [],
+                    "busy": False,
+                }
+            if resource == "bootstrap":
+                return {"settings": {}, "commands": [], "capabilities": {}, "timezone": "Asia/Shanghai"}
+            if resource == "conversations/lineage":
+                return {"ancestors": [], "children": []}
+            return {}
+
+        server.config.workbench = mock_workbench
+        base = f"http://127.0.0.1:{server.config.port}"
+        init_data = _sign_init_data(server.config.bot_token, server.config.authorized_user_id)
+        tg_hash = (
+            "#tgWebAppData=" + urllib.parse.quote(init_data, safe="")
+            + "&tgWebAppVersion=7.0&tgWebAppPlatform=tdesktop"
+        )
+
+        browser = p.chromium.launch(headless=True)
+        try:
+            context = browser.new_context(viewport={"width": width, "height": 844})
+            context.route("**/*", lambda r: r.continue_() if r.request.url.startswith(base) else r.abort())
+            page = context.new_page()
+            errors = []
+            page.on("pageerror", lambda err: errors.append(str(err)))
+
+            page.goto(f"{base}/visual?conversation=conv_html&record=101&index=0{tg_hash}")
+            page.locator("#viewer-badge").wait_for(state="visible", timeout=8000)
+            page.locator("#btn-open-chat").click()
+            page.locator("#status-text").wait_for(state="visible", timeout=8000)
+            page.wait_for_function(
+                "() => (document.getElementById('conversation-list')?.textContent || '').includes('测试对话')",
+                timeout=8000,
+            )
+            page.wait_for_function(
+                "() => (document.getElementById('log')?.textContent || '').includes('这是带有视觉页面的消息')",
+                timeout=8000,
+            )
+
+            # Confirm connection stays stably online and history does not resync-loop.
+            samples = []
+            for _ in range(10):
+                samples.append((
+                    page.locator("#status-text").inner_text().strip(),
+                    page.locator("#wb-history-state").inner_text().strip(),
+                ))
+                page.wait_for_timeout(120)
+            assert all(status == "在线" and hist == "" for status, hist in samples), samples
+            assert len(history_calls) <= 2, history_calls
+            assert "正在加载对话" not in (page.locator("#conversation-list").text_content() or "")
             assert not errors, errors
         finally:
             browser.close()

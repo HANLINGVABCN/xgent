@@ -28,8 +28,10 @@ def scan_pages(text,*,generating=False):
         if end==len(lines):
             if generating:
                 source=''.join(lines[index+1:])
+                stripped=source.strip()
                 parts.append({'kind':'pending','title':title,'index':page_index,'raw':''.join(lines[index:]),
                               'source':source if page_index<4 and len(source.encode('utf-8'))<=MAX_SOURCE_BYTES else '',
+                              'source_chars':len(stripped) if stripped else len(source),
                               'format':name.removeprefix('xgent-')})
             else:parts.append({'kind':'text','text':''.join(lines[index:])})
             break
@@ -37,7 +39,8 @@ def scan_pages(text,*,generating=False):
         if not source.strip() or len(source.encode('utf-8'))>MAX_SOURCE_BYTES or page_index>=4:
             parts.append({'kind':'text','text':''.join(lines[index:end+1])})
         else:
-            parts.append({'kind':'page','source':source,'format':name.removeprefix('xgent-'),'title':title,'index':page_index,'raw':''.join(lines[index:end+1]),
+            parts.append({'kind':'page','source':source,'source_chars':len(source.strip()),'format':name.removeprefix('xgent-'),
+                          'title':title,'index':page_index,'raw':''.join(lines[index:end+1]),
                           'width':800,'height':600});page_index+=1
         index=end+1
     if prose:parts.append({'kind':'text','text':''.join(prose)})
@@ -79,7 +82,7 @@ class VisualPageError(ValueError):
 
 
 def validate_visual(data):
-    if not isinstance(data,dict) or set(data)-{'version','format','source','width','height','title','kind','index','raw'}:
+    if not isinstance(data,dict) or set(data)-{'version','format','source','source_chars','width','height','title','kind','index','raw'}:
         raise VisualPageError('页面参数应为 format、source、width、height、title。')
     kind=data.get('format','html')
     if kind not in {'svg','html'}:raise VisualPageError('页面格式只支持 svg 或 html。')
@@ -131,20 +134,35 @@ def has_telegram_webapp(settings=None,ns=None):
     return webapp_url(settings.get('web_public_url',''),'probe',1) is not None
 
 
+def _source_char_count(data):
+    raw_count=(data or {}).get('source_chars')
+    if isinstance(raw_count,int) and raw_count>=0:return raw_count
+    source=str((data or {}).get('source') or '')
+    stripped=source.strip()
+    return len(stripped) if stripped else len(source)
+
+
+def telegram_page_plain_summary(data,*,pending=False):
+    fmt=str((data or {}).get('format') or 'html').lower()
+    title=str((data or {}).get('title') or '渲染页面').strip() or '渲染页面'
+    icon='🎨' if fmt=='svg' else '🧩'
+    kind_label='SVG 矢量图' if fmt=='svg' else 'HTML 交互页面'
+    count=_source_char_count(data)
+    suffix=f' · {count:,} 字符'+(' · 生成中…' if pending else '')
+    return f'{icon} {title} · {kind_label}{suffix}'
+
+
 def telegram_page_summary(data,*,pending=False):
     fmt=str((data or {}).get('format') or 'html').lower()
-    fmt_label='SVG' if fmt=='svg' else 'HTML'
     title=html.escape(str((data or {}).get('title') or '渲染页面').strip() or '渲染页面')
-    if pending:
-        return f'<blockquote>⏳ <b>{title}</b> · 正在生成 {fmt_label} 页面…</blockquote>'
-    if fmt=='svg':
-        return f'<blockquote>🎨 <b>{title}</b> · SVG 矢量图</blockquote>'
-    return f'<blockquote>🧩 <b>{title}</b> · HTML 交互页面</blockquote>'
+    icon='🎨' if fmt=='svg' else '🧩'
+    kind_label='SVG 矢量图' if fmt=='svg' else 'HTML 交互页面'
+    count=_source_char_count(data)
+    suffix=f' · {count:,} 字符'+(' · 生成中…' if pending else '')
+    return f'<blockquote>{icon} <b>{title}</b> · {kind_label}{suffix}</blockquote>'
 
 
-def telegram_page_block(data,*,compact=None):
-    if compact is None:
-        compact=has_telegram_webapp()
+def telegram_page_block(data,*,compact=True):
     if compact:
         validate_visual(data)
         return telegram_page_summary(data)
@@ -221,6 +239,7 @@ async def deliver_reply_pages(ns,context,row,facts):
             spec=await read_visual(db,cid,row['id'],ns['ArtifactManager'].ROOT_DIR,index=page['index'])
             title=str(page.get('title') or spec.get('title') or '渲染页面')
             fmt=str(page.get('format') or spec.get('format') or 'html').lower()
+            char_count=_source_char_count(spec)
             page_button=None
             page_markup=None
             if webapp_ready:
@@ -236,7 +255,7 @@ async def deliver_reply_pages(ns,context,row,facts):
                 saved_preview=ns['ArtifactManager'].save_generated_media(
                     f'visual-preview-{page["index"]}.png',preview_bytes,'image/png')
                 fmt_label='SVG 预览' if fmt=='svg' else 'HTML 预览'
-                caption=f'<b>{html.escape(title)}</b> · {fmt_label}'
+                caption=f'<b>{html.escape(title)}</b> · {fmt_label} · {char_count:,} 字符'
                 if page_markup is not None:
                     caption+='\n<i>点击下方按钮打开独立交互视图</i>'
                 with open(saved_preview['abs_path'],'rb') as preview_file:
@@ -248,13 +267,11 @@ async def deliver_reply_pages(ns,context,row,facts):
                 fallback_controls.append([page_button])
 
             if not webapp_ready:
-                _,truncated=telegram_source(spec)
-                if truncated:
-                    with open(page['source_path'],'rb') as source:
-                        sent=await context.bot.send_document(
-                            chat_id=chat_id,document=source,filename='page.'+fmt,
-                            caption='完整源码：'+title,reply_markup=page_markup)
-                    if sent:ids.append(sent.message_id)
+                with open(page['source_path'],'rb') as source:
+                    sent=await context.bot.send_document(
+                        chat_id=chat_id,document=source,filename='page.'+fmt,
+                        caption=f'完整源码：{title}（{char_count:,} 字符）')
+                if sent:ids.append(sent.message_id)
 
         if fallback_controls:
             msg_ids=facts.get('message_ids') or []

@@ -103,11 +103,9 @@ async def exercise(
 
         texts = [message['text'] for message in native.messages.values()]
         has_public = bool(public_url and public_url.startswith('https://'))
-        if has_public:
-            assert any('HTML 交互页面' in text for text in texts), texts
-            assert not any('源码节选' in text or '<blockquote expandable><code>' in text for text in texts), texts
-        else:
-            assert any('blockquote' in text and ('试一下' in text or '源码节选' in text) for text in texts), texts
+        expected_chars = f'{len(source.strip()):,} 字符'
+        assert any('HTML 交互页面' in text and '演示标题' in text and expected_chars in text for text in texts), texts
+        assert not any('源码节选' in text or '<blockquote expandable><code>' in text for text in texts), texts
 
         assert not any('Agent 第' in text or '[render结果]' in text or 'tg://photo' in text for text in texts)
 
@@ -127,9 +125,8 @@ async def exercise(
         if has_public:
             assert len(files) == 0, files
         else:
-            assert len(files) == (1 if long_source else 0)
-            if files:
-                assert files[0].decode('utf-8') == source
+            assert len(files) == 1, files
+            assert files[0].decode('utf-8') == source
 
         if preview_bytes:
             assert len(photos) == 1

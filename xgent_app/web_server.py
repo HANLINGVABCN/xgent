@@ -507,7 +507,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
 
     def _prepare_access(self,path):
         self._access_context=None;self._pending_device_cookie=None;self._pending_access_session=None;self._stream_auth_only=False;self._authenticated_session_id=None
-        if self.config.access_api is None or not (path.startswith('/api/') or path in {'/','/terminal'}):return True
+        if self.config.access_api is None or not (path.startswith('/api/') or path in {'/','/terminal','/visual'}):return True
         from .web_access import device_cookie
         cookie=web_auth.parse_cookie_header(self.headers.get('Cookie',''))
         device,new=device_cookie(self.config.session_secret,cookie.get('xgent_web_device',''))
@@ -787,16 +787,22 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                           'busy': self.config.is_busy()}
             else:
                 raise WorkbenchError('此服务尚未提供该管理功能', 503)
-            if live is not None and not data.get('before') and not data.get('after') and not data.get('anchor'):
+            if live is not None and not data.get('before') and not data.get('after'):
                 if self.server.outbox.snapshot()['epoch'] != live['epoch']:
                     raise WorkbenchError('对话已清空或切换，请重新同步', 409)
-                finalized = {mid for item in result.get('messages', [])
-                             if item.get('web_live', {}).get('epoch') == live['epoch']
-                             for mid in item['web_live']['message_ids']}
-                live['frames'] = [frame for frame in live['frames'] if frame.get('message_id') not in finalized
-                                  and (not result.get('conversation_id') or frame.get('conversation_id') == result['conversation_id'])]
-                result['live'] = live
-                result['busy'] = bool(result.get('busy') or live['frames'])
+                if data.get('anchor'):
+                    # Anchored history views still need the live watermark so SSE/polling
+                    # can advance cleanly without entering a resync loop, while keeping
+                    # out-of-window in-flight frames out of the past slice.
+                    result['live'] = {'epoch': live['epoch'], 'cursor': live['cursor'], 'frames': []}
+                else:
+                    finalized = {mid for item in result.get('messages', [])
+                                 if item.get('web_live', {}).get('epoch') == live['epoch']
+                                 for mid in item['web_live']['message_ids']}
+                    live['frames'] = [frame for frame in live['frames'] if frame.get('message_id') not in finalized
+                                      and (not result.get('conversation_id') or frame.get('conversation_id') == result['conversation_id'])]
+                    result['live'] = live
+                    result['busy'] = bool(result.get('busy') or live['frames'])
             if method == 'GET' and resource == 'history':
                 result['queue_enabled'] = self.config.accept_text is not None
             if resource == 'bootstrap':
