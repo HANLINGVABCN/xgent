@@ -671,3 +671,19 @@ body.wb-detail-open { grid-template-columns:var(--sidebar) minmax(0,1fr) var(--d
 @media(max-width:767px){input:not([type=checkbox]):not([type=range]):not([type=radio]),textarea,select{font-size:max(16px,var(--web-ui-font-size,14px));}}
 
 .wb-btn.primary { color:var(--on-accent); }
+
+/* MCP server & tool management */
+.wb-mcp-error { color:var(--danger)!important; margin:4px 0!important; font-size:var(--font-xs)!important; word-break:break-word; }
+.wb-mcp-tools-detail { display:flex; flex-direction:column; gap:10px; }
+.wb-mcp-tool-items { display:flex; flex-direction:column; gap:10px; }
+.wb-mcp-tool-item { display:flex; flex-direction:column; gap:6px; padding:12px 14px; }
+.wb-mcp-tool-head { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px; }
+.wb-mcp-wire-name { font:var(--font-xs)/1.4 var(--mono); padding:2px 6px; border-radius:6px; background:var(--surface-2,var(--surface-hover)); border:1px solid var(--line); cursor:pointer; max-width:100%; overflow:hidden; text-overflow:ellipsis; }
+.wb-mcp-tool-desc { margin:0!important; }
+.wb-mcp-tool-params { margin:0!important; font-family:var(--mono); font-size:var(--font-xs)!important; }
+.wb-mcp-schema summary { cursor:pointer; font-size:var(--font-xs); color:var(--text-3); }
+.wb-mcp-schema pre { margin-top:6px; max-height:240px; overflow:auto; }
+.wb-mcp-transport-section { display:flex; flex-direction:column; gap:8px; }
+.wb-mcp-secret-keys { display:flex; flex-direction:column; gap:6px; }
+.wb-mcp-key-chips { display:flex; flex-wrap:wrap; gap:8px; }
+.wb-mcp-preview-tools { margin:8px 0 0; padding-left:18px; font-size:var(--font-xs); color:var(--text-2); display:flex; flex-direction:column; gap:4px; }

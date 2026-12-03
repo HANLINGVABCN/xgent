@@ -12,6 +12,7 @@
 | [模型输入与容量](model-inputs.md) | 提供商选择、媒体参考文件、原生输入范围和模型容量配置 |
 | [上下文与对话导出](context-and-export.md) | 记忆深度、工具结果留存、压缩流程和导出文件结构 |
 | [工具调用双模式](tool-call-mode.md) | Tool call 与正则围栏的配置、请求、历史和兼容规则 |
+| [MCP 客户端](mcp.md) | stdio／Streamable HTTP／SSE 接入、密钥隔离、双模式调用与三端管理 |
 | [品牌与头像](web-branding.md) | 自定义名称、头像预览、保存与同步；预设顺序以当前外观页为准 |
 
 ## 对话、文件与消息

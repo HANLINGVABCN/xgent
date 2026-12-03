@@ -324,6 +324,20 @@ async def process_incoming_document(
 
     state = UserDataManager.get('state')
 
+    if state == BotState.IMPORT_MCP_CONFIG:
+        await GlobalRecorder.record_user_message(
+            f"[MCP 配置文件] {doc_name}",
+            MessageType.USER_FILE,
+            update.effective_chat.id,
+            metadata={'attachment_purpose': 'configuration'},
+        )
+        if not doc_name.lower().endswith('.json'):
+            await update.message.reply_text("⚠️ 请发送 JSON 配置文件，或发送 cancel 取消。")
+            return
+        from xgent_app.mcp_commands import handle_mcp_import_payload
+        await handle_mcp_import_payload(update, content_bytes, globals(), source_label="文件")
+        return
+
     if state == BotState.IMPORT_PROVIDER_CONFIG:
         await GlobalRecorder.record_user_message(
             f"[提供商配置文件] {doc_name}",
@@ -553,7 +567,8 @@ async def handle_document_message(update: Update, context: ContextTypes.DEFAULT_
         return
     state = UserDataManager.get('state')
     configuration_upload = is_prompt_edit_state(state) or state in {
-        BotState.SET_COMMAND_BLACKLIST, BotState.SET_MEMORY, BotState.IMPORT_PROVIDER_CONFIG,
+        BotState.SET_COMMAND_BLACKLIST, BotState.SET_MEMORY,
+        BotState.IMPORT_PROVIDER_CONFIG, BotState.IMPORT_MCP_CONFIG,
     }
     doc = update.message.document
     doc_name = doc.file_name or f"document_{uuid.uuid4().hex[:8]}.bin"
@@ -843,6 +858,7 @@ async def handle_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE
         UserDataManager.set('command_blacklist_buffer', "")
         UserDataManager.set('memory_buffer', "")
         UserDataManager.set('provider_import_mode', None)
+        UserDataManager.set('mcp_import_mode', None)
         UserDataManager.set('editing_provider', None)
         await update.message.reply_text(
             "🚫 操作已取消。",
@@ -851,6 +867,11 @@ async def handle_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE
         return
 
     # --- 状态机处理 ---
+    if state == BotState.IMPORT_MCP_CONFIG:
+        from xgent_app.mcp_commands import handle_mcp_import_payload
+        await handle_mcp_import_payload(update, text, globals(), source_label="文本")
+        return
+
     if state == BotState.IMPORT_PROVIDER_CONFIG:
         status_msg = await update.message.reply_text("📥 正在校验并导入提供商配置...")
         try:
@@ -2405,7 +2426,7 @@ async def _process_conversation_inner(update: Update, context: ContextTypes.DEFA
                         await _sync_protocol_states(context)
                     round_state.note_over_eligibility(block_type)
 
-                    if block_type in {'read', 'edit', 'grep', 'run', 'search', 'fetch', 'intel'}:
+                    if block_type in {'read', 'edit', 'grep', 'run', 'search', 'fetch', 'intel', 'mcp'}:
                         from xgent_app.conversation_branching import record_operation, operation_effect
                         await record_operation(db, block_type, operation_effect(block_type),
                                                {'protocol_index': protocol_index})

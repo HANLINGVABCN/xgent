@@ -66,7 +66,7 @@ def operation_effect(kind: str) -> str:
         return 'read_only'
     if kind in {'edit', 'file', 'file_base64'}:
         return 'local_reversible'
-    if kind in {'sendfile', 'media'}:
+    if kind in {'sendfile', 'media', 'mcp'}:
         return 'external'
     return 'unknown'
 

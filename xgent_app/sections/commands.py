@@ -1125,6 +1125,15 @@ async def cmd_skills_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
         parse_mode=constants.ParseMode.HTML
     )
 
+
+async def cmd_mcp_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """🔌 MCP 服务器与工具管理菜单及子命令。"""
+    if not await check_authorized_user_middleware(update, context):
+        return
+    await UserDataManager.init()
+    from xgent_app.mcp_commands import handle_mcp_command
+    await handle_mcp_command(update, context, globals())
+
 # --- ☆ 按钮回调处理 ☆ ---
 
 

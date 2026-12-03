@@ -498,7 +498,7 @@ import {readHistory,canRetryHistory} from './history-loader.js';
       '<span class="execution-label pb-title">'+escapeHtml(caption)+'</span><span class="execution-preview">'+escapeHtml(bq.getAttribute('data-preview')||text.split('\n').find(line=>line.trim())||title||'(无输出)')+'</span>'+svgIcon('chev','execution-caret');
     const panel=document.createElement('div');panel.className='execution-code';
     const head=document.createElement('div');head.className='code-header';
-    head.innerHTML='<span class="code-lang">'+(protocol?.startsWith('file')?'File':protocol?'Shell':'Output')+'</span><div class="code-actions">'+
+    head.innerHTML='<span class="code-lang">'+(protocol?.startsWith('file')?'File':protocol?.startsWith('mcp')?'MCP':protocol?'Shell':'Output')+'</span><div class="code-actions">'+
       '<button class="code-btn btn-wrap" type="button" aria-label="切换代码换行" title="切换代码换行">'+svgIcon('wrap')+'</button>'+
       '<button class="code-btn btn-copy" type="button" aria-label="复制代码正文" title="复制代码正文">'+svgIcon('copy')+'</button>'+
       (raw?'<button class="code-btn btn-copy-all" type="button" aria-label="复制完整协议" title="复制完整协议">'+svgIcon('copy')+'</button>':'')+

@@ -1437,6 +1437,7 @@ def _ensure_web_command_map() -> None:
         ("web", "cmd_web_menu"),
         ("agent", "cmd_toggle_agent"),
         ("blacklist", "cmd_blacklist_menu"),
+        ("mcp", "cmd_mcp_menu"),
         ("stream", "cmd_toggle_stream"),
         ("skills", "cmd_skills_menu"),
         ("status", "cmd_show_info"),

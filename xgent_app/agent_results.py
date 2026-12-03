@@ -16,6 +16,7 @@ from xgent_app.agent_context import (
     build_fetch_context_message,
     build_grep_context_message,
     build_intel_context_message,
+    build_mcp_context_message,
     build_read_context_message,
     build_run_context_message,
     build_search_context_message,
@@ -167,6 +168,19 @@ def normalize_fetch_result(raw: Mapping[str, Any]) -> AgentOperationResult:
     )
 
 
+def normalize_mcp_result(raw: Mapping[str, Any]) -> AgentOperationResult:
+    """Normalize an MCP tool result while preserving multimodal image parts."""
+    notice = str(raw.get("notice") or raw.get("output") or "[mcp结果] 无结果")
+    output = str(raw.get("output") or notice)
+    return _normalize(
+        raw,
+        kind="mcp",
+        notice=notice,
+        output=output,
+        context_message=build_mcp_context_message(raw),
+    )
+
+
 def failed_result(kind: str, message: str) -> AgentOperationResult:
     """Create the same shape used for executor exceptions."""
     notice = str(message)
@@ -177,6 +191,7 @@ def failed_result(kind: str, message: str) -> AgentOperationResult:
         "search": build_search_context_message,
         "fetch": build_fetch_context_message,
         "intel": build_intel_context_message,
+        "mcp": build_mcp_context_message,
     }
     build = builders.get(kind, build_run_context_message)
     return _normalize(

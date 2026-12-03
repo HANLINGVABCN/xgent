@@ -1434,6 +1434,10 @@ def get_agent_runtime_prompt(agent_mode: bool, *, notification_only: bool = Fals
         if knowledge_enabled:
             prompt += '技能资料里的旧协议示例只用于了解操作内容，应转换成对应函数及参数，不照抄围栏。'
         prompt += '\n'
+    if agent_mode:
+        from xgent_app.agent_mcp import build_mcp_prompt_section
+        mcp_snapshot = getattr(session, 'mcp_snapshot', None) if session is not None else None
+        prompt += build_mcp_prompt_section(mcp_snapshot, toolcall=toolcall)
     return prompt
 
 

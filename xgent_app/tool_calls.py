@@ -88,25 +88,49 @@ _tool('ask', '向用户发多问题表单；密钥只进入用户私密字段，
           ['label', 'type', 'prompt'])}}, ['questions'])
 
 
-def definitions(provider):
+def _active_mcp_tools(session=None):
+    target = session if session is not None else current_session()
+    tools = getattr(target, 'mcp_tools', None) if target is not None else None
+    return tools if isinstance(tools, dict) else {}
+
+
+def definitions(provider, session=None):
     values = [{'name': name, 'description': item['description'], 'parameters': copy.deepcopy(item['parameters'])}
               for name, item in TOOLS.items()]
+    for name, item in _active_mcp_tools(session).items():
+        if name in TOOLS:
+            continue
+        values.append({
+            'name': name,
+            'description': item['description'],
+            'parameters': copy.deepcopy(item['parameters']),
+        })
     if provider in {'gemini', 'vertex'}:
-        # Gemini's schema subset has no additionalProperties.
-        def subset(value):
-            if isinstance(value, dict):
-                return {key: subset(item) for key, item in value.items() if key != 'additionalProperties'}
-            return [subset(item) for item in value] if isinstance(value, list) else value
-        return [{'functionDeclarations': subset(values)}]
+        from .mcp_config import gemini_schema_subset
+        return [{'functionDeclarations': gemini_schema_subset(values)}]
     if provider == 'claude':
         return [{'name': v['name'], 'description': v['description'], 'input_schema': v['parameters']} for v in values]
     return [{'type': 'function', 'function': value} for value in values]
 
 
-def validate_arguments(name, arguments):
-    from jsonschema import Draft202012Validator
+def validate_arguments(name, arguments, session=None):
+    from jsonschema import Draft202012Validator, SchemaError
     if name not in TOOLS:
-        raise AttachmentContextError(f'未知工具调用：{name}；未执行。')
+        mcp_tools = _active_mcp_tools(session)
+        if name not in mcp_tools:
+            raise AttachmentContextError(f'未知工具调用：{name}；未执行。')
+        if not isinstance(arguments, dict):
+            raise AttachmentContextError(f'工具 {name} 参数必须是 JSON 对象；未执行。')
+        try:
+            errors = sorted(
+                Draft202012Validator(mcp_tools[name]['parameters']).iter_errors(arguments),
+                key=lambda e: str(e.path),
+            )
+        except SchemaError:
+            errors = []
+        if errors:
+            raise AttachmentContextError(f'工具 {name} 参数格式错误，位置 {list(errors[0].path)}；未执行。')
+        return
     errors = sorted(Draft202012Validator(TOOLS[name]['parameters']).iter_errors(arguments), key=lambda e: str(e.path))
     if errors:
         # Schema diagnostics must not print values, which may be sensitive.
@@ -134,9 +158,22 @@ def validate_arguments(name, arguments):
                 raise AttachmentContextError('媒体参考文件必须是合法的服务器绝对路径；未执行。') from exc
 
 
-def operation(call):
+def operation(call, session=None):
     name, args = call['name'], call['arguments']
-    validate_arguments(name, args)
+    validate_arguments(name, args, session=session)
+    if name not in TOOLS:
+        spec = _active_mcp_tools(session)[name]
+        return {
+            'type': 'mcp',
+            'path': f"{spec['server']}/{spec['tool']}",
+            'body': json.dumps(args, ensure_ascii=False, indent=2),
+            'mcp_server': spec['server'],
+            'mcp_tool': spec['tool'],
+            'mcp_wire_name': name,
+            'mcp_arguments': copy.deepcopy(args),
+            'native_call_id': call['id'],
+            'native_response_id': call.get('response_id'),
+        }
     kind = TOOLS[name]['kind']
     block = {'type': kind, 'path': '', 'body': args.get(SCALAR_FIELDS.get(kind), ''), 'native_call_id': call['id'],
              'native_response_id': call.get('response_id')}
@@ -199,9 +236,10 @@ def normalize_history_call(call):
 
 
 def display_operation(call):
-    if call.get('name')=='render_visual':
+    name = call.get('name')
+    if name == 'render_visual':
         return {'type':'render','path':'','body':'','native_call_id':call.get('id')}
-    kind = _LEGACY_NAMES.get(call.get('name'))
+    kind = _LEGACY_NAMES.get(name)
     if kind is not None:
         args = call.get('arguments') or {}
         body = args.get('body', '')
@@ -212,6 +250,13 @@ def display_operation(call):
         elif kind == 'ask':
             body = '\n'.join(q.get('prompt', '') for q in args.get('questions', []))
         return {'type': kind, 'path': args.get('session_id', args.get('path', '')), 'body': body,
+                'native_call_id': call.get('id'), 'native_response_id': call.get('response_id')}
+    if isinstance(name, str) and name not in TOOLS and name.startswith('mcp__'):
+        spec = _active_mcp_tools().get(name)
+        target = f"{spec['server']}/{spec['tool']}" if spec else name[5:].replace('__', '/', 1)
+        args = call.get('arguments')
+        body = json.dumps(args if args is not None else {}, ensure_ascii=False, indent=2)
+        return {'type': 'mcp', 'path': target, 'body': body,
                 'native_call_id': call.get('id'), 'native_response_id': call.get('response_id')}
     return operation(normalize_history_call(call))
 
@@ -335,9 +380,10 @@ class ResponseCapture:
                     if not isinstance(name, str):
                         raise AttachmentContextError('工具函数名格式错误；未执行。')
                     previous = entry['name']
+                    all_tools = set(TOOLS) | set(self.session.mcp_tools)
                     if not previous or name == previous:
                         entry['name'] = name
-                    elif stream and previous not in TOOLS and any(tool.startswith(previous + name) for tool in TOOLS):
+                    elif stream and previous not in all_tools and any(tool.startswith(previous + name) for tool in all_tools):
                         entry['name'] = previous + name
                     else:
                         raise AttachmentContextError('同一工具调用分片的函数名冲突；未执行。')
@@ -462,7 +508,7 @@ class ResponseCapture:
                 args = json.loads(part['raw']) if part['raw'] else part.get('initial', {})
             except (ValueError, TypeError) as exc:
                 raise AttachmentContextError('工具参数 JSON 不完整；未执行。') from exc
-            validate_arguments(part['name'], args)
+            validate_arguments(part['name'], args, session=self.session)
             calls.append({'id': part['id'], 'name': part['name'], 'arguments': args,
                           'run_id': self.session.run_id, 'response_id': self.response_id})
         self.calls = calls
@@ -502,6 +548,8 @@ class ToolSession:
         self.conversation_id = None
         self.current_outcome = {}
         self.response_policy = None
+        self.mcp_snapshot = None
+        self.mcp_tools = {}
 
     def trace(self, event, **fields):
         if not callable(self.trace_writer):
@@ -533,9 +581,10 @@ class ToolSession:
         if not cid:
             return True
         key = (block.get('native_response_id'), cid)
+        tool_label = block.get('mcp_wire_name') or TOOL_NAMES.get(block.get('type'))
         if key in self.executed:
             self.trace('tool_dispatch', response_id=block.get('native_response_id'), call_id=cid,
-                       tool=TOOL_NAMES.get(block.get('type')), status='duplicate_skipped')
+                       tool=tool_label, status='duplicate_skipped')
             return False
         self.executed.add(key)
         self.current = cid
@@ -543,7 +592,7 @@ class ToolSession:
         self.current_results = []
         self.current_outcome = {}
         self.trace('tool_dispatch', response_id=self.current_response_id, call_id=cid,
-                   tool=TOOL_NAMES.get(block.get('type')), status='claimed')
+                   tool=tool_label, status='claimed')
         return True
 
     def finish(self, history, *, text=None):
@@ -642,7 +691,8 @@ def wire_history(history, session, convert):
             if call['run_id'] != binding[-1] or identity in seen or identity not in results:
                 return False
             normalized = normalize_history_call(call)
-            if normalized.get('name') not in TOOLS or not isinstance(normalized.get('arguments'), dict):
+            known_tools = set(TOOLS) | set(session.mcp_tools)
+            if normalized.get('name') not in known_tools or not isinstance(normalized.get('arguments'), dict):
                 return False
             seen.add(identity)
         return True
@@ -784,8 +834,9 @@ def apply_request(body, history, converters):
             systems = [m for m in body.get('messages', [])[:1] if m.get('role') == 'system' and
                        not any(m == candidate for candidate in messages)]
         body['messages'] = systems + messages
-    body['tools'] = definitions(provider)
-    response.request_summary = {'defined_tools': len(TOOLS), 'tool_names': list(TOOLS),
+    body['tools'] = definitions(provider, session=session)
+    defined_names = list(TOOLS) + [name for name in session.mcp_tools if name not in TOOLS]
+    response.request_summary = {'defined_tools': len(defined_names), 'tool_names': defined_names,
                                 'history_messages': len(messages), 'history_call_count': sum(
         len(m.get('tool_calls') or []) + sum(part.get('type') == 'tool_use' or bool(part.get('functionCall'))
             for part in (m.get('content') if isinstance(m.get('content'), list) else m.get('parts') or []))
@@ -857,6 +908,20 @@ def process_scope(function):
             session = ToolSession(provider.get('api_format', 'openai'), name, model,
                 scope.run_id if scope else uuid.uuid4().hex, mode=selected if enabled else 'fence')
             session.provider_config = copy.deepcopy(provider)
+            if enabled:
+                from .mcp_manager import get_mcp_manager
+                mcp_mgr = get_mcp_manager()
+                mcp_mgr.configure_hooks(
+                    db_provider=ns['BotMemoryDB'].get_instance,
+                    secret_registrar=ns.get('register_runtime_secret'),
+                    error_redactor=ns.get('redact_sensitive_text'),
+                )
+                try:
+                    snapshot = await mcp_mgr.ensure_tools_ready(db=db)
+                    session.mcp_snapshot = snapshot
+                    session.mcp_tools = dict(snapshot.tools_by_wire)
+                except Exception:
+                    pass
         from .conversations import current_scope
         scope = current_scope(required=False)
         session.conversation_id = scope.conversation_id if scope else None

@@ -1076,6 +1076,7 @@ class BotState:
     SET_WEB_PORT = 'set_web_port'
     SET_WEB_PUBLIC_URL = 'set_web_public_url'
     IMPORT_PROVIDER_CONFIG = 'import_provider_config'
+    IMPORT_MCP_CONFIG = 'import_mcp_config'
     # ask 协议：录入某道表单题的自定义文本 / 密钥。side-key 存 (ask_id, qid)。
     ASK_FIELD_INPUT = 'ask_field_input'
     ASK_SECRET_INPUT = 'ask_secret_input'

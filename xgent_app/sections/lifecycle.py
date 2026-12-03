@@ -29,6 +29,7 @@ TELEGRAM_COMMAND_DESCRIPTIONS = (
     ("web", "配置网页版聊天"),
     ("agent", "开关 Agent 模式"),
     ("blacklist", "管理 Agent 命令黑名单"),
+    ("mcp", "管理 MCP 服务器与工具"),
     ("stream", "开关流式输出"),
     ("status", "查看状态"),
     ("export", "导出当前对话完整记忆"),
@@ -121,6 +122,14 @@ async def boot_core() -> None:
     """
     await UserDataManager.init()
     await BotMemoryDB.get_instance()
+    from xgent_app.mcp_manager import get_mcp_manager
+    get_mcp_manager().configure_hooks(
+        db_provider=BotMemoryDB.get_instance,
+        secret_registrar=register_runtime_secret,
+        error_redactor=redact_sensitive_text,
+    )
+    with contextlib.suppress(Exception):
+        await get_mcp_manager().load_servers()
     await get_text_queue().start()
     get_conversations().start()
 

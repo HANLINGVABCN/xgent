@@ -32,7 +32,7 @@ LABELS = {
     'stdin': ('⌨️', '输入终端'), 'shellkill': ('⏹️', '关闭终端'),
     'file': ('📄', '写入文件'), 'file_base64': ('📄', '写入文件'),
     'sendfile': ('📎', '发送文件'), 'media': ('🖼️', '生成媒体'),
-    'ask': ('📝', '需要你的输入'),
+    'ask': ('📝', '需要你的输入'), 'mcp': ('🔌', 'MCP 工具'),
 }
 _STATUS_RE = re.compile(r'Agent\s*第\s*\d+\s*轮')
 

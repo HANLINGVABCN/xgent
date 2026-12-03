@@ -359,6 +359,10 @@ async def handle_button_click(update: Update, context: ContextTypes.DEFAULT_TYPE
             from xgent_app.bot_data import handle
             await handle(globals(), context, query, data)
 
+        elif data == "menu_mcp" or data.startswith("mcp_"):
+            from xgent_app.mcp_commands import handle_mcp_callback
+            await handle_mcp_callback(query, data, globals())
+
         elif data == "menu_skills":
             await query.message.edit_text(
                 build_skills_menu_text(), reply_markup=get_skills_menu(),

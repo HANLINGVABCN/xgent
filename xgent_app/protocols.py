@@ -94,7 +94,7 @@ class ProtocolParser:
         r"run-x|shell-x|stdin-x:[^\n]+|shellkill-x:[^\n]+|"
         r"sendfile-x|read-x|edit-x(?::[^\n]+)?|grep-x|"
         r"search-x|fetch-x|"
-        r"media-x|file-x(?::[^\n]+)?|ask-x|intel-x|over-x"
+        r"media-x|file-x(?::[^\n]+)?|ask-x|intel-x|mcp-x(?::[^\n]+)?|over-x"
         r")\s*$"
     )
 
@@ -127,6 +127,7 @@ class ProtocolParser:
         "sendfile": ("📎", "sendfile"),
         "ask": ("❓", "ask"),
         "intel": ("🧠", "intel"),
+        "mcp": ("🔌", "mcp"),
         "over": ("✅", "over"),
     }
 
@@ -260,6 +261,14 @@ class ProtocolParser:
                 "type": normalized_tag,
                 "path": "",
                 "body": raw_body.strip("\n"),
+                **common,
+            }
+
+        if normalized_tag == "mcp" or normalized_tag.startswith("mcp:"):
+            return {
+                "type": "mcp",
+                "path": normalized_tag[4:].strip() if normalized_tag.startswith("mcp:") else "",
+                "body": raw_body.strip(),
                 **common,
             }
 

@@ -16,8 +16,25 @@ export function createViews(context) {
 const {state,filter,render,selectFilter,searchFilter,sourceLink,filePagination,outputViewer,showError,detail,closeDetail,confirmAction,dialog,closeDialog,submit,dirtyForm,errorOr,refreshBootstrap,chatControls,localFilters,managementModule,taskSourceSearch}=context;
 async function modelPage(read){let mode=filter('mode')||'providers';
  if(mode==='memories'){/* 「记忆」已迁至 设置·对话与记忆：旧过滤值回退到提供商视图 */state.filters.models={...state.filters.models,mode:'providers'};mode='providers';}
- const page=el('div',{},heading('模型与技能','连接你的模型，让 Agent 具备所需的能力。',mode==='providers'?[button('导入 / 导出',importExport),button('添加提供商',()=>providerForm(null),'primary')]:[]));const tabs=el('div',{class:'wb-tabs'},button('模型提供商',()=>{filter('mode','providers');render();},mode==='providers'?'active':''),button('技能库',()=>{filter('mode','skills');render();},mode==='skills'?'active':''));page.append(tabs);
+ let headerActions=[];
+ let mcpMod=null;
+ if(mode==='providers'){
+   headerActions=[button('导入 / 导出',importExport),button('添加提供商',()=>providerForm(null),'primary')];
+ }else if(mode==='mcp'){
+   mcpMod=await managementModule('workbench-mcp');
+   const mcpCtx={state,filter,render,detail,closeDetail,confirmAction,dialog,closeDialog,submit,dirtyForm,showError,errorOr,localFilters};
+   const refreshAllBtn=button('刷新全部',async()=>{refreshAllBtn.disabled=true;refreshAllBtn.textContent='刷新中…';try{await wb('mcp/refresh',{data:{}});await render();}finally{refreshAllBtn.disabled=false;refreshAllBtn.textContent='刷新全部';}});
+   headerActions=[refreshAllBtn,button('导入 / 导出',()=>mcpMod.mcpImportExport(mcpCtx)),button('添加 MCP 服务器',()=>mcpMod.mcpServerForm(null,mcpCtx),'primary')];
+ }
+ const page=el('div',{},heading('模型与技能','连接你的模型、技能库与外部 MCP 工具。',headerActions));
+ const tabs=el('div',{class:'wb-tabs'},
+   button('模型提供商',()=>{filter('mode','providers');render();},mode==='providers'?'active':''),
+   button('技能库',()=>{filter('mode','skills');render();},mode==='skills'?'active':''),
+   button('MCP 服务器',()=>{filter('mode','mcp');render();},mode==='mcp'?'active':'')
+ );
+ page.append(tabs);
  if(mode==='skills'){const {knowledgePage}=await managementModule('knowledge');await knowledgePage(page,await read(mode),mode,{state,filter,localFilters,render,detail,closeDetail,confirmAction,refreshBootstrap,toolbar});return page;}
+ if(mode==='mcp'){const mcpCtx={state,filter,render,detail,closeDetail,confirmAction,dialog,closeDialog,submit,dirtyForm,showError,errorOr,localFilters};return mcpMod.mcpSection(page,await read('mcp'),mcpCtx);}
  const bootReady=state.boot&&Date.now()-state.bootUpdatedAt<60000;
  const [boot,data]=await Promise.all([bootReady?Promise.resolve(read.cached('bootstrap',state.boot)):read('bootstrap'),read('providers')]);
  if(!bootReady){state.boot=boot;state.bootUpdatedAt=Date.now();}

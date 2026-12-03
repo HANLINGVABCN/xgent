@@ -69,7 +69,7 @@ Telegram 发送 `/start` 打开菜单；CLI 运行 `xgent`，也可通过 `/prov
 | 对话管理 | 分组、搜索、置顶、分支、子对话、归档恢复、导出、撤回及历史分页 |
 | 文件与附件 | 图片和全文文本输入、仅路径上传、混合文件队列、分块传输、原件与版本恢复 |
 | 模型与媒体 | OpenAI、OpenAI 兼容接口、Claude、Gemini、Vertex；对话与媒体模型独立选择 |
-| Agent 工具 | 命令执行、交互终端、文件读写、代码分析、联网搜索、网页抓取、文件交付和表单 |
+| Agent 工具 | 命令执行、交互终端、文件读写、代码分析、联网搜索、网页抓取、文件交付、表单与 MCP 客户端（stdio／Streamable HTTP／SSE） |
 | 后台任务 | 延时、指定时间、cron、条件监控与子对话任务，结果回到来源对话 |
 | 页面渲染 | 普通回复中的 SVG／HTML 实时预览，支持 CSS 动效、完成后的 JavaScript 交互及源码查看 |
 | 上下文与记忆 | 记忆深度、工具结果留存、手工记忆、上下文压缩和完整对话导出 |
@@ -132,7 +132,7 @@ Telegram 将同一份源码折叠显示；超限时明确标注节选并附完�
 
 表单支持单选、多选、文本与私密字段。Web、Telegram 和 CLI 使用各自的输入界面，提交后恢复原回合。后台任务按创建时的对话保存，查看任务不会切换当前聊天。
 
-[工具双模式](docs/tool-call-mode.md) · [工具名称参考](docs/usage-reference.md#工具与提示词) · [后台任务与子对话](docs/child-conversations.md)
+[工具双模式](docs/tool-call-mode.md) · [MCP 客户端](docs/mcp.md) · [工具名称参考](docs/usage-reference.md#工具与提示词) · [后台任务与子对话](docs/child-conversations.md)
 
 ### 上下文、压缩与导出
 

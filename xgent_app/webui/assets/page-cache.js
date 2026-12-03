@@ -41,6 +41,9 @@ export function affectedPages(path,key) {
   if(path.startsWith('/api/workbench/providers/')) {
     return /\/(fetch|export)$/.test(path)?[]:['models','settings','usage'];
   }
+  if(path.startsWith('/api/workbench/mcp/')) {
+    return /\/(test|export)$/.test(path)?[]:['models','settings'];
+  }
   if(path.startsWith('/api/workbench/tasks/'))return ['tasks','files','usage'];
   if(path.startsWith('/api/workbench/skills/')||path.startsWith('/api/workbench/memories/'))return ['models','settings'];
   if(path==='/api/workbench/memory/clear')return ['tasks','files','usage','settings'];

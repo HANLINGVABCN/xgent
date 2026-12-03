@@ -681,7 +681,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         allowed.add('command-output.js')
         allowed.add('viewport.js')
         allowed.add('history-loader.js')
-        allowed.update({'visual-viewer.js', 'visual-viewer.css'})
+        allowed.update({'visual-viewer.js', 'visual-viewer.css', 'workbench-mcp.js'})
         if name not in allowed:
             self._send_json({"error": "not found"}, status=404)
             return
@@ -758,7 +758,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             # after this watermark is replayable even when DB/HTTP reads are slow.
             live = self.server.outbox.snapshot() if method == 'GET' and resource == 'history' else None
             if self.config.workbench is not None:
-                result = self._run_coro(self.config.workbench(method, resource, data), timeout=120 if resource=='conversations/export' else 45)
+                result = self._run_coro(self.config.workbench(method, resource, data), timeout=120 if resource in {'conversations/export', 'mcp/test', 'mcp/refresh'} else 45)
                 from .visual_pages import VisualSourceDownload
                 if isinstance(result,VisualSourceDownload):
                     self._serve_media_file(str(result.path),result.filename,result.mime_type)

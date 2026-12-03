@@ -18,16 +18,18 @@ from xgent_app.agent_results import (
     normalize_fetch_result,
     normalize_grep_result,
     normalize_intel_result,
+    normalize_mcp_result,
     normalize_read_result,
     normalize_run_result,
     normalize_search_result,
 )
+from xgent_app.agent_mcp import run_mcp_block
 from xgent_app.agent_search import run_fetch, run_search
 from xgent_app.error_reporting import error_text
 from xgent_app.code_intel import INTEL_SUBCOMMANDS, run_intel
 
 
-STANDARD_PROTOCOL_TYPES = frozenset({"read", "edit", "grep", "run", "search", "fetch", "intel"})
+STANDARD_PROTOCOL_TYPES = frozenset({"read", "edit", "grep", "run", "search", "fetch", "intel", "mcp"})
 
 # intel 结果回灌上限：分析输出通常很短，但 map/find-ref 在大仓库可能偏大。
 # 截断到这个字符数，避免单次回灌吃掉过多上下文预算；完整信息可再跑更精确的子命令。
@@ -146,6 +148,23 @@ async def dispatch_standard_protocol(
         return normalize_intel_result(
             {"success": True, "output": f"[intel结果] {argv[0]}\n{output}"}
         )
+
+    if block_type == "mcp":
+        from xgent_app.tool_calls import current_session
+        session = current_session()
+        snapshot = getattr(session, "mcp_snapshot", None) if session is not None else None
+        try:
+            raw_result = await run_mcp_block(
+                block,
+                snapshot=snapshot,
+                stop_event=stop_event_factory(),
+            )
+        except Exception as exc:
+            logger.error(f"Agent mcp 执行异常: {exc}")
+            raw_result = failed_result(
+                "mcp", f"[mcp结果] 执行异常: {error_text(exc)}"
+            )
+        return normalize_mcp_result(raw_result)
 
     try:
         raw_result = await executor.run_command(block["body"], stop_event_factory())

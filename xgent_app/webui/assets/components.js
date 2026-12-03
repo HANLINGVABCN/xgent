@@ -23,8 +23,8 @@ export async function api(path,{data,signal,...options}={}) {
 export const wb=(name,options)=>api('/api/workbench/'+name,options);
 export function download(name,data){const url=URL.createObjectURL(new Blob([JSON.stringify(data,null,2)],{type:'application/json'}));const a=el('a',{href:url,download:name});a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);}
 export function query(values){return '?'+new URLSearchParams(Object.entries(values).filter(([,v])=>v!==null&&v!==undefined&&v!=='')).toString();}
-export const statusLabel={scheduled:'已计划',pending:'待执行',running:'运行中',completed:'已完成',failed:'失败',cancelled:'已取消',enabled:'已启用',disabled:'已关闭',hidden:'已隐藏',waiting_delivery:'等待通知',condition_unmatched:'条件未命中',interrupted:'已中断',condition_matched:'条件命中',up:'正常',down:'不可用',degraded:'降级',connecting:'连接中'};
-export function tag(status){return el('span',{class:'wb-tag '+(['up','completed','enabled','running'].includes(status)?'good':['failed','down'].includes(status)?'bad':'')},statusLabel[status]||status||'—');}
+export const statusLabel={scheduled:'已计划',pending:'待执行',running:'运行中',completed:'已完成',failed:'失败',cancelled:'已取消',enabled:'已启用',disabled:'已关闭',hidden:'已隐藏',waiting_delivery:'等待通知',condition_unmatched:'条件未命中',interrupted:'已中断',condition_matched:'条件命中',up:'正常',down:'不可用',degraded:'降级',connecting:'连接中',connected:'已连接',idle:'未连接',error:'连接失败'};
+export function tag(status){return el('span',{class:'wb-tag '+(['up','completed','enabled','running','connected'].includes(status)?'good':['failed','down','error'].includes(status)?'bad':'')},statusLabel[status]||status||'—');}
 
 export async function copyText(text){
   if(navigator.clipboard&&window.isSecureContext){await navigator.clipboard.writeText(String(text));return;}

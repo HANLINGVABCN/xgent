@@ -88,6 +88,16 @@ def build_fetch_presentation(result: Mapping[str, Any]) -> str:
     return f"{emoji} <b>Agent Fetch</b> 抓取 {pages} 个页面\n{fold}"
 
 
+def build_mcp_presentation(result: Mapping[str, Any]) -> str:
+    body = str(result.get("output") or result.get("notice") or "(无输出)")
+    emoji = "🔌" if result.get("success") else ("⏹" if result.get("stopped") else "⚠️")
+    server = str(result.get("server") or "").strip()
+    tool = str(result.get("tool") or "").strip()
+    target = f" <code>{escape_html(server + '/' + tool)}</code>" if server and tool else ""
+    fold = fold_output_block(body, kind="mcp", icon="🔌")
+    return f"{emoji} <b>Agent MCP</b>{target}\n{fold}"
+
+
 def build_standard_operation_presentation(
     result: Mapping[str, Any],
 ) -> Optional[str]:
@@ -98,6 +108,7 @@ def build_standard_operation_presentation(
         "run": build_run_presentation,
         "search": build_search_presentation,
         "fetch": build_fetch_presentation,
+        "mcp": build_mcp_presentation,
     }
     builder = builders.get(str(result.get("kind") or ""))
     detailed = builder(result) if builder is not None else None

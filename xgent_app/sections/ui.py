@@ -328,7 +328,8 @@ def get_more_settings_menu(page=1):
          InlineKeyboardButton("🧩 Skill 管理", callback_data="menu_skills")],
         [InlineKeyboardButton("📤 导出数据", callback_data="menu_backup_export"),
          InlineKeyboardButton("📥 导入数据", callback_data="menu_backup_import")],
-        [InlineKeyboardButton("⬆️ 更新", callback_data="cmd_update")],
+        [InlineKeyboardButton("🔌 MCP 管理", callback_data="menu_mcp"),
+         InlineKeyboardButton("⬆️ 更新", callback_data="cmd_update")],
         [InlineKeyboardButton("压缩上下文", callback_data="cmd_compress")],
         [InlineKeyboardButton("🔄 重启", callback_data="cmd_restart")]
     ]

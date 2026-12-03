@@ -118,7 +118,7 @@ class Workbench:
                 raise WorkbenchError('更新接口不存在',404)
             except ValueError as exc:raise WorkbenchError(str(exc),409) from exc
         version_operation = resource in {'artifacts/versions', 'artifacts/version_preview', 'artifacts/version_download', 'artifacts/restore_version'}
-        navigation = resource in {'conversations', 'global-search'} or resource.startswith(('conversations/', 'conversation-groups','data/')) or resource in {'tasks','tasks/cancel','skills','memories'} or resource.startswith(('skills/','memories/'))
+        navigation = resource in {'conversations', 'global-search'} or resource.startswith(('conversations/', 'conversation-groups','data/')) or resource in {'tasks','tasks/cancel','skills','memories','mcp'} or resource.startswith(('skills/','memories/','mcp/'))
         cid = None if navigation else data.get('conversation_id')
         conversation_export = resource == 'conversations/export'
         if conversation_export:
@@ -343,6 +343,7 @@ class Workbench:
                     raise WorkbenchError(str(exc)) from exc
             operations = {'conversations': self.conversations, 'conversations/delete_info': self.conversation_delete_info, 'conversations/search': self.search_conversations, 'bootstrap': self.bootstrap, 'history': self.history, 'search': self.search,
                           'tasks': self.tasks, 'artifacts': self.artifacts, 'providers': self.providers,
+                          'mcp': self.mcp_servers,
                           'skills': self.skills, 'memories': self.memories, 'usage': self.usage, 'usage/records': self.usage_records,
                           'artifacts/preview': self.artifact_preview, 'artifacts/cover': self.artifact_cover, 'settings/blacklist': self.blacklist, 'settings': self.read_settings}
         else:
@@ -351,6 +352,10 @@ class Workbench:
                           'providers/save': self.save_provider, 'providers/delete': self.delete_provider,
                           'providers/fetch': self.fetch_models, 'providers/select': self.select_model,
                           'providers/import': self.import_providers, 'providers/export': self.export_providers,
+                          'mcp/save': self.save_mcp_server, 'mcp/delete': self.delete_mcp_server,
+                          'mcp/toggle': self.toggle_mcp, 'mcp/test': self.test_mcp_server,
+                          'mcp/refresh': self.refresh_mcp, 'mcp/import': self.import_mcp_servers,
+                          'mcp/export': self.export_mcp_servers,
                           'skills/state': self.skill_state, 'settings': self.settings,
                           'settings/blacklist': self.save_blacklist, 'password': self.password, 'memory/clear': self.clear_memory, 'settings/web': self.web_settings}
         operation = operations.get(resource)
@@ -369,6 +374,12 @@ class Workbench:
             for key in ('password', 'repeat', 'api_key'):
                 if isinstance(data.get(key), str) and (key != 'repeat' or resource == 'password'):
                     self.ns['register_runtime_secret'](str(data.get(key) or ''))
+            for container in (data, data.get('connection') if isinstance(data.get('connection'), dict) else {}):
+                for map_key in ('env', 'headers'):
+                    if isinstance(container.get(map_key), dict):
+                        for val in container[map_key].values():
+                            if isinstance(val, str) and len(val.strip()) >= 6:
+                                self.ns['register_runtime_secret'](val.strip())
             failure = await self.ns['GlobalRecorder'].record_error(exc, source='workbench')
             status = exc.status if isinstance(exc, (WorkbenchError, DocumentError)) else (400 if isinstance(exc, (ValueError, TypeError)) else 500)
             raise WorkbenchError(failure, status) from None
@@ -408,7 +419,7 @@ class Workbench:
                     for name in sorted(visible_names, key=lambda n: (n != 'start', n))]
         return {'settings': settings, 'commands': commands,
                 'conversations': await self.conversations({}),
-                'capabilities': {'tasks': True, 'providers': True, 'skills': True, 'usage': True, 'artifacts': True, 'shared_memory': True},
+                'capabilities': {'tasks': True, 'providers': True, 'skills': True, 'mcp': True, 'usage': True, 'artifacts': True, 'shared_memory': True},
                 'timezone': self.ns['SelfTriggerManager'].DEFAULT_TIMEZONE,
                 'version': self.ns.get('RUNTIME_CODE_VERSION', self.ns.get('CODE_VERSION', '')),
                 'asset_version': WEB_ASSET_VERSION,
@@ -1344,3 +1355,120 @@ class Workbench:
         for item in items:
             item['snippet'] = ' '.join((item['snippet'] or '').split())
         return {'items':items}
+
+    def _mcp_manager(self):
+        from .mcp_manager import get_mcp_manager
+        mgr = get_mcp_manager()
+        mgr.configure_hooks(
+            db_provider=self.ns['BotMemoryDB'].get_instance,
+            secret_registrar=self.ns.get('register_runtime_secret'),
+            error_redactor=self.ns.get('redact_sensitive_text'),
+        )
+        return mgr
+
+    async def mcp_servers(self, data):
+        from .mcp_config import TRANSPORTS, TRANSPORT_LABELS
+        mgr = self._mcp_manager()
+        result = await mgr.list_status(db=await self.db())
+        return {**result, 'transports': list(TRANSPORTS), 'transport_labels': dict(TRANSPORT_LABELS)}
+
+    async def save_mcp_server(self, data):
+        from .mcp_config import McpConfigError
+        mgr = self._mcp_manager()
+        try:
+            res = await mgr.save_server(data, db=await self.db())
+        except McpConfigError as exc:
+            raise WorkbenchError(str(exc), 400) from None
+        await self.ns['GlobalRecorder'].record_system_op(
+            '保存 MCP 服务器配置',
+            {'name': res['server']['name'], 'transport': res['server']['transport'], 'enabled': res['server']['enabled']},
+        )
+        return res
+
+    async def delete_mcp_server(self, data):
+        from .mcp_config import McpConfigError
+        if data.get('confirm') is not True:
+            raise WorkbenchError('请先确认删除操作。', 400)
+        name = str(data.get('name') or '').strip()
+        mgr = self._mcp_manager()
+        try:
+            res = await mgr.delete_server(name, db=await self.db())
+        except McpConfigError as exc:
+            raise WorkbenchError(str(exc), 404) from None
+        await self.ns['GlobalRecorder'].record_system_op('删除 MCP 服务器', {'name': name})
+        return res
+
+    async def toggle_mcp(self, data):
+        from .mcp_config import McpConfigError
+        name = str(data.get('name') or '').strip()
+        if not name:
+            raise WorkbenchError('缺少 MCP 服务器名称。', 400)
+        enabled = data.get('enabled')
+        if type(enabled) is not bool:
+            raise WorkbenchError('enabled 必须是布尔值。', 400)
+        tool = str(data.get('tool') or '').strip()
+        mgr = self._mcp_manager()
+        try:
+            if tool:
+                res = await mgr.set_tool_enabled(name, tool, enabled, db=await self.db())
+                await self.ns['GlobalRecorder'].record_system_op(
+                    '切换 MCP 工具开关', {'name': name, 'tool': tool, 'enabled': enabled}
+                )
+            else:
+                res = await mgr.set_server_enabled(name, enabled, db=await self.db())
+                await self.ns['GlobalRecorder'].record_system_op(
+                    '切换 MCP 服务器开关', {'name': name, 'enabled': enabled}
+                )
+            return res
+        except McpConfigError as exc:
+            raise WorkbenchError(str(exc), 400) from None
+
+    async def test_mcp_server(self, data):
+        from .mcp_client import McpError
+        from .mcp_config import McpConfigError
+        mgr = self._mcp_manager()
+        try:
+            return await mgr.test_connection(data, db=await self.db())
+        except McpConfigError as exc:
+            raise WorkbenchError(str(exc), 400) from None
+        except McpError as exc:
+            raise WorkbenchError(str(exc), 400) from None
+
+    async def refresh_mcp(self, data):
+        from .mcp_config import McpConfigError
+        mgr = self._mcp_manager()
+        name = str(data.get('name') or '').strip()
+        try:
+            if name:
+                return await mgr.refresh_server(name, db=await self.db())
+            return await mgr.refresh_all(db=await self.db())
+        except McpConfigError as exc:
+            raise WorkbenchError(str(exc), 400) from None
+
+    async def import_mcp_servers(self, data):
+        from .mcp_config import McpConfigError
+        if data.get('confirm') is not True:
+            raise WorkbenchError('请先确认导入操作。', 400)
+        mode = str(data.get('mode') or 'merge').strip()
+        mgr = self._mcp_manager()
+        try:
+            res = await mgr.import_servers(data.get('config'), mode=mode, db=await self.db())
+        except McpConfigError as exc:
+            raise WorkbenchError(str(exc), 400) from None
+        await self.ns['GlobalRecorder'].record_system_op(
+            '导入 MCP 服务器配置',
+            {'mode': mode, 'count': res['count'], 'added': res['added'], 'overwritten': res['overwritten'], 'removed': res['removed']},
+        )
+        return res
+
+    async def export_mcp_servers(self, data):
+        include_secrets = bool(data.get('include_secrets', False))
+        if include_secrets and data.get('confirm') is not True:
+            raise WorkbenchError('导出含密钥的 MCP 配置前请先确认。', 400)
+        mgr = self._mcp_manager()
+        exported = await mgr.export_servers(include_secrets=include_secrets, db=await self.db())
+        await self.ns['GlobalRecorder'].record_system_op(
+            '导出 MCP 服务器配置',
+            {'count': len(exported['mcpServers']), 'include_secrets': include_secrets},
+        )
+        return exported

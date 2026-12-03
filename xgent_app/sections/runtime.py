@@ -104,6 +104,7 @@ def runtime_health() -> Dict[str, Any]:
     答不上话——那次 502 就是这样：没有任何接口能区分"进程死了"和"进程活着但
     Telegram 断了"。
     """
+    from xgent_app.mcp_manager import get_mcp_manager
     return {
         "components": component_health(),
         "channels": get_channel_registry().stats(),
@@ -111,6 +112,7 @@ def runtime_health() -> Dict[str, Any]:
             # Health summarizes whether any local conversation is processing.
             "busy": _conversation_processing_lock.locked(),
         },
+        "mcp": get_mcp_manager().health_snapshot(),
         "surfaces": {
             "telegram_configured": bool(BotConfig.TOKEN),
             "telegram_channel_open": _web_external_tg_mirror_enabled(),
@@ -262,6 +264,7 @@ def build_application() -> Any:
         ("web", cmd_web_menu),
         ("agent", cmd_toggle_agent),
         ("blacklist", cmd_blacklist_menu),
+        ("mcp", cmd_mcp_menu),
         ("stream", cmd_toggle_stream),
         ("skills", cmd_skills_menu),
         ("status", cmd_show_info),
@@ -567,6 +570,9 @@ async def shutdown_components(app: Any = None) -> None:
     # 出站通道先停：还没投出去的操作已经落在 channel_outbox 里，下次启动补投。
     with contextlib.suppress(Exception):
         await get_channel_registry().aclose_all()
+    with contextlib.suppress(Exception):
+        from xgent_app.mcp_manager import get_mcp_manager
+        await get_mcp_manager().close_all()
     if app is not None:
         await _teardown_telegram(app)
     await on_shutdown(app)

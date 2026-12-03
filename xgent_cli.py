@@ -1749,6 +1749,11 @@ async def _shutdown_runtime() -> None:
         await _terminal_workspace.close()
         _terminal_workspace = None
     await get_conversations().close()
+    try:
+        from xgent_app.mcp_manager import get_mcp_manager
+        await get_mcp_manager().close_all()
+    except Exception:
+        logger.exception("CLI 关闭 MCP 连接失败")
     # 先排空中继再关库：本轮最后几条操作还在队列里，直接退出就是"最后几条
     # 消息没同步"（历史上 create_task 发完即忘留下的老毛病）。
     try:
