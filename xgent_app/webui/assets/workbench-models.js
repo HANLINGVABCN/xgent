@@ -16,29 +16,29 @@ export function createViews(context) {
 const {state,filter,render,selectFilter,searchFilter,sourceLink,filePagination,outputViewer,showError,detail,closeDetail,confirmAction,dialog,closeDialog,submit,dirtyForm,errorOr,refreshBootstrap,chatControls,localFilters,managementModule,taskSourceSearch}=context;
 async function modelPage(read){let mode=filter('mode')||'providers';
  if(mode==='memories'){/* 「记忆」已迁至 设置·对话与记忆：旧过滤值回退到提供商视图 */state.filters.models={...state.filters.models,mode:'providers'};mode='providers';}
- let headerActions=[];
- let mcpMod=null;
- if(mode==='providers'){
-   headerActions=[button('导入 / 导出',importExport),button('添加提供商',()=>providerForm(null),'primary')];
- }else if(mode==='mcp'){
-   mcpMod=await managementModule('workbench-mcp');
-   const mcpCtx={state,filter,render,detail,closeDetail,confirmAction,dialog,closeDialog,submit,dirtyForm,showError,errorOr,localFilters};
-   const refreshAllBtn=button('刷新全部',async()=>{refreshAllBtn.disabled=true;refreshAllBtn.textContent='刷新中…';try{await wb('mcp/refresh',{data:{}});await render();}finally{refreshAllBtn.disabled=false;refreshAllBtn.textContent='刷新全部';}});
-   headerActions=[refreshAllBtn,button('导入 / 导出',()=>mcpMod.mcpImportExport(mcpCtx)),button('添加 MCP 服务器',()=>mcpMod.mcpServerForm(null,mcpCtx),'primary')];
- }
- const page=el('div',{},heading('模型与技能','连接你的模型、技能库与外部 MCP 工具。',headerActions));
- const tabs=el('div',{class:'wb-tabs'},
+ const tabs=el('div',{class:'wb-tabs wb-models-top-tabs',role:'tablist','aria-label':'模型与技能分类'},
    button('模型提供商',()=>{filter('mode','providers');render();},mode==='providers'?'active':''),
    button('技能库',()=>{filter('mode','skills');render();},mode==='skills'?'active':''),
    button('MCP 服务器',()=>{filter('mode','mcp');render();},mode==='mcp'?'active':'')
  );
- page.append(tabs);
+ const head=el('div',{class:'wb-page-head wb-models-head'},
+   el('div',{class:'wb-page-heading'},
+     el('h1',{},'模型与技能'),
+     el('p',{},mode==='mcp'?'接入外部 MCP 工具（远程 HTTP／SSE 或本地 stdio），支持表单与 JSON 文件配置。':mode==='skills'?'管理公共与私有技能文档，按需启用、关闭或隐藏。':'连接你的模型接口，分别指定对话与媒体模型。')
+   ),
+   tabs
+ );
+ const page=el('div',{class:'wb-models-page'},head);
  if(mode==='skills'){const {knowledgePage}=await managementModule('knowledge');await knowledgePage(page,await read(mode),mode,{state,filter,localFilters,render,detail,closeDetail,confirmAction,refreshBootstrap,toolbar});return page;}
- if(mode==='mcp'){const mcpCtx={state,filter,render,detail,closeDetail,confirmAction,dialog,closeDialog,submit,dirtyForm,showError,errorOr,localFilters};return mcpMod.mcpSection(page,await read('mcp'),mcpCtx);}
+ if(mode==='mcp'){
+   const mcpMod=await managementModule('workbench-mcp');
+   const mcpCtx={state,filter,render,detail,closeDetail,confirmAction,dialog,closeDialog,submit,dirtyForm,showError,errorOr,localFilters};
+   return mcpMod.mcpSection(page,await read('mcp'),mcpCtx);
+ }
  const bootReady=state.boot&&Date.now()-state.bootUpdatedAt<60000;
  const [boot,data]=await Promise.all([bootReady?Promise.resolve(read.cached('bootstrap',state.boot)):read('bootstrap'),read('providers')]);
  if(!bootReady){state.boot=boot;state.bootUpdatedAt=Date.now();}
- chatControls();state.providerFormats=data.formats;const providerSearch=el('input',{type:'search','aria-label':'搜索提供商或模型',placeholder:'搜索提供商名称、地址或模型…'}),providerCounts=el('span',{class:'wb-note',role:'status'});providerSearch.value=filter('providerQuery')||'';const grid=el('div',{class:'wb-grid wb-provider-list'});page.append(toolbar(providerSearch,providerCounts));for(const p of data.items){const currentBadges=currentProviderModels(state.boot,p.name);const c=card(p.name,el('p',{class:'wb-provider-url',title:p.base_url},p.base_url),el('div',{class:'wb-provider-badges'},tag(p.api_format),tag(p.has_key?'已配置密钥':'未配置密钥'),el('span',{class:'wb-provider-count'},`${p.models.length} 个模型`)),currentBadges);const current=state.boot.settings.values.chat_model?.split('|');const choices=el('select',{'aria-label':p.name+' 模型'},p.models.map(m=>el('option',{value:m,selected:current?.[0]===p.name&&current?.[1]===m},m)));c.append(el('div',{class:'wb-provider-controls'},el('label',{class:'wb-field'},el('span',{},'选择模型'),choices),actions(button('用于对话',errorOr(c,async()=>{await wb('providers/select',{data:{target:'chat',provider:p.name,model:choices.value}});await refreshBootstrap();inlineState(c,'已设置为对话模型');render();})),button('用于媒体',errorOr(c,async()=>{await wb('providers/select',{data:{target:'media',provider:p.name,model:choices.value}});await refreshBootstrap();inlineState(c,'已设置为媒体模型');render();})))),el('div',{class:'wb-card-footer'},button('编辑配置',()=>providerForm(p)),button('删除',()=>confirmAction('删除提供商','删除后，依赖此提供商的默认模型需要重新选择。',()=>wb('providers/delete',{data:{name:p.name,confirm:true}})),'danger')));c.dataset.providerSearch=[p.name,p.base_url,...p.models].join(' ').toLowerCase();if(!p.models.length)c.querySelectorAll('button').forEach(b=>{if(b.textContent.startsWith('用于'))b.disabled=true;});grid.append(c);}const filterProviders=(save=true)=>{if(save)localFilters({providerQuery:providerSearch.value});let count=0;for(const row of grid.children){row.hidden=!row.dataset.providerSearch.includes(providerSearch.value.trim().toLowerCase());if(!row.hidden)count++;}providerCounts.textContent=count+' / '+data.items.length+' 个提供商';};providerSearch.oninput=()=>filterProviders();filterProviders(false);page.append(data.items.length?grid:empty('连接第一个模型','填写兼容接口地址和密钥后，就可以开始对话。密钥仅写入服务器，不会回传明文。',button('添加提供商',()=>providerForm(null),'primary')));return page;}
+ chatControls();state.providerFormats=data.formats;const providerSearch=el('input',{type:'search','aria-label':'搜索提供商或模型',placeholder:'搜索提供商名称、地址或模型…'}),providerCounts=el('span',{class:'wb-note',role:'status'});providerSearch.value=filter('providerQuery')||'';const grid=el('div',{class:'wb-grid wb-provider-list'});page.append(toolbar(providerSearch,providerCounts,el('div',{class:'wb-toolbar-actions'},button('导入 / 导出',importExport),button('添加提供商',()=>providerForm(null),'primary'))));for(const p of data.items){const currentBadges=currentProviderModels(state.boot,p.name);const c=card(p.name,el('p',{class:'wb-provider-url',title:p.base_url},p.base_url),el('div',{class:'wb-provider-badges'},tag(p.api_format),tag(p.has_key?'已配置密钥':'未配置密钥'),el('span',{class:'wb-provider-count'},`${p.models.length} 个模型`)),currentBadges);const current=state.boot.settings.values.chat_model?.split('|');const choices=el('select',{'aria-label':p.name+' 模型'},p.models.map(m=>el('option',{value:m,selected:current?.[0]===p.name&&current?.[1]===m},m)));c.append(el('div',{class:'wb-provider-controls'},el('label',{class:'wb-field'},el('span',{},'选择模型'),choices),actions(button('用于对话',errorOr(c,async()=>{await wb('providers/select',{data:{target:'chat',provider:p.name,model:choices.value}});await refreshBootstrap();inlineState(c,'已设置为对话模型');render();})),button('用于媒体',errorOr(c,async()=>{await wb('providers/select',{data:{target:'media',provider:p.name,model:choices.value}});await refreshBootstrap();inlineState(c,'已设置为媒体模型');render();})))),el('div',{class:'wb-card-footer'},button('编辑配置',()=>providerForm(p)),button('删除',()=>confirmAction('删除提供商','删除后，依赖此提供商的默认模型需要重新选择。',()=>wb('providers/delete',{data:{name:p.name,confirm:true}})),'danger')));c.dataset.providerSearch=[p.name,p.base_url,...p.models].join(' ').toLowerCase();if(!p.models.length)c.querySelectorAll('button').forEach(b=>{if(b.textContent.startsWith('用于'))b.disabled=true;});grid.append(c);}const filterProviders=(save=true)=>{if(save)localFilters({providerQuery:providerSearch.value});let count=0;for(const row of grid.children){row.hidden=!row.dataset.providerSearch.includes(providerSearch.value.trim().toLowerCase());if(!row.hidden)count++;}providerCounts.textContent=count+' / '+data.items.length+' 个提供商';};providerSearch.oninput=()=>filterProviders();filterProviders(false);page.append(data.items.length?grid:empty('连接第一个模型','填写兼容接口地址和密钥后，就可以开始对话。密钥仅写入服务器，不会回传明文。',button('添加提供商',()=>providerForm(null),'primary')));return page;}
 function providerForm(provider) {
   const p=provider||{name:'',base_url:'',models:[],api_format:'openai'};
   const form=el('form',{},field('提供商名称','name',p.name),field('接口地址','base_url',p.base_url,'url','填写 API 地址，不要把密钥放入地址中。'),

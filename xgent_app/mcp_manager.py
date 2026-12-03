@@ -391,6 +391,32 @@ class McpManager:
         wire_map = self._compute_wire_names(servers)
         return {"ok": True, "server": self._build_server_view(target, servers[target], wire_map)}
 
+    async def set_all_tools_enabled(
+        self,
+        server_name: str,
+        enabled: bool,
+        db: Any = None,
+    ) -> Dict[str, Any]:
+        target = str(server_name or "").strip()
+        async with self._config_lock:
+            public_map, secret_map = await self._read_raw_store(db)
+            if target not in public_map:
+                raise McpConfigError(f"MCP 服务器不存在：{target}")
+            entry = dict(public_map[target])
+            if enabled:
+                entry["disabled_tools"] = []
+            else:
+                rt = self._runtime_for(target)
+                all_names = [str(t.get("name") or "") for t in rt.tools if t.get("name")]
+                existing_disabled = list(entry.get("disabled_tools") or [])
+                merged = list(dict.fromkeys([*existing_disabled, *all_names]))
+                entry["disabled_tools"] = merged
+            public_map[target] = entry
+            await self._write_raw_store(public_map, secret_map, db)
+        servers = await self.load_servers(db)
+        wire_map = self._compute_wire_names(servers)
+        return {"ok": True, "server": self._build_server_view(target, servers[target], wire_map)}
+
     async def import_servers(
         self,
         raw_payload: Any,

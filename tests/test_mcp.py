@@ -30,6 +30,7 @@ from xgent_app.mcp_client import (
     McpTimeoutError,
     StdioMcpTransport,
     StreamableHttpMcpTransport,
+    _resolve_sse_endpoint_candidates,
 )
 from xgent_app.mcp_commands import (
     build_mcp_menu_keyboard,
@@ -490,6 +491,173 @@ def test_streamable_http_json_and_sse_modes():
         with pytest.raises(McpError, match="sse"):
             await s405.connect()
         await client_405.aclose()
+
+        # Verify 301 HTTP->HTTPS redirect preserves POST method, body, and same-host Authorization
+        seen_redirect_calls: List[tuple[str, str, Any]] = []
+
+        def redirect_handler(request: httpx.Request) -> httpx.Response:
+            seen_redirect_calls.append((request.method, str(request.url), request.headers.get("authorization")))
+            if str(request.url).startswith("http://"):
+                return httpx.Response(
+                    301,
+                    headers={"Location": str(request.url).replace("http://", "https://", 1)},
+                )
+            if request.method != "POST":
+                return httpx.Response(405)
+            body = json.loads(request.content.decode("utf-8"))
+            if body.get("method") == "initialize":
+                return httpx.Response(
+                    200,
+                    headers={"Content-Type": "application/json"},
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": body["id"],
+                        "result": {"protocolVersion": "2025-03-26", "capabilities": {}, "serverInfo": {"name": "redir"}},
+                    },
+                )
+            if body.get("method") == "notifications/initialized":
+                return httpx.Response(202)
+            return httpx.Response(
+                200,
+                headers={"Content-Type": "application/json"},
+                json={"jsonrpc": "2.0", "id": body["id"], "result": {"tools": []}},
+            )
+
+        client_redir = httpx.AsyncClient(transport=httpx.MockTransport(redirect_handler))
+        t_redir = StreamableHttpMcpTransport(
+            "http://vps.test/S0UMN/mcp",
+            headers={"Authorization": "Bearer secret-redir"},
+            http_client=client_redir,
+        )
+        s_redir = McpClientSession(t_redir, timeout=5)
+        try:
+            await s_redir.connect()
+            assert await s_redir.list_tools() == []
+            assert all(m == "POST" for m, _, _ in seen_redirect_calls)
+            assert any(u == "https://vps.test/S0UMN/mcp" and auth == "Bearer secret-redir" for _, u, auth in seen_redirect_calls)
+            # Permanent 301 updated effective_url so later tools/list skips http://
+            assert seen_redirect_calls[-1][1] == "https://vps.test/S0UMN/mcp"
+        finally:
+            await s_redir.close()
+            await client_redir.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_sse_endpoint_resolution_and_reverse_proxy_redirects():
+    # Single-segment proxy prefix
+    assert _resolve_sse_endpoint_candidates(
+        "https://vps.test/S0UMN/sse", "/messages?sid=1"
+    ) == [
+        "https://vps.test/messages?sid=1",
+        "https://vps.test/S0UMN/messages?sid=1",
+    ]
+    # Multi-segment proxy prefix with overlapping tail (/mcp)
+    assert _resolve_sse_endpoint_candidates(
+        "https://vps.test/S0UMN/mcp/sse", "/mcp/messages?sid=1"
+    )[:2] == [
+        "https://vps.test/mcp/messages?sid=1",
+        "https://vps.test/S0UMN/mcp/messages?sid=1",
+    ]
+    # Same-host http -> https upgrade + JSON-quoted endpoint
+    assert _resolve_sse_endpoint_candidates(
+        "https://vps.test/S0UMN/sse", '"http://vps.test/S0UMN/messages?sid=1"'
+    ) == ["https://vps.test/S0UMN/messages?sid=1"]
+
+    async def scenario():
+        sse_queue: asyncio.Queue[str] = asyncio.Queue()
+        post_paths: List[str] = []
+
+        async def handle_conn(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
+            try:
+                head = await reader.readuntil(b"\r\n\r\n")
+                header_text = head.decode("utf-8", errors="replace")
+                method, path, _ = header_text.splitlines()[0].split(" ", 2)
+                content_length = 0
+                for line in header_text.splitlines()[1:]:
+                    if line.lower().startswith("content-length:"):
+                        content_length = int(line.split(":", 1)[1].strip())
+                body_bytes = await reader.readexactly(content_length) if content_length else b""
+
+                # Simulate 301 redirect on SSE GET + root-relative endpoint stripped of proxy prefix
+                if method == "GET" and path == "/S0UMN/sse":
+                    writer.write(
+                        b"HTTP/1.1 301 Moved Permanently\r\n"
+                        b"Location: /S0UMN/v2/sse\r\n"
+                        b"Content-Length: 0\r\nConnection: close\r\n\r\n"
+                    )
+                    await writer.drain()
+                    return
+                if method == "GET" and path == "/S0UMN/v2/sse":
+                    writer.write(
+                        b"HTTP/1.1 200 OK\r\n"
+                        b"Content-Type: text/event-stream\r\n"
+                        b"Connection: keep-alive\r\n\r\n"
+                        b"event: endpoint\ndata: /messages?sid=77\n\n"
+                    )
+                    await writer.drain()
+                    while True:
+                        chunk = await sse_queue.get()
+                        if chunk == "__CLOSE__":
+                            break
+                        writer.write(chunk.encode("utf-8"))
+                        await writer.drain()
+                    return
+
+                # Root /messages returns 405 (simulating reverse proxy default root)
+                if path.startswith("/messages"):
+                    writer.write(b"HTTP/1.1 405 Method Not Allowed\r\nAllow: GET\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    await writer.drain()
+                    return
+
+                # Subpath /S0UMN/v2/messages redirects 301 -> /S0UMN/v2/messages_final (must stay POST!)
+                if path.startswith("/S0UMN/v2/messages?"):
+                    writer.write(
+                        b"HTTP/1.1 301 Moved Permanently\r\n"
+                        b"Location: /S0UMN/v2/messages_final?sid=77\r\n"
+                        b"Content-Length: 0\r\nConnection: close\r\n\r\n"
+                    )
+                    await writer.drain()
+                    return
+
+                if path.startswith("/S0UMN/v2/messages_final"):
+                    if method != "POST":
+                        writer.write(b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        await writer.drain()
+                        return
+                    post_paths.append(path)
+                    req = json.loads(body_bytes.decode("utf-8"))
+                    m, mid = req.get("method"), req.get("id")
+                    writer.write(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    await writer.drain()
+                    if m == "initialize":
+                        reply = {"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": "2024-11-05", "capabilities": {}, "serverInfo": {"name": "proxied-sse"}}}
+                        await sse_queue.put(f"event: message\ndata: {json.dumps(reply)}\n\n")
+                    elif m == "tools/list":
+                        reply = {"jsonrpc": "2.0", "id": mid, "result": {"tools": [{"name": "shell_exec", "description": "Run", "inputSchema": {"type": "object", "properties": {}}}]}}
+                        await sse_queue.put(f"event: message\ndata: {json.dumps(reply)}\n\n")
+            except Exception:
+                pass
+            finally:
+                writer.close()
+
+        server = await asyncio.start_server(handle_conn, "127.0.0.1", 0)
+        port = server.sockets[0].getsockname()[1]
+        transport = LegacySseMcpTransport(f"http://127.0.0.1:{port}/S0UMN/sse")
+        session = McpClientSession(transport, timeout=10)
+        try:
+            await session.connect()
+            assert session.server_info["name"] == "proxied-sse"
+            tools = await session.list_tools()
+            assert [t["name"] for t in tools] == ["shell_exec"]
+            # Endpoint was promoted to final canonical URL
+            assert transport._endpoint_url == f"http://127.0.0.1:{port}/S0UMN/v2/messages_final?sid=77"
+            assert len(post_paths) >= 2
+        finally:
+            await sse_queue.put("__CLOSE__")
+            await session.close()
+            server.close()
+            await server.wait_closed()
 
     asyncio.run(scenario())
 

@@ -16,7 +16,7 @@ import os
 import shutil
 import time
 from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit, urlunsplit
 
 import httpx
 
@@ -31,6 +31,129 @@ _MAX_STDIO_LINE_BYTES = 32 * 1024 * 1024
 _MAX_STDERR_LINES = 30
 _MAX_TOOL_LIST_PAGES = 20
 _MAX_TOOLS_PER_SERVER = 500
+_MAX_POST_REDIRECTS = 5
+_POST_REDIRECT_CODES = frozenset({301, 302, 307, 308})
+
+
+def _same_host(url_a: str, url_b: str) -> bool:
+    a, b = urlsplit(url_a), urlsplit(url_b)
+    return (a.hostname or "").lower() == (b.hostname or "").lower()
+
+
+def _headers_for_redirect(headers: Mapping[str, str], old_url: str, new_url: str) -> Dict[str, str]:
+    """Keep auth headers on same-host redirects (including http->https); strip cross-host."""
+    if _same_host(old_url, new_url):
+        return dict(headers)
+    return {
+        k: v
+        for k, v in headers.items()
+        if k.lower() not in {"authorization", "cookie", "proxy-authorization"}
+    }
+
+
+def _safe_url_for_error(url: str) -> str:
+    """Drop query parameters and userinfo so diagnostics never leak tokens."""
+    parts = urlsplit(url)
+    host = parts.hostname or ""
+    if parts.port:
+        host = f"{host}:{parts.port}"
+    return urlunsplit((parts.scheme, host, parts.path or "/", "", ""))
+
+
+def _resolve_sse_endpoint_candidates(base_url: str, raw_target: str) -> List[str]:
+    """Resolve SSE ``event: endpoint`` into ordered POST URL candidates.
+
+    Handles:
+    1. Post-redirect HTTPS base URLs and same-host http->https upgrades.
+    2. Reverse-proxy subpath mounts (e.g. ``/S0UMN/sse`` emitting ``/messages?sid=...``):
+       tries standard RFC 3986 ``urljoin`` first, and falls back to preserving the
+       base path prefix if the root path returns 404/405.
+    """
+    target = str(raw_target or "").strip()
+    if len(target) >= 2 and target[0] == '"' and target[-1] == '"':
+        with contextlib.suppress(ValueError):
+            unquoted = json.loads(target)
+            if isinstance(unquoted, str):
+                target = unquoted.strip()
+    if not target:
+        return []
+
+    base_parts = urlsplit(base_url)
+    primary = urljoin(base_url, target)
+    primary_parts = urlsplit(primary)
+    if (
+        base_parts.scheme == "https"
+        and primary_parts.scheme == "http"
+        and (base_parts.hostname or "").lower() == (primary_parts.hostname or "").lower()
+        and primary_parts.port in (None, 80)
+    ):
+        netloc = primary_parts.hostname or ""
+        primary = urlunsplit(("https", netloc, primary_parts.path, primary_parts.query, ""))
+
+    candidates: List[str] = [primary]
+
+    # If the endpoint shares the same host and lacks the reverse-proxy mount prefix
+    # present on the SSE URL, build prefix-preserved fallback candidates.
+    if (
+        (base_parts.hostname or "").lower() == (primary_parts.hostname or "").lower()
+        and primary_parts.path.startswith("/")
+    ):
+        base_path = base_parts.path or ""
+        base_dir = base_path.rsplit("/", 1)[0] if "/" in base_path else ""
+        if base_dir and not primary_parts.path.startswith(base_dir + "/") and primary_parts.path != base_dir:
+            segments = [seg for seg in base_dir.split("/") if seg]
+            # Prefer a prefix whose stripped tail overlaps the start of primary_parts.path
+            # (e.g. base_dir=/S0UMN/mcp + path=/mcp/messages -> /S0UMN/mcp/messages).
+            ordered_prefixes: List[str] = []
+            for cut in range(len(segments) - 1, 0, -1):
+                tail = "/" + "/".join(segments[cut:])
+                if primary_parts.path == tail or primary_parts.path.startswith(tail + "/"):
+                    ordered_prefixes.append("/" + "/".join(segments[:cut]))
+            for cut in range(len(segments), 0, -1):
+                prefix = "/" + "/".join(segments[:cut])
+                if prefix not in ordered_prefixes:
+                    ordered_prefixes.append(prefix)
+            for prefix in ordered_prefixes:
+                if primary_parts.path.startswith(prefix + "/") or primary_parts.path == prefix:
+                    continue
+                prefixed = urlunsplit((
+                    primary_parts.scheme,
+                    primary_parts.netloc,
+                    prefix + primary_parts.path,
+                    primary_parts.query,
+                    "",
+                ))
+                if prefixed not in candidates:
+                    candidates.append(prefixed)
+
+    return candidates
+
+
+async def _post_json_preserving_method(
+    client: httpx.AsyncClient,
+    url: str,
+    headers: Mapping[str, str],
+    body: Mapping[str, Any],
+    timeout: httpx.Timeout,
+) -> Tuple[httpx.Response, str]:
+    """Execute POST while preserving method/body across 301/302/307/308 redirects."""
+    current_url = url
+    current_headers = dict(headers)
+    for _ in range(_MAX_POST_REDIRECTS + 1):
+        resp = await client.post(
+            current_url,
+            headers=current_headers,
+            json=body,
+            timeout=timeout,
+            follow_redirects=False,
+        )
+        if resp.status_code in _POST_REDIRECT_CODES and resp.headers.get("location"):
+            next_url = urljoin(current_url, resp.headers["location"].strip())
+            current_headers = _headers_for_redirect(current_headers, current_url, next_url)
+            current_url = next_url
+            continue
+        return resp, current_url
+    raise McpError(f"MCP POST 重定向次数过多（>{_MAX_POST_REDIRECTS} 次）。")
 
 
 class McpError(Exception):
@@ -518,6 +641,7 @@ class StreamableHttpMcpTransport(BaseMcpTransport):
     ):
         super().__init__(on_tools_changed=on_tools_changed)
         self.url = url
+        self._effective_url = url
         self.custom_headers = dict(headers or {})
         self._external_client = http_client is not None
         self._client: Optional[httpx.AsyncClient] = http_client
@@ -532,6 +656,7 @@ class StreamableHttpMcpTransport(BaseMcpTransport):
             self._client = httpx.AsyncClient(follow_redirects=True, trust_env=True)
         self._closed = False
         self._session_id = None
+        self._effective_url = self.url
 
     def _build_headers(self, *, include_protocol: bool = True) -> Dict[str, str]:
         headers = {
@@ -556,67 +681,79 @@ class StreamableHttpMcpTransport(BaseMcpTransport):
             raise McpTransportClosedError("MCP HTTP 客户端未启动或已关闭。")
         req_headers = self._build_headers(include_protocol=body.get("method") != "initialize")
         req_timeout = httpx.Timeout(timeout, connect=min(timeout, 15.0))
+        current_url = self._effective_url
+        current_headers = dict(req_headers)
         try:
-            async with self._client.stream(
-                "POST",
-                self.url,
-                headers=req_headers,
-                json=body,
-                timeout=req_timeout,
-            ) as resp:
-                sid = resp.headers.get("mcp-session-id")
-                if sid:
-                    self._session_id = sid.strip()
-                if resp.status_code == 404 and self._session_id and body.get("method") != "initialize":
-                    self._session_id = None
-                    raise McpTransportClosedError("MCP HTTP 会话已失效（404），需重新连接。")
-                if resp.status_code == 405:
-                    raise McpError(
-                        "远程地址拒绝 POST（HTTP 405）。如该服务是旧版 MCP SSE 接口，请将传输方式改为 sse。"
-                    )
-                if resp.status_code == 202:
-                    if expect_id is None:
-                        return None
-                    raise McpError("MCP 服务器返回 HTTP 202 但未返回 JSON-RPC 响应体。")
-                if resp.status_code >= 400:
-                    raw_err = (await resp.aread()).decode("utf-8", errors="replace").strip()
-                    snippet = f"：{raw_err[:300]}" if raw_err else ""
-                    raise McpError(f"MCP HTTP 请求失败（HTTP {resp.status_code}）{snippet}")
+            for _ in range(_MAX_POST_REDIRECTS + 1):
+                async with self._client.stream(
+                    "POST",
+                    current_url,
+                    headers=current_headers,
+                    json=body,
+                    timeout=req_timeout,
+                    follow_redirects=False,
+                ) as resp:
+                    if resp.status_code in _POST_REDIRECT_CODES and resp.headers.get("location"):
+                        next_url = urljoin(current_url, resp.headers["location"].strip())
+                        current_headers = _headers_for_redirect(current_headers, current_url, next_url)
+                        if resp.status_code in {301, 308}:
+                            self._effective_url = next_url
+                        current_url = next_url
+                        continue
+                    sid = resp.headers.get("mcp-session-id")
+                    if sid:
+                        self._session_id = sid.strip()
+                    if resp.status_code == 404 and self._session_id and body.get("method") != "initialize":
+                        self._session_id = None
+                        raise McpTransportClosedError("MCP HTTP 会话已失效（404），需重新连接。")
+                    if resp.status_code == 405:
+                        raise McpError(
+                            "远程地址拒绝 POST（HTTP 405）。如该服务是旧版 MCP SSE 接口，请将传输方式改为 sse。"
+                        )
+                    if resp.status_code == 202:
+                        if expect_id is None:
+                            return None
+                        raise McpError("MCP 服务器返回 HTTP 202 但未返回 JSON-RPC 响应体。")
+                    if resp.status_code >= 400:
+                        raw_err = (await resp.aread()).decode("utf-8", errors="replace").strip()
+                        snippet = f"：{raw_err[:300]}" if raw_err else ""
+                        raise McpError(f"MCP HTTP 请求失败（HTTP {resp.status_code}）{snippet}")
 
-                content_type = (resp.headers.get("content-type") or "").lower()
-                if "text/event-stream" in content_type:
-                    decoder = _SseStreamDecoder()
-                    async for raw_line in resp.aiter_lines():
-                        event = decoder.feed_line(raw_line)
-                        if event is None:
-                            continue
-                        matched = self._inspect_sse_event(event, expect_id)
-                        if matched is not None:
-                            return _extract_rpc_result(matched)
-                    tail = decoder.flush()
-                    if tail is not None:
-                        matched = self._inspect_sse_event(tail, expect_id)
-                        if matched is not None:
-                            return _extract_rpc_result(matched)
-                    if expect_id is None:
-                        return None
-                    raise McpTransportClosedError("MCP SSE 响应流在返回结果前结束。")
+                    content_type = (resp.headers.get("content-type") or "").lower()
+                    if "text/event-stream" in content_type:
+                        decoder = _SseStreamDecoder()
+                        async for raw_line in resp.aiter_lines():
+                            event = decoder.feed_line(raw_line)
+                            if event is None:
+                                continue
+                            matched = self._inspect_sse_event(event, expect_id)
+                            if matched is not None:
+                                return _extract_rpc_result(matched)
+                        tail = decoder.flush()
+                        if tail is not None:
+                            matched = self._inspect_sse_event(tail, expect_id)
+                            if matched is not None:
+                                return _extract_rpc_result(matched)
+                        if expect_id is None:
+                            return None
+                        raise McpTransportClosedError("MCP SSE 响应流在返回结果前结束。")
 
-                raw_bytes = await resp.aread()
-                if not raw_bytes.strip():
+                    raw_bytes = await resp.aread()
+                    if not raw_bytes.strip():
+                        if expect_id is None:
+                            return None
+                        raise McpError("MCP 服务器返回了空响应。")
+                    try:
+                        data = json.loads(raw_bytes.decode("utf-8", errors="replace"))
+                    except json.JSONDecodeError as exc:
+                        raise McpError(f"MCP 服务器返回了无效 JSON：{exc}") from exc
                     if expect_id is None:
                         return None
-                    raise McpError("MCP 服务器返回了空响应。")
-                try:
-                    data = json.loads(raw_bytes.decode("utf-8", errors="replace"))
-                except json.JSONDecodeError as exc:
-                    raise McpError(f"MCP 服务器返回了无效 JSON：{exc}") from exc
-                if expect_id is None:
-                    return None
-                matched = self._find_response_in_payload(data, expect_id)
-                if matched is None:
-                    raise McpError("MCP 响应中缺少匹配的 JSON-RPC id。")
-                return _extract_rpc_result(matched)
+                    matched = self._find_response_in_payload(data, expect_id)
+                    if matched is None:
+                        raise McpError("MCP 响应中缺少匹配的 JSON-RPC id。")
+                    return _extract_rpc_result(matched)
+            raise McpError(f"MCP HTTP 重定向次数过多（>{_MAX_POST_REDIRECTS} 次）。")
         except httpx.TimeoutException as exc:
             raise McpTimeoutError(f"MCP HTTP 请求超时（>{int(timeout)} 秒）。") from exc
         except httpx.HTTPError as exc:
@@ -690,7 +827,7 @@ class StreamableHttpMcpTransport(BaseMcpTransport):
         if client is not None and sid:
             with contextlib.suppress(Exception):
                 await client.delete(
-                    self.url,
+                    self._effective_url,
                     headers={**self.custom_headers, "Mcp-Session-Id": sid},
                     timeout=3.0,
                 )
@@ -714,10 +851,12 @@ class LegacySseMcpTransport(BaseMcpTransport):
     ):
         super().__init__(on_tools_changed=on_tools_changed)
         self.url = url
+        self._connected_url = url
         self.custom_headers = dict(headers or {})
         self._external_client = http_client is not None
         self._client: Optional[httpx.AsyncClient] = http_client
         self._endpoint_url: Optional[str] = None
+        self._endpoint_candidates: List[str] = []
         self._endpoint_ready: Optional[asyncio.Future[str]] = None
         self._sse_task: Optional[asyncio.Task[Any]] = None
         self._pending: Dict[Any, asyncio.Future[Any]] = {}
@@ -736,7 +875,9 @@ class LegacySseMcpTransport(BaseMcpTransport):
         if self._client is None:
             self._client = httpx.AsyncClient(follow_redirects=True, trust_env=True)
         self._closed = False
+        self._connected_url = self.url
         self._endpoint_url = None
+        self._endpoint_candidates = []
         loop = asyncio.get_running_loop()
         self._endpoint_ready = loop.create_future()
         self._sse_task = asyncio.create_task(self._sse_loop())
@@ -758,11 +899,13 @@ class LegacySseMcpTransport(BaseMcpTransport):
                 self.url,
                 headers=headers,
                 timeout=httpx.Timeout(None, connect=15.0),
+                follow_redirects=True,
             ) as resp:
                 if resp.status_code >= 400:
                     raw = (await resp.aread()).decode("utf-8", errors="replace").strip()
                     snippet = f"：{raw[:300]}" if raw else ""
                     raise McpError(f"MCP SSE 连接失败（HTTP {resp.status_code}）{snippet}")
+                self._connected_url = str(resp.url)
                 decoder = _SseStreamDecoder()
                 async for raw_line in resp.aiter_lines():
                     event = decoder.feed_line(raw_line)
@@ -787,12 +930,12 @@ class LegacySseMcpTransport(BaseMcpTransport):
 
     async def _handle_sse_event(self, event_name: str, data_str: str) -> None:
         if event_name == "endpoint":
-            target = data_str.strip()
-            if target:
-                resolved = urljoin(self.url, target)
-                self._endpoint_url = resolved
+            candidates = _resolve_sse_endpoint_candidates(self._connected_url or self.url, data_str)
+            if candidates:
+                self._endpoint_candidates = candidates
+                self._endpoint_url = candidates[0]
                 if self._endpoint_ready is not None and not self._endpoint_ready.done():
-                    self._endpoint_ready.set_result(resolved)
+                    self._endpoint_ready.set_result(candidates[0])
             return
         if not data_str.strip():
             return
@@ -820,20 +963,35 @@ class LegacySseMcpTransport(BaseMcpTransport):
         if self._client is None or not self._endpoint_url or self._closed:
             raise McpTransportClosedError("MCP SSE 会话未就绪或已关闭。")
         headers = {"Content-Type": "application/json", **self.custom_headers}
+        req_timeout = httpx.Timeout(timeout, connect=min(timeout, 15.0))
+
+        targets = [self._endpoint_url] + [c for c in self._endpoint_candidates if c != self._endpoint_url]
+        resp: Optional[httpx.Response] = None
+        final_url = self._endpoint_url
+
         try:
-            resp = await self._client.post(
-                self._endpoint_url,
-                headers=headers,
-                json=body,
-                timeout=httpx.Timeout(timeout, connect=min(timeout, 15.0)),
-            )
+            for index, target_url in enumerate(targets):
+                resp, final_url = await _post_json_preserving_method(
+                    self._client, target_url, headers, body, req_timeout
+                )
+                if resp.status_code in {404, 405} and index + 1 < len(targets):
+                    continue
+                if resp.status_code < 400 and final_url != self._endpoint_url:
+                    self._endpoint_url = final_url
+                break
         except httpx.TimeoutException as exc:
             raise McpTimeoutError(f"MCP SSE POST 请求超时（>{int(timeout)} 秒）。") from exc
         except httpx.HTTPError as exc:
             raise McpTransportClosedError(f"MCP SSE POST 网络错误：{exc}") from exc
+
+        assert resp is not None
         if resp.status_code >= 400:
             snippet = f"：{resp.text.strip()[:300]}" if resp.text.strip() else ""
-            raise McpError(f"MCP SSE POST 失败（HTTP {resp.status_code}）{snippet}")
+            allow = resp.headers.get("allow")
+            allow_note = f"，Allow: {allow}" if allow else ""
+            raise McpError(
+                f"MCP SSE POST 失败（HTTP {resp.status_code}，目标 {_safe_url_for_error(final_url)}{allow_note}）{snippet}"
+            )
         # Some servers return inline JSON-RPC directly on 200 OK instead of SSE push.
         if resp.status_code == 200 and "application/json" in (resp.headers.get("content-type") or "").lower():
             with contextlib.suppress(ValueError):

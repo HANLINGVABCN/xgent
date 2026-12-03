@@ -381,7 +381,11 @@ class Workbench:
                             if isinstance(val, str) and len(val.strip()) >= 6:
                                 self.ns['register_runtime_secret'](val.strip())
             failure = await self.ns['GlobalRecorder'].record_error(exc, source='workbench')
-            status = exc.status if isinstance(exc, (WorkbenchError, DocumentError)) else (400 if isinstance(exc, (ValueError, TypeError)) else 500)
+            if isinstance(exc, (WorkbenchError, DocumentError)):
+                redactor = self.ns.get('redact_sensitive_text')
+                clean = redactor(str(exc)) if callable(redactor) else str(exc)
+                raise WorkbenchError(clean, exc.status) from None
+            status = 400 if isinstance(exc, (ValueError, TypeError)) else 500
             raise WorkbenchError(failure, status) from None
 
     async def bootstrap(self, data):
@@ -1407,9 +1411,15 @@ class Workbench:
         if type(enabled) is not bool:
             raise WorkbenchError('enabled 必须是布尔值。', 400)
         tool = str(data.get('tool') or '').strip()
+        all_tools = bool(data.get('all_tools', False))
         mgr = self._mcp_manager()
         try:
-            if tool:
+            if all_tools:
+                res = await mgr.set_all_tools_enabled(name, enabled, db=await self.db())
+                await self.ns['GlobalRecorder'].record_system_op(
+                    '批量切换 MCP 工具开关', {'name': name, 'enabled': enabled}
+                )
+            elif tool:
                 res = await mgr.set_tool_enabled(name, tool, enabled, db=await self.db())
                 await self.ns['GlobalRecorder'].record_system_op(
                     '切换 MCP 工具开关', {'name': name, 'tool': tool, 'enabled': enabled}
