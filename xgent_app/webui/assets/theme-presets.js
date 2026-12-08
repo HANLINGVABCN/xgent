@@ -1,11 +1,11 @@
-/* Theme identifiers are stable; the visible order and names are independent of avatar choice. */
+/* Theme identifiers are stable; palettes use refined luminous surfaces & clear accent highlights. */
 export const DEFAULT_PALETTE='neon';
 export const themePresets=Object.freeze([
-  {id:'neon',label:'a',name:'流光蓝紫',description:'蓝紫流光 · 冷调底色',colors:['#38bdf8','#818cf8','#c084fc'],background:'#f5f6fb',sidebar:'#eef0f8',accent:'#6262b8',darkBackground:'#111725',darkSidebar:'#151d2c',darkAccent:'#afb3f6',darkInput:'#192133'},
-  {id:'slate',label:'b',name:'终端雾蓝',description:'雾蓝灰阶 · 清晰克制',colors:['#e2e8f0','#94a3b8','#38bdf8'],background:'#f3f6f8',sidebar:'#eaf0f4',accent:'#277a9a',darkBackground:'#121a22',darkSidebar:'#16212b',darkAccent:'#88cce3',darkInput:'#1b2731'},
-  {id:'gold',label:'c',name:'黑曜钛金',description:'钛金点缀 · 温润底色',colors:['#f59e0b','#fbbf24','#fef08a'],background:'#f8f6f1',sidebar:'#f0ece3',accent:'#906720',darkBackground:'#1a1915',darkSidebar:'#201e19',darkAccent:'#ddbd7b',darkInput:'#24231d'},
-  {id:'mono',label:'d',name:'黑白极简',description:'纯粹黑白 · 鲜明对比',colors:['#202020','#777777','#d4d4d4'],background:'#fafafa',sidebar:'#f0f0f0',accent:'#242424',darkBackground:'#121212',darkSidebar:'#171717',darkAccent:'#e3e3e3',darkInput:'#1c1c1c'},
-  {id:'duo',label:'e',name:'冷暖对撞',description:'冰蓝与橙 · 轻快鲜活',colors:['#38bdf8','#229aca','#fb923c'],background:'#f5f8fb',sidebar:'#eaf2f8',accent:'#287aab',darkBackground:'#101b24',darkSidebar:'#14222c',darkAccent:'#7dcbef',darkInput:'#172834'},
-  {id:'forest',label:'f',name:'黑客翠绿',description:'翠绿微光 · 沉静自然',colors:['#10b981','#34d399','#7bdcb0'],background:'#f6f7f4',sidebar:'#eef1eb',accent:'#28765b',darkBackground:'#171d1a',darkSidebar:'#1c241f',darkAccent:'#8cceb0',darkInput:'#202823'},
+  {id:'neon',label:'a',name:'晨雾靛蓝',description:'纯净纸白 · 靛蓝高亮',colors:['#4f46e5','#6366f1','#a5b4fc'],background:'#fbfbfd',sidebar:'#f4f5f8',accent:'#4f46e5',darkBackground:'#0c0d12',darkSidebar:'#101118',darkAccent:'#818cf8',darkInput:'#1b1e28'},
+  {id:'slate',label:'b',name:'青石冷雾',description:'北欧冷灰 · 晴海冰青',colors:['#0284c7','#0ea5e9','#7dd3fc'],background:'#f8fafc',sidebar:'#f0f4f8',accent:'#0284c7',darkBackground:'#0a0f16',darkSidebar:'#0d131c',darkAccent:'#38bdf8',darkInput:'#17202d'},
+  {id:'gold',label:'c',name:'暖砂陶白',description:'温润宣纸 · 陶土琥珀',colors:['#b45309','#d97706','#f2cf8d'],background:'#faf8f4',sidebar:'#f3efe7',accent:'#b45309',darkBackground:'#11100e',darkSidebar:'#141210',darkAccent:'#e5b869',darkInput:'#211e1a'},
+  {id:'mono',label:'d',name:'纯粹画廊',description:'克制素灰 · 零色相干扰',colors:['#3f3f46','#71717a','#d4d4d8'],background:'#ffffff',sidebar:'#f6f6f8',accent:'#3f3f46',darkBackground:'#0b0b0d',darkSidebar:'#0f0f12',darkAccent:'#d4d4d8',darkInput:'#1b1b20'},
+  {id:'duo',label:'e',name:'钴蓝赤铜',description:'清透钴蓝 · 赤铜暖意',colors:['#2563eb','#0ea5e9','#ea580c'],background:'#f6f8fb',sidebar:'#eef3f9',accent:'#2563eb',darkBackground:'#080d16',darkSidebar:'#0b111d',darkAccent:'#60a5fa',darkInput:'#162033'},
+  {id:'forest',label:'f',name:'松烟墨绿',description:'松石微青 · 翡翠常青',colors:['#0f7655','#10b981','#6ee7b7'],background:'#f6f8f6',sidebar:'#eef3ef',accent:'#0f7655',darkBackground:'#09100c',darkSidebar:'#0c1510',darkAccent:'#34d399',darkInput:'#17241d'},
 ]);
 export function normalizePalette(value){return themePresets.some(preset=>preset.id===value)?value:DEFAULT_PALETTE;}

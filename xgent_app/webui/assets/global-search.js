@@ -131,7 +131,7 @@ export class ConversationSearch {
 let searchDialog, lastQuery = '', lastFilters = {archive: 'all', kind: 'all'};
 export function openGlobalSearch(initialQuery) {
   if (searchDialog?.open) { searchDialog.querySelector('input').focus(); return; }
-  if (initialQuery !== undefined) lastQuery = initialQuery;
+  if (typeof initialQuery === 'string') lastQuery = initialQuery;
   const input = el('input', {type: 'search', placeholder: '搜索全部对话名称和消息内容…', 'aria-label': '全局搜索关键词', maxlength: '200'});
   input.value = lastQuery;
   const archive = el('select', {'aria-label': '搜索对话范围'}, [['all','全部（含归档）'],['active','未归档'],['archived','仅归档']].map(([value, label]) => el('option', {value}, label)));

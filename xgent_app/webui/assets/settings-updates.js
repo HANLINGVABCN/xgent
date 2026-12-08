@@ -3,13 +3,16 @@ import {actions} from './ui.js';
 
 export async function updateCard({card,confirmAction}){
   const status=await wb('system/update');
-  const version=el('p',{class:'wb-note'},'当前版本：'+status.current_version);
+  const version=el('span',{class:'wb-tag wb-version-badge'},'当前版本：'+status.current_version);
   const source=select('更新来源','source',[{value:'normal',label:'XGent 主仓库'},{value:'test',label:'XGent 测试仓库'}],status.source);
   const token=field('GitHub Token（可选）','token','','password',status.has_token?'留空使用服务器已配置的 Token。':'公开仓库不需要；私有仓库需要 Contents 只读权限。');
   const overwrite=check('覆盖并备份本地提示词与公共技能','overwrite',false);
   overwrite.querySelector('input')?.setAttribute('role','switch');
   const result=el('div',{class:'wb-update-result','aria-live':'polite'}),progress=el('div',{class:'wb-update-progress','aria-live':'polite'});
-  const panel=card('版本与更新',version,el('div',{class:'wb-update-grid'},source,token),overwrite,result,progress);
+  const panel=el('section',{class:'wb-card wb-update-card'},
+    el('div',{class:'wb-card-head'},el('h3',{},'版本与更新'),version),
+    el('div',{class:'wb-update-grid'},source,token),
+    overwrite,result,progress);
   let plan=null,busy=false,identifier=status.job?.id,retryId=requestId(),timer;
   const checkButton=button('检查更新',async()=>{
     busy=true;paintControls();result.replaceChildren(message('正在检查所选仓库的最新版本…','loading'));

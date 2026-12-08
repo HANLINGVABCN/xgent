@@ -20,7 +20,7 @@ function showProgress(container,job){
   if(job.current_file)container.append(el('small',{class:'wb-file-path'},job.current_file));
 }
 
-export async function dataBackupCards({page,card,state={},dirtyForm=()=>{}}){
+export async function dataBackupCards({page,card,state={},dirtyForm=()=>{},viewMode='all'}){
   const [initialEstimate,initialRules,initialCatalog]=await Promise.all([wb('data/estimate'),wb('data/backup-settings'),wb('data/backups')]);
   let estimate=initialEstimate,rules=initialRules,catalog=initialCatalog;
   const categories=estimate.groups||[];
@@ -253,5 +253,7 @@ export async function dataBackupCards({page,card,state={},dirtyForm=()=>{}}){
   const pendingExport=stored('xgent-data-export-job');if(pendingExport){setExportBusy(true);setTimeout(()=>pollExport(pendingExport),0);}
   const pendingImport=stored('xgent-data-import-job');if(pendingImport){importId=pendingImport;setTimeout(()=>pollImport(pendingImport,selectionSerial),0);}
   const legacy=stored('xgent-data-job');if(legacy){store('xgent-data-job',null);wb('data/status?id='+encodeURIComponent(legacy)).then(job=>{if(job.kind==='export'){store('xgent-data-export-job',legacy);setExportBusy(true);pollExport(legacy);}else{importId=legacy;store('xgent-data-import-job',legacy);pollImport(legacy,selectionSerial);}}).catch(()=>{});}
+  if(viewMode==='config')return [configCard];
+  if(viewMode==='restore')return [split];
   return [configCard,split];
 }

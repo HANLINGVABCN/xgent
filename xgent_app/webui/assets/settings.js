@@ -1,123 +1,287 @@
 import {el,button,field,select,check,wb,api,message,tag} from './components.js';
-import {panelNames} from './navigation.js';
 import {readPreference,writePreference} from './ui.js';
 import {themePicker} from './theme-settings.js';
 import {allowCredentialAutofill} from './input-policy.js';
 
 window.addEventListener('xgent-response-mode-state',event=>{
-  const select=document.querySelector('#wb-page select[name="response_mode"]');
-  if(!select||select.value!==select.dataset.savedMode||!event.detail?.values?.response_mode)return;
-  select.value=event.detail.values.response_mode;select.dataset.savedMode=select.value;
+  const sel=document.querySelector('#wb-page select[name="response_mode"]');
+  if(!sel||sel.value!==sel.dataset.savedMode||!event.detail?.values?.response_mode)return;
+  sel.value=event.detail.values.response_mode;sel.dataset.savedMode=sel.value;
 });
 
-export async function settingsView({logout,boot,health,state,render,dialog,closeDialog,submit,dirtyForm,confirmAction,refreshBootstrap,setTheme,filter,heading,card,actions,read,localFilters,detail,closeDetail,toolbar,managementModule,sideNav}) {
+function settingRow([key,label,type,wide],settings,notes){
+  const control=type==='bool'?check(label,key,settings.values[key]):type==='select'?select(label,key,settings.options[key],settings.values[key]):field(label,key,settings.values[key],type);
+  const input=control.querySelector('input,select');
+  if(type==='number'&&input){input.min=(key==='global_depth'||key==='auto_retry_max_attempts')?'1':'0';input.step='1';if(key==='smart_match_threshold')input.max='100';if(key==='auto_retry_max_attempts')input.max='20';}
+  if(key==='auto_retry_keywords'&&input)input.placeholder='429, 502, 503, RESOURCE_EXHAUSTED';
+  return el('div',{class:'v3-row'+(wide?' is-stacked':'')},
+    el('div',{class:'v3-row-info'},el('span',{class:'v3-row-title'},label),el('p',{class:'v3-row-desc'},notes[key])),
+    el('div',{class:'v3-row-ctl'+(type==='bool'?' is-toggle':type==='number'?' is-num':'')},control));
+}
+
+function sheetSection(title,subtitle,...children){
+  return el('section',{class:'v3-section'},
+    el('div',{class:'v3-section-head'},el('h2',{},title),subtitle?el('p',{},subtitle):null),
+    el('div',{class:'v3-sheet'},...children));
+}
+
+export async function settingsView({logout,boot,state,render,dialog,closeDialog,submit,dirtyForm,confirmAction,refreshBootstrap,setTheme,filter,card,actions,read,localFilters,detail,closeDetail,toolbar,managementModule}) {
   const settings=boot.settings;
-  const active=filter('section')||'appearance';
-  const descriptions={appearance:'名称、头像、文字与主题。修改后保存生效。',conversation:'对话方式、思考与共享记忆。修改后保存生效。',agent:'工具调用、执行行为与命令规则。修改后保存生效。',web:'网页访问、账户安全与两步验证。修改后保存生效。',data:'备份内容、压缩计划与数据恢复。',health:'查看通道与服务的当前状态。'};
-  const page=el('div',{class:'settings-panel','data-setting-section':active},heading(panelNames[active]||'设置',descriptions[active]));
-  const grid=el('div',{class:'wb-settings-grid'});
+  const tab=state.tab||filter('section')||'theme';
+  const page=el('div',{class:'v3-panel','data-v3-tab':tab});
   const epoch=state.authEpoch;
   const deferredTasks=[];
-  function lazyCards(title,build,host=grid){
+
+  function lazyInto(host,build,loadingLabel='正在读取…'){
     page.dataset.deferredPanels='1';
-    const placeholder=card(title,message('正在读取…','loading'));if(!title)placeholder.querySelector('h3')?.remove();
+    const placeholder=el('div',{class:'v3-sheet v3-sheet-pad'},message(loadingLabel,'loading'));
     host.append(placeholder);
-    const task=Promise.resolve().then(build).then(cards=>{if(epoch===state.authEpoch)placeholder.replaceWith(...(Array.isArray(cards)?cards:[cards]));})
-      .catch(error=>{
-        if(epoch!==state.authEpoch||error.name==='AbortError')return;
-        const nodes=[message(error.message),actions(button('重试',render))];
-        if(title)nodes.unshift(el('h3',{},title));
-        placeholder.replaceChildren(...nodes);
-      });
+    const task=Promise.resolve().then(build).then(nodes=>{
+      if(epoch!==state.authEpoch)return;
+      const list=Array.isArray(nodes)?nodes:[nodes];
+      placeholder.replaceWith(...list);
+    }).catch(error=>{
+      if(epoch!==state.authEpoch||error.name==='AbortError')return;
+      placeholder.replaceChildren(message(error.message),actions(button('重试',render)));
+    });
     deferredTasks.push(task);
     page.deferredPanelsReady=Promise.allSettled(deferredTasks);
   }
-  if(active==='data'){
-    page.classList.add('wb-data-page');grid.classList.add('wb-data-layout');
-    lazyCards('数据与备份',async()=>{const {dataBackupCards}=await managementModule('data-backups');return dataBackupCards({page,card,state,dirtyForm});});
-    page.append(grid);
+
+  /* ===== 1. 常规与外观 ===== */
+  if(tab==='theme'||tab==='appearance'){
+    const currentMode=readPreference('xgent-theme','system');
+    const themeSelect=select('明暗模式','theme',[{value:'light',label:'浅色'},{value:'dark',label:'深色'},{value:'system',label:'跟随系统'}],currentMode);
+    themeSelect.classList.add('sr-only');
+    themeSelect.querySelector('select').onchange=e=>setTheme(e.target.value);
+
+    const modeCards=el('div',{class:'v3-mode-cards theme-mode-seg',role:'group','aria-label':'明暗模式'},
+      ...[['light','浅色','明亮纯净纸面','v3-mode-light'],['dark','深色','深邃低眩光暗面','v3-mode-dark'],['system','跟随系统','随操作系统自动切换','v3-mode-system']].map(([val,label,sub,cls])=>
+        el('button',{type:'button',class:'v3-mode-card'+(currentMode===val?' active':''),'data-theme-mode':val,'aria-pressed':String(currentMode===val),onclick:()=>setTheme(val)},
+          el('span',{class:'v3-mode-thumb '+cls,'aria-hidden':'true'}),
+          el('span',{class:'v3-mode-meta'},el('strong',{},label),el('small',{},sub)))));
+
+    const reduce=check('减少界面动效','reduce',readPreference('xgent-reduce-motion')==='1');
+    reduce.onchange=e=>{writePreference('xgent-reduce-motion',e.target.checked?'1':'0');document.body.classList.toggle('wb-reduce-motion',e.target.checked);};
+
+    const themeSec=el('section',{class:'v3-section theme-settings-card'},
+      el('div',{class:'v3-section-head'},el('h2',{},'外观与配色'),el('p',{},'切换明暗模式与六套专属色板，即点即生效。')),
+      el('div',{class:'v3-sheet v3-sheet-pad'},
+        themeSelect,
+        modeCards,
+        el('div',{class:'v3-divider'}),
+        themePicker(),
+        el('div',{class:'v3-divider'}),
+        el('div',{class:'v3-inline-prefs'},
+          el('div',{class:'v3-inline-pref-item'},el('span',{},'减少过渡动画与微动效'),reduce),
+          button('重置详情栏宽度',()=>{writePreference('xgent-detail-width',null);document.documentElement.style.setProperty('--detail-width','440px');})
+        )
+      )
+    );
+
+    const fonts=window.XGentAppearance, fontForm=el('form',{class:'font-settings'});
+    const fontKeys=[['web_message_font_size','消息字号','控制对话正文与代码可读大小'],['web_ui_font_size','界面字号','控制侧栏、按钮与表单基准字号'],['web_terminal_font_size','终端字号','控制网页终端等宽字符大小']];
+    const fontRows=el('div',{class:'v3-sheet'});
+    for(const [key,label,desc] of fontKeys){
+      const control=field(label+'（px）',key,fonts.state.values[key],'number');
+      const input=control.querySelector('input');[input.min,input.max]=fonts.limits[key];input.step='1';
+      const slider=el('input',{type:'range',min:input.min,max:input.max,step:'1','aria-label':label+'滑块','data-font-key':key});
+      slider.value=input.value;
+      slider.oninput=()=>input.value=slider.value;
+      input.oninput=()=>{if(input.checkValidity())slider.value=input.value;};
+      fontRows.append(el('div',{class:'v3-row v3-font-row'},
+        el('div',{class:'v3-row-info'},el('span',{class:'v3-row-title'},label),el('p',{class:'v3-row-desc'},desc)),
+        el('div',{class:'v3-font-ctl'},slider,control)));
+    }
+    const preview=el('div',{class:'font-preview'},'实时预览：中文排版、English、12345。',el('code',{},'  const ok = true;'));
+    const feedback=el('div');
+    fontRows.append(
+      el('div',{class:'v3-sheet-pad-sm'},preview,feedback),
+      el('div',{class:'v3-sheet-foot'},
+        actions(
+          button('恢复默认',()=>{for(const [key] of fontKeys)fontForm.elements[key].value=fonts.defaults[key];fontForm.querySelectorAll('[data-font-key]').forEach(s=>s.value=fonts.defaults[s.dataset.fontKey]);state.dirty=true;fonts.preview(fonts.defaults);}),
+          button('取消预览',()=>{fonts.cancelPreview();for(const [key] of fontKeys)fontForm.elements[key].value=fonts.state.values[key];fontForm.querySelectorAll('[data-font-key]').forEach(s=>s.value=fonts.state.values[s.dataset.fontKey]);state.dirty=false;})
+        ),
+        el('button',{class:'wb-btn primary',type:'submit'},'保存字号'))
+    );
+    dirtyForm(fontForm);
+    fontForm.addEventListener('input',()=>{const values={};for(const [key] of fontKeys){const n=Number(fontForm.elements[key].value),[min,max]=fonts.limits[key];if(Number.isInteger(n)&&n>=min&&n<=max)values[key]=n;}fonts.preview(values);});
+    fontForm.onsubmit=e=>{e.preventDefault();submit(fontForm,async d=>{await fonts.save(Object.fromEntries(fontKeys.map(([key])=>[key,Number(d[key])])));feedback.replaceChildren(message('字号已保存，所有网页设备同步生效。','success'));});};
+    fontForm.append(fontRows);
+    const fontSec=el('section',{class:'v3-section'},
+      el('div',{class:'v3-section-head'},el('h2',{},'排版字号'),el('p',{},'拖动即时预览，保存后同步至全部登录设备。')),
+      fontForm);
+    page.append(themeSec,fontSec);
     return page;
   }
-  if(active==='appearance'){
-    lazyCards('',async()=>{const {brandingCard}=await managementModule('branding-settings');if(!window.XGentBranding.state.ready)await window.XGentBranding.refresh();return brandingCard({card,actions,state,submit,dirtyForm});});
-    const appearance=card('文字字号',el('p',{},'消息、界面和网页终端字号都在这里调整。预览只影响本页，保存后同步到其他网页设备。'));
-    const theme=select('明暗模式','theme',[{value:'system',label:'跟随系统'},{value:'light',label:'浅色'},{value:'dark',label:'深色'}],readPreference('xgent-theme','system'));theme.querySelector('select').onchange=e=>setTheme(e.target.value);
-    const reduce=check('减少界面动效','reduce',readPreference('xgent-reduce-motion')==='1');reduce.onchange=e=>{writePreference('xgent-reduce-motion',e.target.checked?'1':'0');document.body.classList.toggle('wb-reduce-motion',e.target.checked);};
-    const fonts=window.XGentAppearance, fontForm=el('form',{class:'font-settings'});
-    const fontKeys=[['web_message_font_size','消息字号'],['web_ui_font_size','界面字号'],['web_terminal_font_size','网页终端字号']];
-    for(const [key,label] of fontKeys){const control=field(label+'（px）',key,fonts.state.values[key],'number');const input=control.querySelector('input');[input.min,input.max]=fonts.limits[key];input.step='1';const slider=el('input',{type:'range',min:input.min,max:input.max,step:'1','aria-label':label+'滑块','data-font-key':key});slider.value=input.value;slider.oninput=()=>input.value=slider.value;input.oninput=()=>{if(input.checkValidity())slider.value=input.value;};fontForm.append(el('div',{class:'font-control'},control,slider));}
-    const preview=el('div',{class:'font-preview'},'消息预览：中文、English、12345。',el('br'),el('code',{},'代码与表格跟随消息字号。'));
-    const feedback=el('div');fontForm.append(preview,feedback,el('div',{class:'wb-card-footer'},actions(button('恢复默认',()=>{for(const [key] of fontKeys)fontForm.elements[key].value=fonts.defaults[key];fontForm.querySelectorAll('[data-font-key]').forEach(slider=>slider.value=fonts.defaults[slider.dataset.fontKey]);state.dirty=true;fonts.preview(fonts.defaults);}),button('取消预览',()=>{fonts.cancelPreview();for(const [key] of fontKeys)fontForm.elements[key].value=fonts.state.values[key];fontForm.querySelectorAll('[data-font-key]').forEach(slider=>slider.value=fonts.state.values[slider.dataset.fontKey]);state.dirty=false;})),el('button',{class:'wb-btn primary',type:'submit'},'保存字号')));
-    dirtyForm(fontForm);fontForm.addEventListener('input',()=>{const values={};for(const [key] of fontKeys){const n=Number(fontForm.elements[key].value),[min,max]=fonts.limits[key];if(Number.isInteger(n)&&n>=min&&n<=max)values[key]=n;}fonts.preview(values);});
-    fontForm.onsubmit=e=>{e.preventDefault();submit(fontForm,async d=>{await fonts.save(Object.fromEntries(fontKeys.map(([key])=>[key,Number(d[key])])));feedback.replaceChildren(message('字号已保存，其他网页设备同步生效。','success'));});};
-    appearance.append(fontForm);
-    const visual=card('界面主题',el('p',{},'六种配色均支持明暗模式，即点即用。主题和头像分别选择。'),themePicker(),
-      el('div',{class:'theme-controls-bar'},theme,reduce,button('重置布局宽度',()=>{writePreference('xgent-detail-width',null);document.documentElement.style.setProperty('--detail-width','440px');})));
-    visual.classList.add('theme-settings-card');
-    grid.append(visual,appearance,card('快捷操作',el('dl',{class:'wb-shortcuts-list'},...[['Ctrl / ⌘ K','搜索命令'],['Ctrl / ⌘ F','搜索全部历史'],['Enter','桌面发送消息'],['Shift / Alt + Enter','换行'],['Esc','关闭详情或弹窗']].map(([k,v])=>el('div',{class:'wb-detail-row'},el('dt',{},el('kbd',{},k)),el('dd',{},v)))),el('p',{class:'wb-note'},'触屏 Enter 始终换行。正在生成时仍可编辑草稿。')));
+
+  if(tab==='brand'){
+    lazyInto(page,async()=>{
+      const {brandingCard}=await managementModule('branding-settings');
+      if(!window.XGentBranding.state.ready)await window.XGentBranding.refresh();
+      return brandingCard({card,actions,state,submit,dirtyForm});
+    });
+    return page;
   }
-  if(active==='conversation'||active==='agent'){
-    const conversation=[['response_mode','回复方式','select'],['thinking_level','思考深度','select'],['text_stitch_mode','文本拼接方式','select'],['global_depth','记忆深度','number'],['stream_timeout','流式超时（秒，0 为自动）','number'],['auto_retry_enabled','报错自动重试','bool'],['auto_retry_max_attempts','自动重试次数','number'],['auto_retry_keywords','触发重试的报错关键词','text']];
-    const agent=[['agent_mode','Agent 模式','bool'],['agent_call_mode','工具调用方式','select'],['agent_max_iterations','最大迭代次数','number'],['agent_command_timeout','命令等待时间（秒）','number'],['smart_match_threshold','智能匹配阈值','number'],['idle_message_interval','空闲提示间隔（秒）','number']];
-    const fields=active==='agent'?agent:conversation;const form=el('form');
-    const notes={"response_mode":"三端共用流式开关。网页和 CLI 实时显示，Bot 每约 3 秒更新一批正文；非流式等待完整结果。","thinking_level":"选择模型思考深度；不同模型支持范围不同。","text_stitch_mode":"控制连续回复的拼接方式。","global_depth":"参与后续请求的历史深度，不会删除聊天记录。","stream_timeout":"等待模型回复的超时；0 使用自动策略。","auto_retry_enabled":"模型请求尚未产出正文前若命中下方报错关键词，自动退避重试（默认开启）。","auto_retry_max_attempts":"单次请求最多自动重试次数（1–20）。","auto_retry_keywords":"用逗号或换行分隔，大小写不敏感。例如：429, 502, 503, RESOURCE_EXHAUSTED, upstream stream closed。","agent_mode":"允许 Agent 按现有权限执行工具。","agent_call_mode":"Tool call／正则围栏；切换影响下一次新请求，运行中的回合保持原模式。","agent_max_iterations":"本轮请求允许的最多 Agent 迭代次数。","agent_command_timeout":"命令等待时间，单位为秒。","smart_match_threshold":"命令智能匹配阈值，范围 0–100%。","idle_message_interval":"空闲状态提示的间隔，单位为秒。"};
-    const rows=el('div',{class:'wb-setting-rows'});
-    for(const [key,label,type] of fields){
-      const control=type==='bool'?check(label,key,settings.values[key]):type==='select'?select(label,key,settings.options[key],settings.values[key]):field(label,key,settings.values[key],type);
-      const input=control.querySelector('input,select');
-      if(type==='number'&&input){input.min=(key==='global_depth'||key==='auto_retry_max_attempts')?'1':'0';input.step='1';if(key==='smart_match_threshold')input.max='100';if(key==='auto_retry_max_attempts')input.max='20';}
-      if(key==='auto_retry_keywords'&&input)input.placeholder='429, 502, 503, RESOURCE_EXHAUSTED';
-      const row=el('div',{class:'wb-setting-row'},
-        el('div',{class:'wb-setting-info'},el('span',{class:'wb-setting-title'},label),el('p',{class:'wb-setting-note'},notes[key])),
-        el('div',{class:'wb-setting-control'+(type==='bool'?' is-toggle':'')},control));
-      rows.append(row);
-    }
-    form.append(rows);
-    const responseSelect=form.querySelector('select[name="response_mode"]');if(responseSelect){responseSelect.dataset.savedMode=responseSelect.value;responseSelect.setAttribute('aria-label','回复方式');}
+
+  if(tab==='shortcuts'){
+    const list=[
+      ['Ctrl / ⌘ K','打开命令菜单','快速触发内置斜杠命令'],
+      ['Ctrl / ⌘ F','全局历史搜索','跨全部对话与归档检索消息'],
+      ['Enter','发送消息','桌面端直接发送（触屏始终换行）'],
+      ['Shift / Alt + Enter','输入换行','在消息输入框内插入新行'],
+      ['Esc','关闭浮层','关闭侧边详情栏、搜索框或弹窗'],
+    ];
+    page.append(sheetSection('键盘快捷键','覆盖常用对话与导航操作；生成期间仍可编辑草稿。',
+      ...list.map(([k,t,d])=>el('div',{class:'v3-row'},
+        el('div',{class:'v3-row-info'},el('span',{class:'v3-row-title'},t),el('p',{class:'v3-row-desc'},d)),
+        el('div',{class:'v3-row-ctl is-auto'},el('kbd',{},k))))));
+    return page;
+  }
+
+  /* ===== 2. 模型与智能（对话 / Agent / 共享记忆） ===== */
+  if(tab==='conversation'||tab==='agent'){
+    const notes={"response_mode":"三端共用流式开关；非流式等待完整结果。","thinking_level":"选择模型思考深度；随模型能力生效。","text_stitch_mode":"控制连续回复的拼接方式。","global_depth":"参与后续请求的历史深度，不删记录。","stream_timeout":"等待回复超时秒数；0 为自动策略。","auto_retry_enabled":"尚未产出正文前命中下方关键词时自动退避重试。","auto_retry_max_attempts":"单次请求最多自动重试次数（1–20）。","auto_retry_keywords":"逗号或换行分隔，大小写不敏感。如 429, 502, 503, RESOURCE_EXHAUSTED。","agent_mode":"允许 Agent 按现有权限执行工具。","agent_call_mode":"Tool call / 正则围栏；下一次新请求生效。","agent_max_iterations":"单轮请求允许的最大 Agent 迭代次数。","agent_command_timeout":"单条命令等待超时时间（秒）。","smart_match_threshold":"命令智能匹配阈值，范围 0–100%。","idle_message_interval":"空闲状态提示的间隔时间（秒）。"};
+    const g1=tab==='agent'
+      ?[['agent_mode','Agent 模式','bool'],['agent_call_mode','工具调用方式','select'],['agent_max_iterations','最大迭代次数','number']]
+      :[['response_mode','回复方式','select'],['thinking_level','思考深度','select'],['text_stitch_mode','文本拼接方式','select'],['global_depth','记忆深度','number'],['stream_timeout','流式超时（秒）','number']];
+    const g2=tab==='agent'
+      ?[['agent_command_timeout','命令等待时间（秒）','number'],['smart_match_threshold','智能匹配阈值','number'],['idle_message_interval','空闲提示间隔（秒）','number']]
+      :[['auto_retry_enabled','报错自动重试','bool'],['auto_retry_max_attempts','自动重试次数','number'],['auto_retry_keywords','触发重试的报错关键词','text',true]];
+    const fields=[...g1,...g2];
+    const form=el('form',{class:'v3-stack'});
     const feedback=el('div');
-    form.append(feedback,el('div',{class:'wb-card-footer'},el('p',{class:'wb-note'},'保存后生效。执行中的命令不会因为修改参数而重新启动。'),el('button',{type:'submit',class:'wb-btn primary'},'保存设置')));dirtyForm(form);
+    form.append(
+      sheetSection(tab==='agent'?'执行控制':'回复与上下文',null,...g1.map(s=>settingRow(s,settings,notes))),
+      sheetSection(tab==='agent'?'超时与匹配':'报错自动重试',null,...g2.map(s=>settingRow(s,settings,notes)),
+        el('div',{class:'v3-sheet-foot'},
+          el('p',{class:'wb-note'},'保存后立即生效，不会中断正在执行的任务。'),
+          el('button',{type:'submit',class:'wb-btn primary'},'保存设置'))),
+      feedback
+    );
+    const responseSelect=form.querySelector('select[name="response_mode"]');
+    if(responseSelect){responseSelect.dataset.savedMode=responseSelect.value;responseSelect.setAttribute('aria-label','回复方式');}
+    dirtyForm(form);
     form.onsubmit=e=>{e.preventDefault();submit(form,async d=>{
       const saved=await wb('settings',{data:{items:fields.map(([key,,type])=>({key,value:type==='number'?Number(d[key]):d[key]}))}});
       if(state.boot&&saved?.values)state.boot={...state.boot,settings:saved};
       if(responseSelect&&saved?.values?.response_mode){responseSelect.value=saved.values.response_mode;responseSelect.dataset.savedMode=responseSelect.value;}
       feedback.replaceChildren(message('设置已保存','success'));
     });};
-    grid.append(card(active==='agent'?'执行行为':'对话行为',form));
-    if(active==='conversation'){
-      // 「记忆」浏览管理：保留统一卡片外壳与标题，和上方对话行为衔接。
-      lazyCards('记忆',async()=>{
-        const {knowledgePage}=await managementModule('knowledge');
-        const container=el('div',{class:'wb-memories-page wb-memory-embed'});
-        const data=await read('memories');
-        await knowledgePage(container,data,'memories',{state,filter,localFilters,render,detail,closeDetail,confirmAction,refreshBootstrap,toolbar});
-        const wrapper=card('共享记忆',container);
-        wrapper.classList.add('wb-memory-embed-card');
-        return [wrapper];
-      });
+    page.append(form);
+    if(tab==='agent'){
+      page.append(sheetSection('安全边界与命令黑名单','Agent 与网页终端使用服务运行账号实际权限，并非沙箱隔离。',
+        el('div',{class:'v3-row'},
+          el('div',{class:'v3-row-info'},el('span',{class:'v3-row-title'},'命令拦截黑名单'),el('p',{class:'v3-row-desc'},'命中黑名单片段的命令将被拦截，可随时编辑或追加推荐规则。')),
+          el('div',{class:'v3-row-ctl is-auto'},button('管理命令黑名单',()=>blacklistEditor({dialog,submit,dirtyForm,actions}))))));
     }
-    if(active==='agent') grid.append(card('执行权限说明',el('div',{class:'wb-callout-row'},el('div',{class:'wb-callout'},el('strong',{},'这不是沙箱'),el('p',{},'Agent 与网页终端拥有运行账号的实际权限。命令黑名单不是安全隔离。请只执行你信任的任务。')),button('管理命令黑名单',()=>blacklistEditor({dialog,submit,dirtyForm,actions})))));
+    return page;
   }
-  if(active==='web'){
+
+  if(tab==='memories'){
+    lazyInto(page,async()=>{
+      const {knowledgePage}=await managementModule('knowledge');
+      const container=el('div',{class:'wb-memories-page'});
+      const data=await read('memories');
+      await knowledgePage(container,data,'memories',{state,filter,localFilters,render,detail,closeDetail,confirmAction,refreshBootstrap,toolbar});
+      return [container];
+    });
+    return page;
+  }
+
+  /* ===== 3. 安全与访问（拆成 3 个清爽子页签） ===== */
+  if(tab==='entry'||tab==='web'){
     const values=boot.web||{};
-    const form=el('form',{},check('启用 Web Chat','web_enabled',values.web_enabled!==false),check('启用网页终端','terminal_enabled',values.terminal_enabled),field('监听端口','web_port',values.web_port||8790,'number','只监听 127.0.0.1，修改端口会使当前连接断开。'),field('公开 HTTPS 地址','web_public_url',values.web_public_url||'','url','用于 Telegram 网页入口；留空使用本地地址。'),el('div',{class:'wb-card-footer'},el('p',{class:'wb-note'},'关闭 Web Chat 会失去当前管理界面，请确保还能通过 CLI 或 Telegram 重新开启。'),el('button',{type:'submit',class:'wb-btn primary'},'应用 Web 配置')));
-    dirtyForm(form);form.onsubmit=e=>{e.preventDefault();if(!confirm('确认修改 Web 服务配置？端口改变或关闭功能可能让当前页面断线、关闭终端。'))return;submit(form,async d=>{const response=await wb('settings/web',{data:{...d,web_port:Number(d.web_port),confirm:true}});form.append(message(response.reconnect?'已保存，服务正在调整。请使用新的地址重新连接。':'配置已保存并同步。','success'));if(!response.reconnect)await refreshBootstrap();});};
-    const accountCard=card('账号与访问',el('p',{},'改密将撤销所有网页登录并关闭网页终端会话。'),actions(button('修改访问密码',()=>{
-      const f=el('form',{},field('新密码','password','','password','至少 6 位，建议使用长且唯一的密码。'),field('再次输入','repeat','','password'),check('我知道这会让全部浏览器下线并关闭终端','confirm'),el('div',{class:'wb-actions'},el('button',{type:'submit',class:'wb-btn primary'},'保存并重新登录')));
-      f.querySelectorAll('input[type=password]').forEach(n=>allowCredentialAutofill(n,'new-password'));dirtyForm(f);
-      f.onsubmit=e=>{e.preventDefault();submit(f,async d=>{if(d.password!==d.repeat)throw new Error('两次密码不一致');if(d.password.length<6)throw new Error('密码至少 6 位');await wb('password',{data:{password:d.password,confirm:d.confirm}});f.reset();state.dirty=false;sessionStorage.clear();f.append(message('已修改，正在撤销会话并重新登录…','success'));setTimeout(()=>location.reload(),1000);});};dialog('修改 Web 密码',f);
-    }),button('退出当前登录',logout,'danger')));
-    const sideStack=el('div',{class:'wb-web-side-stack'},accountCard);
-    grid.append(card('服务入口',form),sideStack);
-    lazyCards('两步验证（2FA）',async()=>{const {twoFactorCard}=await managementModule('two-factor');return twoFactorCard({card,dialog,closeDialog,submit});},sideStack);
-    lazyCards('访问安全与登录设备',async()=>{const {accessSecurityCards}=await managementModule('access-security');return accessSecurityCards({card,dialog,closeDialog,submit});});
+    const form=el('form');
+    const netSheet=sheetSection('服务入口','控制 Web 界面、网页终端开关与监听入口。',
+      el('div',{class:'v3-row'},
+        el('div',{class:'v3-row-info'},el('span',{class:'v3-row-title'},'启用 Web Chat'),el('p',{class:'v3-row-desc'},'关闭后将失去当前管理界面，需通过 CLI 或 Telegram 重新开启。')),
+        el('div',{class:'v3-row-ctl is-toggle'},check('启用 Web Chat','web_enabled',values.web_enabled!==false))),
+      el('div',{class:'v3-row'},
+        el('div',{class:'v3-row-info'},el('span',{class:'v3-row-title'},'启用网页终端'),el('p',{class:'v3-row-desc'},'允许认证用户在网页内直接打开服务器终端。')),
+        el('div',{class:'v3-row-ctl is-toggle'},check('启用网页终端','terminal_enabled',values.terminal_enabled))),
+      el('div',{class:'v3-row'},
+        el('div',{class:'v3-row-info'},el('span',{class:'v3-row-title'},'监听端口'),el('p',{class:'v3-row-desc'},'仅监听 127.0.0.1，修改端口后当前连接会断开。')),
+        el('div',{class:'v3-row-ctl is-num'},field('监听端口','web_port',values.web_port||8790,'number'))),
+      el('div',{class:'v3-row'},
+        el('div',{class:'v3-row-info'},el('span',{class:'v3-row-title'},'公开 HTTPS 地址'),el('p',{class:'v3-row-desc'},'用于 Telegram 网页入口；留空使用本地地址。')),
+        el('div',{class:'v3-row-ctl is-wide'},field('公开 HTTPS 地址','web_public_url',values.web_public_url||'','url'))),
+      el('div',{class:'v3-sheet-foot'},
+        el('span',{class:'wb-note'},'修改端口或关闭入口需要二次确认。'),
+        el('button',{type:'submit',class:'wb-btn primary'},'应用 Web 配置'))
+    );
+    form.append(netSheet);
+    dirtyForm(form);
+    form.onsubmit=e=>{e.preventDefault();if(!confirm('确认修改 Web 服务配置？端口改变或关闭功能可能让当前页面断线、关闭终端。'))return;submit(form,async d=>{const response=await wb('settings/web',{data:{...d,web_port:Number(d.web_port),confirm:true}});form.append(message(response.reconnect?'已保存，服务正在调整。请使用新的地址重新连接。':'配置已保存并同步。','success'));if(!response.reconnect)await refreshBootstrap();});};
+
+    const accountSheet=sheetSection('登录凭据与两步验证','管理访问密码、当前登录状态与 TOTP 验证器。',
+      el('div',{class:'v3-row'},
+        el('div',{class:'v3-row-info'},el('span',{class:'v3-row-title'},'访问密码'),el('p',{class:'v3-row-desc'},'修改密码将撤销全部网页登录并关闭网页终端。')),
+        el('div',{class:'v3-row-ctl is-auto'},
+          button('修改访问密码',()=>{
+            const f=el('form',{},field('新密码','password','','password','至少 6 位，建议使用长且唯一的密码。'),field('再次输入','repeat','','password'),check('我知道这会让全部浏览器下线并关闭终端','confirm'),el('div',{class:'wb-actions'},el('button',{type:'submit',class:'wb-btn primary'},'保存并重新登录')));
+            f.querySelectorAll('input[type=password]').forEach(n=>allowCredentialAutofill(n,'new-password'));dirtyForm(f);
+            f.onsubmit=e=>{e.preventDefault();submit(f,async d=>{if(d.password!==d.repeat)throw new Error('两次密码不一致');if(d.password.length<6)throw new Error('密码至少 6 位');await wb('password',{data:{password:d.password,confirm:d.confirm}});f.reset();state.dirty=false;sessionStorage.clear();f.append(message('已修改，正在撤销会话并重新登录…','success'));setTimeout(()=>location.reload(),1000);});};
+            dialog('修改 Web 密码',f);
+          })
+        )),
+      el('div',{class:'v3-row'},
+        el('div',{class:'v3-row-info'},el('span',{class:'v3-row-title'},'当前登录会话'),el('p',{class:'v3-row-desc'},'退出当前浏览器的登录状态，下次访问需重新验证密码。')),
+        el('div',{class:'v3-row-ctl is-auto'},button('退出登录',logout,'danger'))
+      )
+    );
+    const twoFaHost=el('div',{class:'v3-twofa-host'});
+    page.append(form,accountSheet,twoFaHost);
+    lazyInto(twoFaHost,async()=>{const {twoFactorCard}=await managementModule('two-factor');return twoFactorCard({card,dialog,closeDialog,submit});});
+    return page;
   }
-  if(active==='health'){
-    lazyCards('版本与更新',async()=>{const {updateCard}=await managementModule('settings-updates');return updateCard({card,confirmAction});});
-    lazyCards('通道状态',async()=>{const health=await api('/api/health');const channelCard=card('通道状态',...Object.entries(health.components||{}).map(([name,v])=>el('div',{class:'wb-detail-row'},el('dt',{},name),el('dd',{},tag(v.state),v.error?message(v.error):null))),actions(button('刷新状态',render)));channelCard.classList.add('wb-health-card');
-      return [channelCard,el('details',{class:'wb-card wb-diagnostics'},el('summary',{},'查看详细健康数据'),el('pre',{class:'wb-pre'},JSON.stringify(health,null,2)))];});
-    grid.append(card('维护操作',el('p',{},'这些操作将在当前对话中显示结果，重启可能中断连接。'),actions(button('检查服务状态',()=>{location.hash='/chat';window.XGentChat?.command('/status');}),button('重启服务',()=>confirmAction('重启服务','当前连接和终端可能被关闭。确认重启？',async()=>{location.hash='/chat';window.XGentChat?.command('/restart');}),'danger'))));
+
+  if(tab==='devices'){
+    lazyInto(page,async()=>{const {accessSecurityCards}=await managementModule('access-security');return accessSecurityCards({card,dialog,closeDialog,submit,mode:'devices'});});
+    return page;
   }
-  page.append(grid);return page;
+
+  if(tab==='protection'){
+    const grid=el('div',{class:'v3-protection-grid'});
+    page.append(grid);
+    lazyInto(grid,async()=>{const {accessSecurityCards}=await managementModule('access-security');return accessSecurityCards({card,dialog,closeDialog,submit,mode:'protection'});});
+    return page;
+  }
+
+  /* ===== 4. 备份与运维 ===== */
+  if(tab==='backup'||tab==='data'||tab==='restore'){
+    page.classList.add('wb-data-page');
+    const host=el('div',{class:'wb-data-layout'});
+    page.append(host);
+    const viewMode=tab==='restore'?'restore':'config';
+    lazyInto(host,async()=>{const {dataBackupCards}=await managementModule('data-backups');return dataBackupCards({page,card,state,dirtyForm,viewMode});});
+    return page;
+  }
+
+  if(tab==='health'){
+    const topHost=el('div',{class:'v3-stack'});
+    const botGrid=el('div',{class:'v3-two-col'});
+    const diagHost=el('div',{class:'v3-stack'});
+    page.append(topHost,botGrid,diagHost);
+    lazyInto(topHost,async()=>{const {updateCard}=await managementModule('settings-updates');return updateCard({card,confirmAction});});
+    lazyInto(botGrid,async()=>{
+      const health=await api('/api/health');
+      const channelCard=el('section',{class:'wb-card wb-health-card'},
+        el('div',{class:'wb-card-head'},el('h3',{},'通道运行状态'),button('刷新状态',render)),
+        el('dl',{class:'wb-health-list'},...Object.entries(health.components||{}).map(([name,v])=>el('div',{class:'wb-detail-row'},el('dt',{},name),el('dd',{},tag(v.state),v.error?message(v.error):null))))
+      );
+      diagHost.replaceChildren(el('details',{class:'wb-card wb-diagnostics'},el('summary',{},'查看详细健康数据 (JSON)'),el('pre',{class:'wb-pre'},JSON.stringify(health,null,2))));
+      return [channelCard];
+    });
+    const opsCard=card('服务维护',el('p',{},'重启服务会短暂断开当前网页与终端连接，服务恢复后将自动重连。'),actions(
+      button('重启服务',()=>confirmAction('重启服务','当前连接和终端可能被关闭。确认重启？',async()=>{location.hash='/chat';window.XGentChat?.command('/restart');}),'danger')
+    ));
+    opsCard.classList.add('wb-ops-card');
+    botGrid.append(opsCard);
+    return page;
+  }
+
+  return page;
 }
 
 async function blacklistEditor({dialog,submit,dirtyForm,actions}){

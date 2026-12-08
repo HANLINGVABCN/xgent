@@ -5,11 +5,21 @@ import {openGlobalSearch} from './global-search.js';
 import {$,el,button,fmt,stamp,bytes,message,empty,field,select,check,table,formData,api,wb,download,query,tag,copyText,requestId,safeLocalUrl,inlineState} from './components.js';
 import {heading,card,toolbar,actions,icon as sharedIcon,readPreference,writePreference} from './ui.js';
 import {setThemeMode} from './theme.js';
-import {appPages as pages,settingsSections as SETTINGS_SECTIONS,settingsPanels,panelNames,settingsNavigation} from './navigation.js';
+import {appPages as pages,settingsCategories,categoryById,resolveSettingsTarget,getTabMeta,panelNames,settingsNavigation} from './navigation.js';
 const state={routed:false,authEpoch:0,route:'chat',boot:null,request:null,detailRequest:null,filters:{},scroll:{},dirty:false,authenticated:false,dialogReturn:null};
 state.bootUpdatedAt=0;
-state.panel='appearance';
-try{const saved=sessionStorage.getItem('xgent-settings-panel');if(settingsPanels.some(([id])=>id===saved))state.panel=saved;}catch{}
+state.category='general';
+state.tab='theme';
+state.lastTabByCategory={};
+try{
+  const savedCat=sessionStorage.getItem('xgent-settings-cat');
+  const savedTab=sessionStorage.getItem('xgent-settings-tab');
+  if(savedCat&&categoryById[savedCat]){
+    const resolved=resolveSettingsTarget(savedCat,savedTab);
+    state.category=resolved.category;state.tab=resolved.tab;
+  }
+}catch{}
+Object.defineProperty(state,'panel',{get(){return state.tab;},set(v){const r=resolveSettingsTarget(v);state.category=r.category;state.tab=r.tab;}});
 const root=$('settings-content');
 const pageCache=new PageCache(12);
 state.pageKey=null;
@@ -50,11 +60,14 @@ for(const container of [$('wb-nav-links')])for(const [id,title,path] of pages.fi
 const routeName=()=>location.hash.replace(/^#\/?/,'').split('?')[0]||'chat';
 // 缓存的页面外壳带着上次挂载时被 route() 改过的导航 class：每次挂载后按当前路由重打高亮。
 function markRouteActive(){
-  document.querySelectorAll('.wb-settings-nav [data-panel]').forEach(n=>{
-    const active=n.dataset.panel===state.panel;n.classList.toggle('active',active);
+  document.querySelectorAll('.wb-settings-nav [data-category]').forEach(n=>{
+    const active=n.dataset.category===state.category;n.classList.toggle('active',active);
     n.setAttribute('aria-pressed',String(active));
     if(active)n.setAttribute('aria-current','true');else n.removeAttribute('aria-current');
   });
+  const {cat,tab}=getTabMeta(state.category,state.tab);
+  const crumb=$('wb-page-section');
+  if(crumb)crumb.textContent=`${cat.label} / ${tab.label}`;
 }
 function filter(name,value){
   const route=state.route;state.filters[route]??={};
@@ -133,10 +146,33 @@ document.addEventListener('click',event=>{const link=event.target.closest('.wb-s
 window.addEventListener('xgent-new-conversation',()=>{sourceNavigationSequence++;sourceVisit='';clearSourceReader();});
 
 function currentAppUrl(){return state.route==='chat'?(window.XGentConversations?.href(window.XGentConversations.current)||'#/chat'):'#/settings';}
-function panelRoute(panel){return SETTINGS_SECTIONS.some(([id])=>id===panel)?'settings':panel;}
-async function activatePanel(panel,chat=false){
-  const next=chat?'chat':panelRoute(panel),app=chat?'chat':'settings';
-  if(state.routed&&next===state.route&&(chat||panel===state.panel)&&document.body.dataset.page===app){
+function targetRoute(category,tab){return getTabMeta(category,tab).tab.route||'settings';}
+function buildCategoryShell(content){
+  const {cat,tab}=getTabMeta(state.category,state.tab);
+  const subtabs=el('div',{class:'v3-subtabs',role:'tablist','aria-label':cat.label+'子分类'},
+    ...cat.tabs.map(item=>{
+      const active=item.id===tab.id;
+      return el('button',{
+        type:'button',role:'tab','aria-selected':String(active),
+        class:'v3-subtab'+(active?' active':''),
+        'data-subtab':item.id,
+        onclick:()=>{if(item.id!==state.tab)selectSettingsTarget(cat.id,item.id,false);}
+      },item.label);
+    })
+  );
+  const head=el('header',{class:'v3-cat-header'},
+    el('div',{class:'v3-cat-title-row'},
+      el('div',{},el('h1',{},cat.label),el('p',{},cat.desc))
+    ),
+    subtabs
+  );
+  const wrap=el('div',{class:'v3-settings-stage','data-category':cat.id,'data-subtab':tab.id},head,el('div',{class:'v3-stage-body'},content));
+  return wrap;
+}
+async function activatePanel(categoryOrPanel,chat=false,preferredTab=null){
+  const resolved=chat?{category:state.category,tab:state.tab}:resolveSettingsTarget(categoryOrPanel,preferredTab??state.lastTabByCategory[categoryOrPanel]);
+  const next=chat?'chat':targetRoute(resolved.category,resolved.tab),app=chat?'chat':'settings';
+  if(state.routed&&next===state.route&&(chat||(resolved.category===state.category&&resolved.tab===state.tab))&&document.body.dataset.page===app){
     if(state.authenticated&&!chat&&!pageCache.get(pageKey()))await render({reuse:true});
     if(state.authenticated&&chat)await followSource();return true;
   }
@@ -147,28 +183,37 @@ async function activatePanel(panel,chat=false){
   }
   rememberPage();state.request?.abort();state.renderSequence++;state.pendingKey=null;
   state.dirty=false;state.detailDirty=false;
-  if(state.route==='settings'&&(chat||panel!=='appearance')){window.XGentAppearance?.cancelPreview();window.XGentBranding?.cancelPreview();}
+  if(state.route==='settings'&&(chat||resolved.category!=='general')){window.XGentAppearance?.cancelPreview();window.XGentBranding?.cancelPreview();}
   if(!chat){
     sourceNavigationSequence++;sourceVisit='';clearSourceReader();
-    state.panel=panel;try{sessionStorage.setItem('xgent-settings-panel',panel);}catch{}
-    if(next==='settings')state.filters.settings={...(state.filters.settings||{}),section:panel};
+    state.category=resolved.category;state.tab=resolved.tab;
+    state.lastTabByCategory[resolved.category]=resolved.tab;
+    try{sessionStorage.setItem('xgent-settings-cat',resolved.category);sessionStorage.setItem('xgent-settings-tab',resolved.tab);}catch{}
+    if(next==='settings')state.filters.settings={...(state.filters.settings||{}),section:resolved.tab,category:resolved.category};
+    if(next==='models')state.filters.models={...(state.filters.models||{}),mode:resolved.tab};
   }
   state.route=next;state.retryAfter=0;state.routed=true;document.body.dataset.page=app;
-  $('wb-page-title').textContent='设置';$('wb-page-title').hidden=chat;
+  $('wb-page-title').hidden=chat;
+  if($('header-back-chat'))$('header-back-chat').hidden=chat;
   $('wb-page').hidden=chat;root.hidden=chat;closeDetail(true);markRouteActive();
   window.XGentWorkspaceMenu?.close();
   if(state.authenticated&&!chat)await render({reuse:true});
   else root.replaceChildren();
-  if(chat&&state.authenticated)await followSource();return state.route===next&&(chat||state.panel===panel)&&document.body.dataset.page===app;
+  if(chat&&state.authenticated)await followSource();
+  return state.route===next&&(chat||(state.category===resolved.category&&state.tab===resolved.tab))&&document.body.dataset.page===app;
+}
+async function selectSettingsTarget(categoryOrPanel,tabId=null,keyboard=false){
+  const resolved=resolveSettingsTarget(categoryOrPanel,tabId??state.lastTabByCategory[categoryOrPanel]);
+  if(!await activatePanel(resolved.category,false,resolved.tab))return;
+  if(location.hash!=='#/settings')history.replaceState(null,'','#/settings');
+  if(!matchMedia('(prefers-reduced-motion:reduce)').matches&&!document.body.classList.contains('wb-reduce-motion')){
+    root.getAnimations().forEach(animation=>animation.cancel());
+    root.animate([{opacity:.72,transform:'translateY(3px)'},{opacity:1,transform:'translateY(0)'}],{duration:120,easing:'cubic-bezier(.2,.7,.2,1)'});
+  }
+  if(keyboard)document.querySelector('.wb-settings-nav [data-category="'+state.category+'"]')?.focus({preventScroll:true});
 }
 async function selectSettingsPanel(panel,keyboard=false){
-  if(!settingsPanels.some(([id])=>id===panel))return;
-  if(!await activatePanel(panel))return;
-  if(location.hash!=='#/settings')history.replaceState(null,'','#/settings');
-  if(state.panel===panel&&!matchMedia('(prefers-reduced-motion:reduce)').matches&&!document.body.classList.contains('wb-reduce-motion')){
-    root.getAnimations().forEach(animation=>animation.cancel());root.animate([{opacity:.65,transform:'translateY(3px)'},{opacity:1,transform:'translateY(0)'}],{duration:130,easing:'cubic-bezier(.2,.7,.2,1)'});
-  }
-  if(keyboard&&state.panel===panel)document.querySelector('.wb-settings-nav [data-panel="'+panel+'"]').focus({preventScroll:true});
+  return selectSettingsTarget(panel,null,keyboard);
 }
 async function route(){
   const requestedHash=location.hash;
@@ -177,16 +222,24 @@ async function route(){
     const params=new URLSearchParams(location.hash.split('?')[1]||''),id=params.get('conversation')||window.XGentConversations?.current;
     const owner=window.XGentConversations?.items.find(item=>item.id===id);
     if(state.authenticated&&owner?.archived&&!window.XGentConversations?.enteredArchive(id)){await revealArchive(id,params.get('message'));return;}
-    if(!await activatePanel(state.panel,true))history.replaceState(null,'',currentAppUrl());return;
+    if(!await activatePanel(state.category,true))history.replaceState(null,'',currentAppUrl());return;
   }
-  const selected=new URLSearchParams(location.hash.split('?')[1]||'').get('section');
-  const panel=requested==='settings'?(settingsPanels.some(([id])=>id===selected)?selected:state.panel):requested;
-  if(!await activatePanel(panel)){if(location.hash===requestedHash)history.replaceState(null,'',currentAppUrl());return;}
-  if(location.hash!==requestedHash||document.body.dataset.page!=='settings'||state.panel!==panel)return;
+  const params=new URLSearchParams(location.hash.split('?')[1]||'');
+  const selectedCat=params.get('category'),selectedTab=params.get('tab'),selected=params.get('section');
+  const target=requested==='settings'
+    ?(selectedCat?resolveSettingsTarget(selectedCat,selectedTab):selected?resolveSettingsTarget(selected):{category:state.category,tab:state.tab})
+    :resolveSettingsTarget(requested);
+  if(!await activatePanel(target.category,false,target.tab)){if(location.hash===requestedHash)history.replaceState(null,'',currentAppUrl());return;}
+  if(location.hash!==requestedHash||document.body.dataset.page!=='settings')return;
   if(location.hash!=='#/settings')history.replaceState(null,'','#/settings');
 }
 window.addEventListener('hashchange',route);
-$('settings-navigation').append(settingsNavigation({onSelect:selectSettingsPanel,onSearch:openGlobalSearch,onLogout:logout}));
+const returnToChat=()=>{
+  const target=window.XGentConversations?.href(window.XGentConversations.current)||'#/chat';
+  if(location.hash!==target)location.hash=target; else route();
+};
+$('header-back-chat')?.addEventListener('click',returnToChat);
+$('settings-navigation').append(settingsNavigation({onSelect:selectSettingsTarget,onBack:returnToChat}));
 markRouteActive();
 
 async function render(options={}){
@@ -236,7 +289,10 @@ async function render(options={}){
   read.cached=(name,value)=>{assertCurrent();signature(name,value);return value;};
   read.api=async path=>{assertCurrent();const value=await api(path,{signal:controller.signal});assertCurrent();signature(path,value);return value;};
   try{
-    let content=await ({tasks:taskPage,files:filePage,models:modelPage,usage:usagePage,settings:settingsPage,archive:archivePage}[active])(read);
+    let rawContent=await ({tasks:taskPage,files:filePage,models:modelPage,usage:usagePage,settings:settingsPage,archive:archivePage}[active])(read);
+    const content=buildCategoryShell(rawContent);
+    if(rawContent.deferredPanelsReady)content.deferredPanelsReady=rawContent.deferredPanelsReady;
+    if(rawContent.dataset?.deferredPanels)content.dataset.deferredPanels=rawContent.dataset.deferredPanels;
     if(entry&&content.deferredPanelsReady)await content.deferredPanelsReady;
     assertCurrent();
     if(revision!==pageCache.revision(active)){
@@ -344,12 +400,6 @@ $('workspace-settings')?.addEventListener('click',()=>{
   if(document.body.classList.contains('conv-drawer-open'))$('conversation-drawer-close')?.click();
 });
 async function settingsPage(read){
-  const qs=new URLSearchParams(location.hash.split('?')[1]||'').get('section');
-  if(qs&&SETTINGS_SECTIONS.some(([id])=>id===qs)){
-    if(filter('section')!==qs)filter('section',qs);
-  }
-  // 快照复用：boot 未失效（60s 内）直接同步渲染，切换子分区 0 次网络请求；
-  // 一旦失效（写入/外部变更/登出）立即重拉，绝不渲染过期配置。
   const cached=state.boot&&Date.now()-state.bootUpdatedAt<60000;
   const [{settingsView},boot]=await Promise.all([managementModule('settings'),cached?Promise.resolve(read.cached('bootstrap',state.boot)):read('bootstrap')]);
   state.boot=boot;if(!cached)state.bootUpdatedAt=Date.now();

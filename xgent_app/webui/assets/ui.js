@@ -89,7 +89,7 @@ export function select(label, name, options, value) {
     el('select', {name}, options.map(option => el('option', {value: option.value ?? option, selected: (option.value ?? option) === value}, option.label ?? option))));
 }
 export function check(label, name, value = false) {
-  const toggle=['agent_mode','web_enabled','terminal_enabled','reduce','enabled'].includes(name);
+  const toggle=['agent_mode','web_enabled','terminal_enabled','reduce','enabled','auto_retry_enabled','session_auto_renew'].includes(name);
   return el('label', {class: 'wb-check'}, el('input', {name, type: 'checkbox', role:toggle?'switch':null, checked: value}), el('span', {}, label));
 }
 export function table(headings, rows) {

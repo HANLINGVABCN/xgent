@@ -12,10 +12,10 @@ export function brandingCard({card,actions,state,dirtyForm}) {
   const avatarName=field('头像名称','avatar_name','','text');
   const avatarInput=avatarName.querySelector('input');avatarInput.maxLength=40;avatarInput.placeholder='输入头像名称';
   const nameSave=button('保存',()=>persist(true));nameSave.setAttribute('aria-label','保存头像名称');
-  const code=el('textarea',{name:'brand_source',rows:8,spellcheck:'false',placeholder:'输入 SVG／HTML 代码，或粘贴图片地址','aria-label':'Logo 代码或图片链接'});
+  const code=el('textarea',{name:'brand_source',rows:6,spellcheck:'false',placeholder:'输入 SVG／HTML 代码，或粘贴图片地址','aria-label':'Logo 代码或图片链接'});
   const codeSave=button('保存',()=>persist(true), 'primary');codeSave.setAttribute('aria-label','保存头像');
   const codeLabel=el('label',{class:'wb-field brand-code-field'},el('span',{},'Logo 代码或图片链接'),el('div',{class:'brand-code-editor'},code,codeSave));
-  const codeDetails=el('details',{class:'brand-code-details'},el('summary',{},'Logo 代码或图片链接',el('span',{},'展开查看或编辑')),codeLabel);
+  const codeDetails=el('details',{class:'brand-code-details'},el('summary',{},'自定义 Logo 代码或图片链接',el('span',{},'展开编辑')),codeLabel);
   const feedback=el('div',{class:'brand-feedback',role:'status'});
   const file=el('input',{type:'file',accept:'image/*',hidden:true,'aria-label':'上传本地 Logo 图片'});
   const fileName=el('span',{class:'brand-file-name'});
@@ -49,7 +49,7 @@ export function brandingCard({card,actions,state,dirtyForm}) {
   function revealSelected(){const selected=list.querySelector('[aria-checked=true]');if(selected){const item=selected.getBoundingClientRect(),box=list.getBoundingClientRect();list.scrollLeft+=item.left-box.left-(list.clientWidth-item.width)/2;}}
   function load(value){const before=draft.avatar_id||draft.preset;abortUpload();draft={...value};pendingAvatarId='';nameInput.value=draft.name;code.value=brandingSource(draft);codeDetails.open=draft.mode!=='preset';avatarInput.value=selectedName();fileName.textContent='';setCodeMode();drawStrip();renderBrandLogo(preview,draft);if(!initialized||before!==(draft.avatar_id||draft.preset))requestAnimationFrame(()=>{if(form.isConnected)revealSelected();});initialized=true;}
   async function removeAvatar(id,label){
-    if(busy||!confirm('删除头像「'+label+'」？'+(initial().avatar_id===id?' 当前使用的头像将恢复为默认 a · 流光蓝紫。':'')))return;
+    if(busy||!confirm('删除头像「'+label+'」？'+(initial().avatar_id===id?' 当前使用的头像将恢复为默认预设。':'')))return;
     if(reader){feedback.replaceChildren(message('图片正在读取，请稍候再删除。'));return;}
     const pending={...draft},pendingAlias=avatarInput.value,pendingName=nameInput.value;
     const nameEdited=pendingName!==initial().name,wasEditing=editing;
@@ -109,13 +109,23 @@ export function brandingCard({card,actions,state,dirtyForm}) {
     reader.readAsDataURL(chosen);file.value='';
   });
   preview.addEventListener('brand-image-error',()=>feedback.replaceChildren(message('图片暂时无法读取，请检查地址或换一张图片。')));
-  form.append(name,list,el('div',{class:'brand-preview-row'},preview,avatarName,nameSave),codeDetails,
-    el('div',{class:'brand-upload-row'},button('上传本地图片',()=>file.click()),file,fileName),
+
+  const identityRow=el('div',{class:'brand-identity-row'},
+    el('div',{class:'brand-preview-row'},preview,name,avatarName,nameSave),
+    el('div',{class:'brand-upload-row'},button('上传本地图片',()=>file.click()),file,fileName)
+  );
+  form.append(
+    el('div',{class:'wb-card-head'},
+      el('div',{},el('h3',{},'品牌与头像'),el('p',{class:'wb-card-sub'},'自定义系统名称与头像，所有网页设备实时同步。'))),
+    identityRow,
+    list,
+    codeDetails,
     feedback,
-    el('div',{class:'brand-footer-row'},el('p',{class:'wb-note'},'代码框内“保存”将头像加入上方列表，头像名称旁“保存”确认名称。图片最多 8 MB，代码最多 65,536 个字符。'),actions(save)));
+    el('div',{class:'wb-card-footer brand-footer-row'},el('p',{class:'wb-note'},'支持 8 MB 内图片或 65,536 字符 SVG／HTML 代码。'),actions(save))
+  );
   dirtyForm(form);
   form.onsubmit=event=>{event.preventDefault();persist(false);};
   form.addEventListener('brand-config-changed',()=>{if(!editing&&!busy)load(initial());});
   load(draft);
-  const result=card('',form);result.querySelector('h3')?.remove();result.classList.add('branding-card');return result;
+  const result=card('',form);result.querySelector(':scope > h3')?.remove();result.classList.add('branding-card');return result;
 }

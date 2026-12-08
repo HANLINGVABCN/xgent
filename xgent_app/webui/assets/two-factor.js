@@ -1,13 +1,17 @@
-import {el,button,field,api,message,copyText} from './components.js';
+import {el,button,field,api,message,copyText,tag} from './components.js';
 import {allowCredentialAutofill} from './input-policy.js';
 
 const endpoint='/api/security/2fa';
 export async function twoFactorCard({card,dialog,closeDialog,submit}){
   let status=await api(endpoint);
-  const body=el('div'),controls=el('div',{class:'wb-detail-actions'});
+  const headBadge=el('span',{class:'wb-card-badge'}),body=el('div'),controls=el('div',{class:'wb-detail-actions'});
   const panel=card('两步验证（2FA）',body,controls);
+  const title=panel.querySelector(':scope > h3');
+  if(title){const head=el('div',{class:'wb-card-head'},title,headBadge);panel.prepend(head);}
+  panel.dataset.webGroup='service';
   async function refresh(){status=await api(endpoint);draw();}
   function draw(){
+    headBadge.replaceChildren(tag(status.enabled?'enabled':'disabled'));
     body.replaceChildren(el('p',{},status.enabled?'已开启：网页密码登录还需动态验证码或恢复码。':'未开启。可手动添加验证器 App，绑定验证成功后才启用。'),
       el('p',{class:'wb-note'},'电报授权用户免密登录不要求第二次验证。'),
       ...(status.enabled?[el('p',{class:'wb-note'},'剩余恢复码：'+status.recovery_remaining+' 个')]:[]));

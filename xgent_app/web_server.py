@@ -60,21 +60,52 @@ _ASSET_REFERENCE_RE = re.compile(
 )
 
 
-def _asset_version(name: str) -> str:
+def _asset_raw_info(name: str):
     path = os.path.join(STATIC_DIR, "assets", os.path.basename(name))
     sig = _stat_signature(path)
     if sig is None:
-        return "missing"
-    cached = _ASSET_MEMCACHE.get("version:" + name)
+        return None
+    cache_key = "raw:" + name
+    cached = _ASSET_MEMCACHE.get(cache_key)
     if cached and cached["sig"] == sig:
-        return cached["version"]
+        return cached
     try:
         with open(path, "rb") as handle:
-            version = hashlib.sha256(handle.read()).hexdigest()[:16]
+            data = handle.read()
     except OSError:
+        return None
+    raw_hash = hashlib.sha256(data).hexdigest()[:16]
+    deps: list[str] = []
+    if name.endswith(".js"):
+        seen_deps: set[str] = set()
+        for match in _ASSET_REFERENCE_RE.finditer(data.decode("utf-8", errors="ignore")):
+            dep = match.group("path").rsplit("/", 1)[-1]
+            if dep != name and dep not in seen_deps:
+                seen_deps.add(dep)
+                deps.append(dep)
+    info = {"sig": sig, "hash": raw_hash, "deps": tuple(deps)}
+    _ASSET_MEMCACHE[cache_key] = info
+    return info
+
+
+def _asset_version(name: str, _seen: set[str] | None = None) -> str:
+    info = _asset_raw_info(name)
+    if info is None:
         return "missing"
-    _ASSET_MEMCACHE["version:" + name] = {"sig": sig, "version": version}
-    return version
+    deps = info["deps"]
+    if not deps:
+        return info["hash"]
+    seen = set(_seen) if _seen else set()
+    if name in seen:
+        return info["hash"]
+    seen.add(name)
+    hasher = hashlib.sha256(info["hash"].encode("ascii"))
+    for dep in deps:
+        hasher.update(b":")
+        hasher.update(dep.encode("utf-8"))
+        hasher.update(b"=")
+        hasher.update(_asset_version(dep, seen).encode("ascii"))
+    return hasher.hexdigest()[:16]
 
 
 def _version_asset_references(body: bytes) -> bytes:
@@ -690,11 +721,12 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         if sig is None:
             self._send_json({"error": "asset missing"}, status=404)
             return
-        # 处理后的字节 / ETag / gzip 副本按 (mtime_ns, size) 记忆化：
-        # 文件没改就不再读盘、不再正则替换、不再重算哈希与压缩。
+        # 处理后的字节 / ETag / gzip 副本按 (mtime_ns, size, transitive_version) 记忆化：
+        # 自身或任意被静态 import 的子 JS 变更时自动失效，避免旧父模块引用旧子模块缓存。
         cache_key = "asset:" + name
+        ver = _asset_version(name)
         entry = _ASSET_MEMCACHE.get(cache_key)
-        if entry is None or entry["sig"] != sig:
+        if entry is None or entry["sig"] != sig or entry.get("version") != ver:
             try:
                 with open(asset_path, "rb") as handle:
                     body = handle.read()
@@ -703,14 +735,14 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                 return
             if name.endswith(".js"):
                 body = _version_asset_references(body)
-            entry = {"sig": sig, "body": body,
+            entry = {"sig": sig, "version": ver, "body": body,
                      "etag": '"' + hashlib.sha256(body).hexdigest() + '"',
                      "gzip": None}
             _ASSET_MEMCACHE[cache_key] = entry
         content_type = ('text/javascript; charset=utf-8' if name.endswith('.js') else
                         'image/svg+xml' if name.endswith('.svg') else 'text/css; charset=utf-8')
         query_v = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query).get("v")
-        versioned = bool(query_v and query_v[0] == _asset_version(name))
+        versioned = bool(query_v and query_v[0] == ver)
         cache_control = 'public, max-age=31536000, immutable' if versioned else 'no-cache'
         self._send_cached_bytes(entry, content_type, cache_control)
 

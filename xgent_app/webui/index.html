@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="theme-color" media="(prefers-color-scheme: light)" content="#f5f6fb">
-<meta name="theme-color" media="(prefers-color-scheme: dark)" content="#111725">
+<meta name="theme-color" media="(prefers-color-scheme: light)" content="#fbfbfc">
+<meta name="theme-color" media="(prefers-color-scheme: dark)" content="#09090b">
 <title>XGent</title>
 <link rel="icon" type="image/svg+xml" href="/assets/logo.svg">
 <script>try{const t=localStorage.getItem('xgent-theme'),p=localStorage.getItem('xgent-theme-palette');document.documentElement.dataset.theme=t==='dark'||(!t&&matchMedia('(prefers-color-scheme: dark)').matches)?'dark':'light';document.documentElement.dataset.palette=['neon','slate','gold','mono','duo','forest'].includes(p)?p:'neon';}catch{document.documentElement.dataset.palette='neon';}</script>
@@ -102,8 +102,9 @@
 <div id="wb-shell">
 <header id="header" aria-label="当前页面">
   <button id="conversation-mobile-toggle" class="conv-mobile-toggle icon-btn" type="button" aria-label="对话记录" title="展开对话列表" aria-controls="wb-nav" aria-expanded="false"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-sidebar-show"/></svg></button>
+  <button id="header-back-chat" class="header-back-btn" type="button" aria-label="返回对话" hidden><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M15 18l-6-6 6-6"/></svg><span>返回对话</span></button>
   <div class="header-info"><div class="header-text">
-    <h1 id="wb-conversation-title" title="新对话">新对话</h1><span id="wb-page-title" hidden></span>
+    <h1 id="wb-conversation-title" title="新对话">新对话</h1><span id="wb-page-title" hidden><span class="wb-crumb-root">设置</span><span class="wb-crumb-sep" aria-hidden="true">/</span><span id="wb-page-section">外观与品牌</span></span>
     <div class="bot-status" id="status-text"><span class="conn-dot" id="conn-dot"></span> 在线</div>
     <span class="bot-name" data-brand-name hidden>XGent</span><span id="bot-avatar" data-brand-logo hidden>X</span>
   </div><span id="conversation-current-status" class="conv-title-status" hidden>正在生成</span></div>
