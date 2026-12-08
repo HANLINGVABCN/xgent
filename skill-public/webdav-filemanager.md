@@ -175,7 +175,7 @@ sudo bash skill-public/script/webdav-filemanager/install.sh
 登录账号（例如 admin）
 登录账号和密码（优先从 filemanager_auth.json 读取，再回退 config.env/start.sh）
 进程管理方式（systemd 或 pm2）
-监听地址（通常是 0.0.0.0）
+监听地址（默认 127.0.0.1，如需外网直连可改为 0.0.0.0）
 ```
 
 **自动执行的操作**：
@@ -331,13 +331,13 @@ cat /etc/systemd/system/webdav-filemanager.service
 如果不想安装任何服务，也可以直接运行：
 
 ```bash
-python3 skill-public/script/webdav-filemanager/server.py -H 0.0.0.0 -p 8989 -r /data/files -a admin:你的密码
+python3 skill-public/script/webdav-filemanager/server.py -H 127.0.0.1 -p 8989 -r /data/files -a admin:你的密码
 ```
 
 参数说明：
 
 ```text
--H / --host    监听地址，默认 0.0.0.0
+-H / --host    监听地址，默认 127.0.0.1
 -p / --port    监听端口，server.py 默认 8080，install.sh 默认 8989
 -r / --root    文件根目录
 -a / --auth    认证信息，格式 用户名:密码
@@ -348,7 +348,7 @@ python3 skill-public/script/webdav-filemanager/server.py -H 0.0.0.0 -p 8989 -r /
 ```bash
 mkdir -p /data/files
 python3 skill-public/script/webdav-filemanager/server.py \
-  -H 0.0.0.0 \
+  -H 127.0.0.1 \
   -p 8989 \
   -r /data/files \
   -a admin:change_this_password
@@ -617,7 +617,7 @@ dnf install -y python3
 此时可以在安装时选择 `pm2` 作为进程管理器；如果连 npm 也没有，可以改用直接运行：
 
 ```bash
-python3 server.py -H 0.0.0.0 -p 8989 -r /data/files -a admin:你的密码
+python3 server.py -H 127.0.0.1 -p 8989 -r /data/files -a admin:你的密码
 ```
 
 > 服务器在没有配置认证时会拒绝启动（`-a`、环境变量 `WEBDAV_AUTH` 任选其一）。

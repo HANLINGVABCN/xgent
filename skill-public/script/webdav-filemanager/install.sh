@@ -137,7 +137,7 @@ write_runtime_files() {
   local port="$1"
   local root_dir="$2"
   local auth="$3"
-  local host="${4:-0.0.0.0}"
+  local host="${4:-127.0.0.1}"
   local python_bin
   python_bin="$(command -v python3)"
 
@@ -319,7 +319,7 @@ load_runtime_config() {
   read_start_sh_config
   read_auth_file_config
 
-  RUNTIME_HOST="${RUNTIME_HOST:-0.0.0.0}"
+  RUNTIME_HOST="${RUNTIME_HOST:-127.0.0.1}"
 }
 
 restart_app() {
@@ -414,7 +414,7 @@ install_app() {
   # Security: restrict APP_DIR so other users cannot read runtime credentials.
   chmod 700 "$APP_DIR"
   rm -f -- "$APP_DIR/filemanager_auth.json" "$APP_DIR/filemanager_auth.json.tmp"
-  write_runtime_files "$port" "$root_dir" "${username}:${password}" "0.0.0.0"
+  write_runtime_files "$port" "$root_dir" "${username}:${password}" "127.0.0.1"
 
   # Register with chosen process manager
   if [[ "$manager" == "systemd" ]]; then
@@ -431,9 +431,9 @@ install_app() {
   fi
 
   printf '\n'
-  green "部署完成！（进程管理：${manager}）"
-  printf 'Web 页面：  http://%s:%s/\n' "$ip" "$port"
-  printf 'WebDAV：    http://%s:%s/dav/\n' "$ip" "$port"
+  green "部署完成！（进程管理：${manager}，默认仅本机 127.0.0.1 监听，请配合反向代理/内网转发访问）"
+  printf 'Web 页面：  http://127.0.0.1:%s/\n' "$port"
+  printf 'WebDAV：    http://127.0.0.1:%s/dav/\n' "$port"
   printf '登录账号：  %s\n' "$username"
   printf '文件目录：  %s\n' "$root_dir"
   printf '\n'

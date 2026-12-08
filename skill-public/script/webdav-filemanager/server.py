@@ -3900,8 +3900,8 @@ def main():
                         help='文件根目录 (默认: 当前目录)')
     parser.add_argument('-a', '--auth', default=None,
                         help='认证信息，格式: 用户名:密码')
-    parser.add_argument('-H', '--host', default='0.0.0.0',
-                        help='监听地址 (默认: 0.0.0.0)')
+    parser.add_argument('-H', '--host', default='127.0.0.1',
+                        help='监听地址 (默认: 127.0.0.1)')
     parser.add_argument('--allow-no-auth', action='store_true',
                         help='允许在没有配置认证时启动（危险：任何能访问端口的人都有完整权限）')
     args = parser.parse_args()
@@ -3915,7 +3915,6 @@ def main():
     AUTH_CRED = load_auth_cred() or os.environ.get('WEBDAV_AUTH') or args.auth
     if not AUTH_CRED:
         # 无认证时所有鉴权检查都直接放行（完整的上传/下载/删除/分享能力），
-        # 而默认监听 0.0.0.0，等于把整块磁盘交给能访问该端口的任何人。
         # 明确要求显式表态，而不是静默地不设防启动。
         if args.allow_no_auth:
             _print_safe(
