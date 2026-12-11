@@ -68,7 +68,7 @@ def test_full_window_canvas_game_keeps_centered_menu_inside_viewport(full_output
         assert frame.locator('body').evaluate('()=>[document.querySelector("h1"),document.querySelector("#start")].every(node=>{const r=node.getBoundingClientRect();return r.left>=0&&r.top>=0&&r.right<=innerWidth+1&&r.bottom<=innerHeight+1;})')
         assert card.locator('.visual-page-viewport').bounding_box()['height']<=440
         frame.get_by_role('button',name='启动协议 [START]',exact=True).click()
-        handle=card.get_by_role('button',name='拖拽等比例调整页面大小',exact=True);handle.focus();page.keyboard.press('ArrowLeft')
+        handle=card.get_by_role('separator',name='拖拽等比例调整页面大小',exact=True);handle.focus();page.keyboard.press('ArrowLeft')
         assert frame.locator('body').evaluate('()=>window.runs===1')
         assert frame.get_by_role('button',name='已启动',exact=True).is_visible()
         browser.close()
@@ -93,12 +93,11 @@ def test_drag_scales_the_whole_page_remembers_each_card_and_can_restore_auto(ful
         frame.locator('body').evaluate('()=>window.keepState=123')
         original=first.locator('.visual-page-viewport').bounding_box()
         logical=frame.locator('html').evaluate('()=>[innerWidth,innerHeight]')
-        handle=first.get_by_role('button',name='拖拽等比例调整页面大小',exact=True)
+        handle=first.get_by_role('separator',name='拖拽等比例调整页面大小',exact=True)
         cardbox=first.bounding_box();handlebox=handle.bounding_box()
-        assert abs(handlebox['x']-cardbox['x']-cardbox['width'])<1
-        assert handlebox['width']==8 and handlebox['height']>handlebox['width']*2 and handle.locator('svg').count()==0
-        assert handle.locator('.visual-page-resize-grip').is_visible()
-        assert abs(handlebox['y']+handlebox['height']/2-cardbox['y']-cardbox['height']/2)<2
+        assert handlebox['x']<cardbox['x']+cardbox['width']<handlebox['x']+handlebox['width']
+        assert handlebox['height']>=cardbox['height']-24 and handle.locator('svg').count()==0
+        assert first.locator('.visual-page-resize-bar,.visual-page-resize-grip').count()==0
         def drag(dx,dy):
             box=handle.bounding_box();x=box['x']+box['width']/2;y=box['y']+box['height']/2
             if width==390:

@@ -108,7 +108,7 @@ def test_repeated_interactions_do_not_narrow_and_reset_recovers_canvas(full_outp
         assert frame.locator('body').evaluate('()=>window.executions===1&&window.clicks===30')
         card.get_by_role('button', name='关闭页面', exact=True).click()
         settle()
-        grip = card.get_by_role('button', name='拖拽等比例调整页面大小', exact=True)
+        grip = card.get_by_role('separator', name='拖拽等比例调整页面大小', exact=True)
         grip.focus()
         page.keyboard.press('ArrowLeft')
         settle()

@@ -19,7 +19,7 @@ def test_mobile_keyboard_animation_pan_close_and_pinch_keep_editor_attached(full
         page=context.new_page();page.set_viewport_size({'width':390,'height':844})
         page.goto(base+'/#/chat?conversation=global_memory');page.wait_for_function('!document.getElementById("btn-send").disabled')
         editor=page.get_by_role('textbox',name='消息',exact=True);editor.fill('键盘弹出前的草稿')
-        handle=page.get_by_role('button',name='调整输入框高度',exact=True)
+        handle=page.get_by_role('separator',name='调整输入框高度',exact=True)
         handle.focus();page.keyboard.press('ArrowUp');page.keyboard.press('ArrowUp')
         stored=editor.bounding_box()['height'];editor.focus()
         page.evaluate('window.originalEditor=document.getElementById("input")')

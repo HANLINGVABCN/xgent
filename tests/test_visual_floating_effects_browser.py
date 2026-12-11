@@ -70,7 +70,7 @@ def test_floating_particles_preserve_fitted_page_and_complete_bottom_controls(fu
         fits()
         card.get_by_role('button', name='关闭页面', exact=True).click()
         fits()
-        handle = card.get_by_role('button', name='拖拽等比例调整页面大小', exact=True)
+        handle = card.get_by_role('separator', name='拖拽等比例调整页面大小', exact=True)
         before = card.locator('.visual-page-viewport').bounding_box()
         handle.focus()
         page.keyboard.press('ArrowLeft')

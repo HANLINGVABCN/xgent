@@ -64,7 +64,7 @@ def test_wrapped_canvas_and_bottom_controls_fit_after_drag_expand_and_reload(ful
         assert frame.locator('#canvas').evaluate('node=>node===window.keptCanvas')
         card.get_by_role('button',name='关闭页面',exact=True).click();fits()
         before=card.locator('.visual-page-viewport').bounding_box()
-        card.get_by_role('button',name='拖拽等比例调整页面大小',exact=True).focus();page.keyboard.press('ArrowLeft');fits()
+        card.get_by_role('separator',name='拖拽等比例调整页面大小',exact=True).focus();page.keyboard.press('ArrowLeft');fits()
         after=card.locator('.visual-page-viewport').bounding_box()
         assert after['width']<before['width'] and abs(before['width']/before['height']-after['width']/after['height'])<.02
         card.get_by_role('button',name='恢复自动大小',exact=True).click();fits()

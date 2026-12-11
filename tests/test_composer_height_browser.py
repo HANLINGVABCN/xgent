@@ -11,20 +11,21 @@ def test_input_height_survives_typing_clearing_reload_and_small_viewport(full_ou
     with playwright.sync_playwright() as p:
         browser,context,base=browser_session(server,p);page=context.new_page();page.set_viewport_size({'width':width,'height':900})
         page.goto(base+'/#/chat?conversation=global_memory');page.wait_for_function('!document.getElementById("btn-send").disabled')
-        input=page.get_by_role('textbox',name='消息',exact=True);handle=page.get_by_role('button',name='调整输入框高度',exact=True)
+        input=page.get_by_role('textbox',name='消息',exact=True);handle=page.get_by_role('separator',name='调整输入框高度',exact=True)
         original=input.bounding_box()['height'];box=handle.bounding_box();x=box['x']+box['width']/2;y=box['y']+box['height']/2
         composer=page.locator('.composer-card').bounding_box()
-        assert box['x']<composer['x']<box['x']+box['width']
-        assert abs(box['y']-composer['y']-13)<1
-        assert box['width']==8 and handle.locator('svg').count()==0
-        assert handle.locator('.composer-resize-grip').is_visible()
+        assert box['y']<composer['y']<box['y']+box['height']
+        assert box['width']>composer['width']*.7 and box['x']>composer['x'] and box['x']+box['width']<composer['x']+composer['width']
+        assert handle.locator('svg').count()==0 and page.locator('.composer-resize-grip').count()==0
+        assert page.locator('.composer-row').evaluate('node=>{const css=getComputedStyle(node);return css.backgroundColor==="rgba(0, 0, 0, 0)"&&css.borderTopWidth==="0px";}')
         if width==390:
             client=context.new_cdp_session(page);client.send('Input.dispatchTouchEvent',{'type':'touchStart','touchPoints':[{'x':x,'y':y}]})
             client.send('Input.dispatchTouchEvent',{'type':'touchMove','touchPoints':[{'x':x,'y':y-100}]})
             client.send('Input.dispatchTouchEvent',{'type':'touchEnd','touchPoints':[]});client.detach()
         else:page.mouse.move(x,y);page.mouse.down();page.mouse.move(x,y-100,steps=8);page.mouse.up()
         height=input.bounding_box()['height'];assert abs(height-original-100)<2
-        assert abs(handle.bounding_box()['y']-page.locator('.composer-card').bounding_box()['y']-13)<1
+        moved=handle.bounding_box();moved_card=page.locator('.composer-card').bounding_box()
+        assert moved['y']<moved_card['y']<moved['y']+moved['height']
         assert page.evaluate('Number(localStorage.getItem("xgent-composer-height"))')==height
         input.fill('\n'.join('长输入内容 '+str(i) for i in range(80)));assert input.bounding_box()['height']==height
         input.fill('保留我的草稿');assert input.bounding_box()['height']==height
@@ -47,13 +48,18 @@ def test_input_height_survives_typing_clearing_reload_and_small_viewport(full_ou
         input.fill('压扁后仍能输入');assert input.bounding_box()['height']==28
         page.reload();page.wait_for_function('!document.getElementById("btn-send").disabled')
         assert input.bounding_box()['height']==28 and input.input_value()=='压扁后仍能输入'
-        card=page.locator('.composer-card').bounding_box()
-        for id in ('btn-composer-menu','btn-attach','btn-server-upload'):
+        card=page.locator('.composer-card').bounding_box();row=page.locator('.composer-row').bounding_box()
+        assert row['height']<=34
+        send_box=page.locator('#btn-send').bounding_box();attach_box=page.locator('#btn-attach').bounding_box()
+        assert abs(send_box['width']-attach_box['width'])<1 and abs(send_box['height']-attach_box['height'])<1
+        assert abs(page.locator('#btn-send svg').bounding_box()['width']-page.locator('#btn-attach svg').bounding_box()['width'])<1
+        for id in ('btn-composer-menu','btn-attach','btn-server-upload','btn-send'):
             button=page.locator('#'+id);box=button.bounding_box()
-            assert card['y']+card['height']-box['y']-box['height']<=5
+            assert card['y']+card['height']-box['y']-box['height']<=5.5
             assert button.locator('svg').bounding_box()['width']<=15
         assert page.locator('.composer-footnote').count()==0
-        assert abs(handle.bounding_box()['y']-card['y']-13)<1
+        final_handle=handle.bounding_box()
+        assert final_handle['y']<card['y']<final_handle['y']+final_handle['height']
         assert page.locator('#composer-model').evaluate('node=>{const css=getComputedStyle(node);return css.backgroundColor==="rgba(0, 0, 0, 0)"&&css.borderTopWidth==="0px";}')
         tool=page.locator('#btn-attach svg').bounding_box()
         thinking=page.locator('#composer-thinking .composer-choice-label').bounding_box()

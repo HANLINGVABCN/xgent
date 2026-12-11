@@ -69,7 +69,7 @@ def test_separate_art_and_controls_fit_stream_drag_expand_and_reload(full_output
         card.get_by_role('button', name='关闭页面', exact=True).click()
         fits()
         before = card.locator('.visual-page-viewport').bounding_box()
-        card.get_by_role('button', name='拖拽等比例调整页面大小', exact=True).focus()
+        card.get_by_role('separator', name='拖拽等比例调整页面大小', exact=True).focus()
         page.keyboard.press('ArrowLeft')
         fits()
         after = card.locator('.visual-page-viewport').bounding_box()

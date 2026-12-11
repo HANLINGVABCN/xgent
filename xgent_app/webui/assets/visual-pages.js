@@ -179,10 +179,8 @@ export function syncVisualPage(entry,descriptor,recordId,mount=entry.body){
   if(!skeleton.children.length)skeleton.innerHTML='<span></span><span></span><span></span>';
   const sourceView=document.createElement('pre');sourceView.className='visual-page-source';sourceView.dataset.enhanced='1';sourceView.hidden=true;const code=document.createElement('code'),sourceText=document.createTextNode('');code.append(sourceText);sourceView.append(code);
   let frame=document.createElement('iframe');frame.className='visual-page-frame';frame.setAttribute('sandbox','allow-scripts');frame.referrerPolicy='no-referrer';
-  const resize=document.createElement('button');resize.type='button';resize.className='visual-page-resize';resize.title='拖拽等比例调整大小，双击恢复自动大小';resize.setAttribute('aria-label','拖拽等比例调整页面大小');
-  const grip=document.createElement('span');grip.className='visual-page-resize-grip';grip.setAttribute('aria-hidden','true');resize.append(grip);
-  const resizeBar=document.createElement('div');resizeBar.className='visual-page-resize-bar';resizeBar.append(resize);
-  viewport.replaceChildren(frame,skeleton,sourceView);card.replaceChildren(bar,viewport,resizeBar);if(!pending)mount.replaceChildren(card);
+  const resize=document.createElement('div');resize.className='visual-page-resize';resize.setAttribute('role','separator');resize.setAttribute('aria-orientation','vertical');resize.tabIndex=0;resize.title='按住右侧边缘拖拽等比例调整大小，双击恢复自动大小';resize.setAttribute('aria-label','拖拽等比例调整页面大小');
+  viewport.replaceChildren(frame,skeleton,sourceView);card.replaceChildren(bar,viewport,resize);if(!pending)mount.replaceChildren(card);
   let controller,token='',revision=0,expanded=false,previousFocus,sourceMode=false;
   let current,owner=recordId,source=null,complete=false,draftReady=false,draftStarted=false,timer,blobUrl,destroyed=false,renderedSource=null,downloadKey;
   let sourcePaint=0,sourceScroll=0,sourceAtEnd=true,autoScrollTop=null,printedSource='',sentDraft=null,draftInFlight=false;
@@ -217,7 +215,7 @@ export function syncVisualPage(entry,descriptor,recordId,mount=entry.body){
   function applyLayout(){
     layoutQueued=false;if(destroyed||!card.isConnected||!card.getClientRects().length)return;
     const availableWidth=Math.max(1,host.clientWidth||mount.clientWidth||320);
-    const sideSpace=sourceMode||expanded?0:22;
+    const sideSpace=0;
     const readingHeight=area?.clientHeight||innerHeight;
     const maxHeight=Math.max(96,Math.min(440,readingHeight*.65));
     syncSizeKey();
@@ -262,7 +260,7 @@ export function syncVisualPage(entry,descriptor,recordId,mount=entry.body){
     }
     card.classList.toggle('visual-graphic',!!graphic);
     card.classList.toggle('visual-viewport-page',viewportPage);
-    resetSize.hidden=!manualSize;resizeBar.hidden=resize.hidden=sourceMode||expanded;
+    resetSize.hidden=!manualSize;resize.hidden=sourceMode||expanded;
     if(!expanded){
       const toolbarMinimum=82+(manualSize?31:0)+(retry.hidden?0:75);
       const cardWidth=sourceMode?Math.min(availableWidth,680):Math.min(availableWidth-sideSpace,Math.max(toolbarMinimum,displayWidth+2));
@@ -290,7 +288,7 @@ export function syncVisualPage(entry,descriptor,recordId,mount=entry.body){
   });
   resize.addEventListener('pointermove',event=>{
     if(!drag||event.pointerId!==drag.id)return;event.preventDefault();
-    const ratio=drag.width/drag.height,delta=((event.clientX-drag.x)+(event.clientY-drag.y)/ratio)/(1+1/(ratio*ratio));
+    const delta=event.clientX-drag.x;
     manualSize={width:Math.max(82,drag.width+delta),logicalWidth:drag.logicalWidth,logicalHeight:drag.logicalHeight};scheduleLayout();
   });
   resize.addEventListener('pointerup',finishResize);resize.addEventListener('pointercancel',finishResize);resize.addEventListener('lostpointercapture',finishResize);
@@ -322,7 +320,7 @@ export function syncVisualPage(entry,descriptor,recordId,mount=entry.body){
   function scheduleSource(){if(sourceMode&&!sourcePaint)sourcePaint=requestAnimationFrame(paintSource);}
   function setSourceMode(value){
     sourceMode=value;sourceView.hidden=!value;viewport.querySelectorAll('iframe').forEach(node=>node.hidden=value);card.classList.toggle('visual-source-mode',value);
-    resizeBar.hidden=resize.hidden=value||expanded;
+    resize.hidden=value||expanded;
     copy.hidden=download.hidden=!value;sourceToggle.title=value?'预览':'源码';sourceToggle.setAttribute('aria-label',sourceToggle.title);sourceToggle.setAttribute('aria-pressed',String(value));
     scheduleLayout();
     if(value){clearTimeout(timer);timer=null;cancelAnimationFrame(sourcePaint);sourcePaint=0;paintSource();}
@@ -330,7 +328,7 @@ export function syncVisualPage(entry,descriptor,recordId,mount=entry.body){
   }
   function setExpanded(value){
     expanded=value;card.classList.toggle('visual-page-expanded',value);card.setAttribute('role',value?'dialog':'region');
-    resizeBar.hidden=resize.hidden=value||sourceMode;
+    resize.hidden=value||sourceMode;
     card.setAttribute('aria-modal',String(value));expand.innerHTML=value?collapseIcon:expandIcon;expand.title=value?'关闭页面':'展开页面';expand.setAttribute('aria-label',expand.title);expand.setAttribute('aria-expanded',String(value));
     if(value){previousFocus=document.activeElement;expand.focus({preventScroll:true});}
     else{previousFocus?.focus({preventScroll:true});if(requested(owner,current.index||0)){const url=new URL(location.href),params=new URLSearchParams(url.hash.split('?')[1]||'');params.delete('visual_full');url.hash='/chat?'+params;history.replaceState(null,'',url);}}
