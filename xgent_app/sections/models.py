@@ -14,6 +14,11 @@ from xgent_app.media_inputs import MediaInputError, native_binary_kind, redact_m
 from xgent_app.media_response import separate as separate_media, reply as provider_reply
 from xgent_app.thinking_display import capture_stream, capture_complete, observe as observe_thinking
 from xgent_app import tool_calls as native_tools
+from xgent_app.prompt_cache import (
+    apply_claude_prompt_cache,
+    is_prompt_cache_rejection,
+    strip_claude_prompt_cache,
+)
 import copy
 
 class ModelClient:
@@ -86,12 +91,19 @@ class ModelClient:
             raise AttachmentContextError('压缩恢复流未收到完整结束标记，原文归档保留，可手动重试。')
 
     @staticmethod
-    def _validate_conversation_request(body: Dict[str, Any], history: list) -> None:
+    def _validate_conversation_request(
+        body: Dict[str, Any],
+        history: list,
+        *,
+        prepare_body: Optional[Callable[[Dict[str, Any]], Any]] = None,
+    ) -> None:
         native_tools.apply_request(body, history, {
             'openai': ModelClient._to_openai_content, 'openai_compatible': ModelClient._to_openai_content,
             'gemini': ModelClient._to_gemini_parts, 'vertex': ModelClient._to_gemini_parts,
             'claude': ModelClient._to_claude_content,
         })
+        if prepare_body is not None:
+            prepare_body(body)
         try:
             validate_request_body(body, history)
         except AttachmentContextError as exc:
@@ -503,6 +515,34 @@ class ModelClient:
     # 提供商拒绝过思考参数的 (provider_key, model) 组合。降级重试成功后记进来，
     # 后续同组合直接跳过，不再每轮白试一次。
     _thinking_unsupported: set = set()
+    # 提供商拒绝过 Claude 显式 Prompt Caching (cache_control) 的 (provider_key, model) 组合。
+    _prompt_cache_unsupported: set = set()
+
+    @staticmethod
+    def _should_apply_claude_prompt_cache(prov_name: str, model: str) -> bool:
+        if not normalize_bool(UserDataManager.get('claude_prompt_caching', True), True):
+            return False
+        if prov_name and ModelClient._thinking_reject_key(prov_name, model) in ModelClient._prompt_cache_unsupported:
+            return False
+        return True
+
+    @staticmethod
+    def _strip_claude_prompt_cache(
+        body: Dict[str, Any],
+        cache_state: Dict[str, Any],
+        prov_name: str,
+        model: str,
+    ) -> bool:
+        if not strip_claude_prompt_cache(body, cache_state):
+            return False
+        if prov_name:
+            ModelClient._prompt_cache_unsupported.add(
+                ModelClient._thinking_reject_key(prov_name, model)
+            )
+        logger.info(
+            f"Provider {prov_name or '?'} / {model} 不支持 Claude Prompt Caching，已降级重试并记住该组合"
+        )
+        return True
 
     @staticmethod
     def _thinking_reject_key(prov_name: str, model: str) -> str:
@@ -1274,7 +1314,15 @@ class ModelClient:
                     budget = thinking_params["thinking"]["budget_tokens"]
                     thinking_params["max_tokens"] = max(max_tokens, budget + CLAUDE_THINKING_ANSWER_HEADROOM)
                 ModelClient._merge_thinking_params(body, thinking_params)
-                ModelClient._validate_conversation_request(body, history)
+                cache_state: Dict[str, Any] = {}
+
+                def _prepare_claude_body(req_body: Dict[str, Any]) -> None:
+                    if ModelClient._should_apply_claude_prompt_cache(prov_name, model):
+                        cache_state.update(apply_claude_prompt_cache(req_body))
+
+                ModelClient._validate_conversation_request(
+                    body, history, prepare_body=_prepare_claude_body
+                )
                 write_model_trace("model_request", {
                     "trace_id": trace_id,
                     "provider_format": "claude",
@@ -1282,24 +1330,31 @@ class ModelClient:
                     "stream": False,
                     "request_body": body,
                 })
-                await ModelClient._before_request(history)
-                resp = await client.post(
-                    url,
-                    json=body,
-                    headers=headers,
-                    timeout=ModelClient._build_stream_timeout(),
-                )
-                if resp.status_code != 200 and ModelClient._is_thinking_rejection(resp.text or ''):
-                    if ModelClient._strip_thinking_params(body, thinking_params, prov_name, model):
+                resp = None
+                for attempt in range(3):
+                    await ModelClient._before_request(history)
+                    resp = await client.post(
+                        url,
+                        json=body,
+                        headers=headers,
+                        timeout=ModelClient._build_stream_timeout(),
+                    )
+                    if resp.status_code == 200 or attempt >= 2:
+                        break
+                    raw_err = resp.text or ''
+                    if (
+                        ModelClient._is_thinking_rejection(raw_err)
+                        and ModelClient._strip_thinking_params(body, thinking_params, prov_name, model)
+                    ):
                         if max_tokens is not None:
                             body["max_tokens"] = max_tokens
-                        await ModelClient._before_request(history)
-                        resp = await client.post(
-                            url,
-                            json=body,
-                            headers=headers,
-                            timeout=ModelClient._build_stream_timeout(),
-                        )
+                        continue
+                    if (
+                        is_prompt_cache_rejection(raw_err, cache_state)
+                        and ModelClient._strip_claude_prompt_cache(body, cache_state, prov_name, model)
+                    ):
+                        continue
+                    break
 
                 if resp.status_code != 200:
                     error_text = redact_sensitive_text(resp.text or '')
@@ -1384,7 +1439,7 @@ class ModelClient:
                 models = await ModelClient._fetch_gemini_models(selected_key, base_url)
                 return models, None
             if api_format == 'claude':
-                return await ModelClient._fetch_claude_models(), None
+                return await ModelClient._fetch_claude_models(selected_key, base_url), None
             if api_format == 'openai_compatible':
                 return await ModelClient._fetch_openai_compatible_models(selected_key, base_url)
 
@@ -1508,18 +1563,97 @@ class ModelClient:
 
         return sorted(set(models))
 
+    _CLAUDE_FALLBACK_MODELS = (
+        'claude-opus-4-5',
+        'claude-sonnet-4-5',
+        'claude-haiku-4-5',
+        'claude-sonnet-4-20250514',
+        'claude-opus-4-20250514',
+        'claude-3-7-sonnet-20250219',
+        'claude-3-5-sonnet-20241022',
+        'claude-3-5-haiku-20241022',
+    )
+
     @staticmethod
-    async def _fetch_claude_models() -> list:
-        """返回 Claude 常用模型列表（Anthropic 不提供 list API）"""
-        return [
-            'claude-sonnet-4-20250514',
-            'claude-opus-4-20250514',
-            'claude-3-7-sonnet-20250219',
-            'claude-3-5-sonnet-20241022',
-            'claude-3-5-haiku-20241022',
-            'claude-3-opus-20240229',
-            'claude-3-haiku-20240307',
-        ]
+    async def _fetch_claude_models(api_key: str = "", base_url: str = "") -> list:
+        """优先调用 Anthropic /models 分页接口动态拉取模型，不兼容网关自动回退常用列表。"""
+        fallback = list(ModelClient._CLAUDE_FALLBACK_MODELS)
+        clean_url = (base_url or "").rstrip('/')
+        if not api_key or not clean_url:
+            return fallback
+
+        if 'api.anthropic.com' in clean_url and not clean_url.endswith('/v1'):
+            clean_url = f"{clean_url}/v1"
+        url = f"{clean_url}/models"
+        headers = {
+            **PROVIDER_HTTP_HEADERS,
+            "x-api-key": api_key,
+            "anthropic-version": "2023-06-01",
+            "accept": "application/json",
+        }
+        models: List[str] = []
+        raw_items: List[Any] = []
+        after_id: Optional[str] = None
+        seen_cursors: set = set()
+
+        try:
+            async with ModelClient._http_client_context() as client:
+                for _ in range(10):
+                    params: Dict[str, Any] = {"limit": 1000}
+                    if after_id:
+                        params["after_id"] = after_id
+                    resp = await client.get(
+                        url,
+                        headers=headers,
+                        params=params,
+                        timeout=MODEL_LIST_TIMEOUT_SECONDS,
+                    )
+                    if resp.status_code == 401:
+                        body_text = resp.text or ''
+                        lowered = body_text.lower()
+                        if 'authentication_error' in lowered or 'invalid x-api-key' in lowered:
+                            raise RuntimeError(
+                                f"Claude 鉴权失败（HTTP 401）：{redact_sensitive_text(body_text)[:600]}"
+                            )
+                        logger.debug(f"Claude /models returned 401 without auth error marker, falling back: {url}")
+                        return fallback
+                    if resp.status_code != 200:
+                        logger.debug(f"Claude /models returned HTTP {resp.status_code}, falling back to default list")
+                        return fallback
+
+                    data = resp.json()
+                    items = data.get('data', []) if isinstance(data, dict) else []
+                    if not isinstance(items, list):
+                        return fallback
+                    for item in items:
+                        if isinstance(item, dict):
+                            raw_items.append(item)
+                            model_id = str(item.get('id') or '').strip()
+                        elif isinstance(item, str):
+                            model_id = item.strip()
+                        else:
+                            continue
+                        low = model_id.lower()
+                        if model_id and 'embedding' not in low and 'rerank' not in low:
+                            models.append(model_id)
+
+                    has_more = bool(data.get('has_more')) if isinstance(data, dict) else False
+                    next_cursor = str(data.get('last_id') or '').strip() if isinstance(data, dict) else ''
+                    if not has_more or not next_cursor or next_cursor in seen_cursors:
+                        break
+                    seen_cursors.add(next_cursor)
+                    after_id = next_cursor
+        except RuntimeError:
+            raise
+        except Exception as exc:
+            logger.debug(f"Claude /models probe failed, falling back to default list: {exc}")
+            return fallback
+
+        if not models:
+            return fallback
+        if raw_items:
+            await ModelClient._remember_model_limits(base_url, raw_items)
+        return list(dict.fromkeys(models))
 
     @staticmethod
     @capture_stream
@@ -1864,7 +1998,15 @@ class ModelClient:
             budget = thinking_params["thinking"]["budget_tokens"]
             thinking_params["max_tokens"] = max(max_tokens, budget + CLAUDE_THINKING_ANSWER_HEADROOM)
         ModelClient._merge_thinking_params(body, thinking_params)
-        ModelClient._validate_conversation_request(body, history)
+        cache_state: Dict[str, Any] = {}
+
+        def _prepare_claude_body(req_body: Dict[str, Any]) -> None:
+            if ModelClient._should_apply_claude_prompt_cache(prov_name, model):
+                cache_state.update(apply_claude_prompt_cache(req_body))
+
+        ModelClient._validate_conversation_request(
+            body, history, prepare_body=_prepare_claude_body
+        )
         write_model_trace("model_request", {
             "trace_id": trace_id,
             "provider_format": "claude",
@@ -1878,8 +2020,8 @@ class ModelClient:
         last_response = None
         try:
             async with ModelClient._http_client_context() as client:
-              # 最多两轮：第一轮带思考参数，被拒时去掉参数重开一次流。
-              for attempt in range(2):
+              # 最多三轮：思考参数与 Prompt Caching 各自独立降级，互不干扰。
+              for attempt in range(3):
                 async with client.stream(
                     'POST',
                     url,
@@ -1891,12 +2033,18 @@ class ModelClient:
                         error_body = await resp.aread()
                         error_text = redact_sensitive_text(error_body.decode(errors='replace'))
                         if (
-                            attempt == 0
+                            attempt < 2
                             and ModelClient._is_thinking_rejection(error_text)
                             and ModelClient._strip_thinking_params(body, thinking_params, prov_name, model)
                         ):
                             if max_tokens is not None:
                                 body["max_tokens"] = max_tokens
+                            continue
+                        if (
+                            attempt < 2
+                            and is_prompt_cache_rejection(error_text, cache_state)
+                            and ModelClient._strip_claude_prompt_cache(body, cache_state, prov_name, model)
+                        ):
                             continue
                         write_model_trace("model_error", {
                             "trace_id": trace_id,

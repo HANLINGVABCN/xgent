@@ -1,0 +1,29 @@
+services:
+  xgent:
+    build:
+      context: .
+      args:
+        # 需要 Telegram 端 HTML/SVG 无头截图预览时改为 1（会增加 Chromium 镜像体积）
+        INSTALL_PLAYWRIGHT_BROWSER: "0"
+    container_name: xgent
+    restart: unless-stopped
+    # 默认仅映射宿主机 127.0.0.1，公网访问请前置 HTTPS 反向代理或通过 SSH 隧道转发
+    ports:
+      - "127.0.0.1:${XGENT_WEB_PORT:-8790}:${XGENT_WEB_PORT:-8790}"
+    environment:
+      # 首次启动时若数据库尚无 Web 密码，将自动设置此密码并启用 Web 服务；
+      # 已设置密码后的重启不会覆盖用户在网页中修改的密码。
+      XGENT_WEB_PASSWORD: ${XGENT_WEB_PASSWORD:-}
+      XGENT_WEB_PORT: ${XGENT_WEB_PORT:-8790}
+      XGENT_WEB_HOST: "0.0.0.0"
+      # 可选：启用 Telegram Bot 时填写
+      BOT_TOKEN: ${BOT_TOKEN:-}
+      AUTHORIZED_USER_ID: ${AUTHORIZED_USER_ID:-0}
+      # 可选：联网搜索 Tavily Key 与定时任务时区
+      TAVILY_API_KEY: ${TAVILY_API_KEY:-}
+      TRIGGER_TIMEZONE: ${TRIGGER_TIMEZONE:-Asia/Shanghai}
+    volumes:
+      - xgent_data:/data
+
+volumes:
+  xgent_data:

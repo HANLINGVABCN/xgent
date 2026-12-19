@@ -866,10 +866,13 @@ def extract_token_usage(raw_usage: Any) -> Optional[Dict[str, int]]:
         cached_tokens = _int_or_none(_nested_value_from_obj(raw_usage, ['input_token_details', 'cached_tokens']))
     if cached_tokens is None:
         cached_tokens = _int_or_none(_value_from_obj(raw_usage, 'cached_tokens'))
+    anthropic_cache_read = _int_or_none(_value_from_obj(raw_usage, 'cache_read_input_tokens'))
     if cached_tokens is None:
-        cached_tokens = _int_or_none(_value_from_obj(raw_usage, 'cache_read_input_tokens'))
+        cached_tokens = anthropic_cache_read
     if cached_tokens is None:
         cached_tokens = _int_or_none(_value_from_obj(raw_usage, 'cachedContentTokenCount'))
+
+    cache_creation_tokens = _int_or_none(_value_from_obj(raw_usage, 'cache_creation_input_tokens'))
 
     total_tokens = _int_or_none(_value_from_obj(raw_usage, 'total_tokens'))
     if total_tokens is None:
@@ -894,11 +897,18 @@ def extract_token_usage(raw_usage: Any) -> Optional[Dict[str, int]]:
         usage['reasoning_tokens'] = reasoning_tokens
     if cached_tokens is not None:
         usage['cached_tokens'] = cached_tokens
+    if cache_creation_tokens is not None:
+        usage['cache_creation_tokens'] = cache_creation_tokens
     if total_tokens is not None:
         usage['total_tokens'] = total_tokens
 
     if 'total_tokens' not in usage and input_tokens is not None and output_tokens is not None:
-        usage['total_tokens'] = input_tokens + output_tokens
+        if cache_creation_tokens is not None or anthropic_cache_read is not None:
+            usage['total_tokens'] = (
+                input_tokens + (cache_creation_tokens or 0) + (anthropic_cache_read or 0) + output_tokens
+            )
+        else:
+            usage['total_tokens'] = input_tokens + output_tokens
 
     return usage or None
 
@@ -909,12 +919,44 @@ def record_token_usage(usage_sink: Optional[List[Dict[str, int]]], raw_usage: An
     usage = extract_token_usage(raw_usage)
     if not usage:
         return
+    explicit_total = (
+        _int_or_none(_value_from_obj(raw_usage, 'total_tokens')) is not None
+        or _int_or_none(_value_from_obj(raw_usage, 'totalTokenCount')) is not None
+    )
     usage['raw_usage'] = trace_json_safe(raw_usage)
 
     if usage_sink:
         current = usage_sink[0]
+        prev_raw = current.get('raw_usage') if isinstance(current.get('raw_usage'), dict) else {}
+        was_anthropic_cache = (
+            'cache_creation_tokens' in current
+            or 'cache_creation_input_tokens' in prev_raw
+            or 'cache_read_input_tokens' in prev_raw
+        )
         for key, value in usage.items():
             current[key] = value
+        if (
+            not explicit_total
+            and ('input_tokens' in usage or 'output_tokens' in usage)
+            and isinstance(current.get('input_tokens'), int)
+            and isinstance(current.get('output_tokens'), int)
+        ):
+            cur_raw = current.get('raw_usage') if isinstance(current.get('raw_usage'), dict) else {}
+            is_anthropic_cache = (
+                was_anthropic_cache
+                or 'cache_creation_tokens' in current
+                or 'cache_creation_input_tokens' in cur_raw
+                or 'cache_read_input_tokens' in cur_raw
+            )
+            if is_anthropic_cache:
+                current['total_tokens'] = (
+                    current['input_tokens']
+                    + int(current.get('cache_creation_tokens') or 0)
+                    + int(current.get('cached_tokens') or 0)
+                    + current['output_tokens']
+                )
+            else:
+                current['total_tokens'] = current['input_tokens'] + current['output_tokens']
     else:
         usage_sink.append(usage)
 
@@ -1341,7 +1383,7 @@ def get_thinking_level_label(level: Optional[str] = None) -> str:
 # 时按钮降级成普通链接，用外部浏览器打开 127.0.0.1。
 # ---------------------------------------------------------------------------
 
-DEFAULT_WEB_HOST = "127.0.0.1"
+DEFAULT_WEB_HOST = (os.getenv("XGENT_WEB_HOST") or "127.0.0.1").strip() or "127.0.0.1"
 DEFAULT_WEB_PORT = 8790
 MIN_WEB_PORT = 1024
 MAX_WEB_PORT = 65535

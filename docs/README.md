@@ -39,6 +39,7 @@
 | [访问安全与登录设备](web-access-security.md) | IP 记录、失败等待、封禁解除、黑白名单和设备踢下线 |
 | [两步验证与恢复](web-two-factor.md) | TOTP、恢复码、Telegram 免密入口和跨重启登录 |
 | [数据管理与迁移](data-management.md) | 数据目录、备份范围、定时导出、分组恢复和回退 |
+| [Docker 部署](docker.md) | 非 root 容器镜像、单卷持久化、环境变量引导与健康检查 |
 | [Telegram 备份](bot-backups.md) | Bot 原生导入导出、压缩格式及凭据保留 |
 | [文件与任务来源](workbench-sources.md) | 来源定位、文件读取范围、任务筛选和管理接口 |
 

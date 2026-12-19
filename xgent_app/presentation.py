@@ -175,12 +175,16 @@ def usage_details(reply):
         f"轮次：R{reply.get('round', '?')}",
         f"输入 Token：{_number(usage.get('input_tokens'))}",
         f"缓存 Token：{_number(usage.get('cached_tokens'))}（已包含在输入量中）",
+    ]
+    if usage.get('cache_creation_tokens') is not None and usage.get('cache_creation_tokens') > 0:
+        rows.append(f"缓存写入 Token：{_number(usage.get('cache_creation_tokens'))}")
+    rows.extend([
         f"输出 Token：{_number(output)}", f"思考 Token：{_number(usage.get('reasoning_tokens'))}",
         f"可见输出 Token：{_number(usage.get('visible_output_tokens'))}",
         f"总 Token：{_number(usage.get('total_tokens'))}",
         f"平均响应速率：{rate}（输出量 / 本轮响应耗时）",
         '首字延迟：未采集', f"本轮响应耗时：{elapsed:.3f} 秒" if elapsed is not None else '本轮响应耗时：未采集',
-    ]
+    ])
     return '\n'.join(rows)
 
 

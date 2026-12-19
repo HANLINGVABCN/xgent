@@ -2411,11 +2411,56 @@ async def _process_conversation_inner(update: Update, context: ContextTypes.DEFA
                                       if isinstance(content, list) else str(content) + '\n\n' + notice)
                     return out
 
+                from xgent_app.parallel_tools import (
+                    DEFAULT_MAX_PARALLEL_READ_TOOLS,
+                    execute_read_only_wave,
+                    plan_parallel_read_waves,
+                    select_runnable_wave_items,
+                )
+                parallel_read_enabled = normalize_bool(
+                    UserDataManager.get('parallel_read_tools', True), True
+                )
+                parallel_waves = (
+                    plan_parallel_read_waves(protocol_blocks)
+                    if parallel_read_enabled
+                    else {}
+                )
+                prefetched_operations: Dict[int, Any] = {}
+
                 for protocol_index, block in enumerate(protocol_blocks):
                     await finish_native_operation()
                     if is_stop_requested():
                         round_state.should_continue = False
                         break
+                    if protocol_index in parallel_waves:
+                        wave_items = select_runnable_wave_items(
+                            parallel_waves[protocol_index],
+                            executed_keys=(
+                                native_session.executed
+                                if native_session is not None
+                                else None
+                            ),
+                        )
+                        if wave_items:
+                            prefetched_operations.update(
+                                await execute_read_only_wave(
+                                    wave_items,
+                                    lambda blk: dispatch_standard_protocol(
+                                        blk,
+                                        executor=AgentExecutor,
+                                        provider_api_format=provider_api_format,
+                                        stop_event_factory=get_or_create_stop_event,
+                                        logger=logger,
+                                        search_api_key=BotConfig.TAVILY_API_KEY,
+                                    ),
+                                    max_concurrency=DEFAULT_MAX_PARALLEL_READ_TOOLS,
+                                    stop_event=get_or_create_stop_event(),
+                                    stop_checker=is_stop_requested,
+                                )
+                            )
+                            if is_stop_requested():
+                                round_state.should_continue = False
+                                break
                     if native_session is not None and not native_session.claim(block):
                         continue
                     active_tool_result.set(ToolResultScope() if retain_tools or (native_session and native_session.mode == 'toolcall') else None)
@@ -2466,14 +2511,17 @@ async def _process_conversation_inner(update: Update, context: ContextTypes.DEFA
 
                     if block_type == 'run':
                         await context.bot.start_command_display(update.effective_chat.id, build_stop_keyboard())
-                    standard_operation = await dispatch_standard_protocol(
-                        block,
-                        executor=AgentExecutor,
-                        provider_api_format=provider_api_format,
-                        stop_event_factory=get_or_create_stop_event,
-                        logger=logger,
-                        search_api_key=BotConfig.TAVILY_API_KEY,
-                    )
+                    if protocol_index in prefetched_operations:
+                        standard_operation = prefetched_operations.pop(protocol_index)
+                    else:
+                        standard_operation = await dispatch_standard_protocol(
+                            block,
+                            executor=AgentExecutor,
+                            provider_api_format=provider_api_format,
+                            stop_event_factory=get_or_create_stop_event,
+                            logger=logger,
+                            search_api_key=BotConfig.TAVILY_API_KEY,
+                        )
                     if standard_operation is not None:
                         if not standard_operation.get('success'):
                             round_state.over_blocked = True

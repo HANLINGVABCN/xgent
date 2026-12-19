@@ -48,7 +48,7 @@ ssh -N -L 8790:127.0.0.1:8790 user@server
 
 将 `user@server` 换成服务器账号与地址，然后在本机浏览器打开同一个地址。需要公网入口时，自行配置 HTTPS 反向代理，并在「设置 → Web 与安全」填写公开地址；Telegram Web App 按钮需要 HTTPS。
 
-安装与维护命令见 [操作参考](docs/usage-reference.md#安装与维护)。
+安装与维护命令见 [操作参考](docs/usage-reference.md#安装与维护)；容器化部署见 [Docker 部署](docs/docker.md)。
 
 ## 开始使用
 

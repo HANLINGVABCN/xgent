@@ -2384,8 +2384,9 @@ def web_service_reachable(port: Optional[int] = None) -> bool:
         return is_web_chat_running()
     if port is None:
         port = normalize_web_port(UserDataManager.get('web_port', DEFAULT_WEB_PORT))
+    probe_host = "127.0.0.1" if DEFAULT_WEB_HOST in {"0.0.0.0", "::"} else DEFAULT_WEB_HOST
     try:
-        with socket.create_connection((DEFAULT_WEB_HOST, int(port)), timeout=0.3):
+        with socket.create_connection((probe_host, int(port)), timeout=0.3):
             return True
     except OSError:
         return False
