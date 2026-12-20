@@ -107,3 +107,161 @@ export const heading = (title, description, actions = []) => el('div', {class: '
 export const card = (title, ...children) => el('section', {class: 'wb-card'}, el('h3', {}, title), children);
 export const toolbar = (...children) => el('div', {class: 'wb-toolbar'}, children);
 export const actions = (...children) => el('div', {class: 'wb-actions'}, children);
+
+export function enableHorizontalScroll(scroller, {drag = true, wheel = true} = {}) {
+  if (!scroller || scroller._hscrollInstalled) return scroller;
+  scroller._hscrollInstalled = true;
+  if (wheel) {
+    scroller.addEventListener('wheel', event => {
+      if (event.ctrlKey) return;
+      const max = scroller.scrollWidth - scroller.clientWidth;
+      if (max <= 1) return;
+      const delta = Math.abs(event.deltaY) >= Math.abs(event.deltaX) ? event.deltaY : 0;
+      if (!delta) return;
+      const atLeft = scroller.scrollLeft <= 1;
+      const atRight = scroller.scrollLeft >= max - 1;
+      if ((delta < 0 && atLeft) || (delta > 0 && atRight)) return;
+      event.preventDefault();
+      scroller.scrollLeft += delta;
+    }, {passive: false});
+  }
+  if (drag) {
+    let suppressClickUntil = 0;
+    scroller.addEventListener('pointerdown', event => {
+      if (event.pointerType !== 'mouse' || event.button !== 0) return;
+      if (scroller.scrollWidth <= scroller.clientWidth + 1) return;
+      if (event.target.closest('input,select,textarea')) return;
+      const pointerId = event.pointerId;
+      const startX = event.clientX;
+      const startLeft = scroller.scrollLeft;
+      let dragged = false;
+      const onMove = moveEvent => {
+        if (moveEvent.pointerId !== pointerId) return;
+        const dx = moveEvent.clientX - startX;
+        if (!dragged && Math.abs(dx) > 5) {
+          dragged = true;
+          scroller.classList.add('is-dragging');
+        }
+        if (dragged) {
+          scroller.scrollLeft = startLeft - dx;
+        }
+      };
+      const onEnd = endEvent => {
+        if (endEvent && endEvent.pointerId !== pointerId) return;
+        window.removeEventListener('pointermove', onMove);
+        window.removeEventListener('pointerup', onEnd);
+        window.removeEventListener('pointercancel', onEnd);
+        if (dragged) suppressClickUntil = Date.now() + 260;
+        scroller.classList.remove('is-dragging');
+      };
+      window.addEventListener('pointermove', onMove);
+      window.addEventListener('pointerup', onEnd);
+      window.addEventListener('pointercancel', onEnd);
+    });
+    scroller.addEventListener('click', event => {
+      if (Date.now() < suppressClickUntil) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+      }
+    }, true);
+  }
+  if (scroller.getAttribute('role') === 'tablist') {
+    scroller.addEventListener('keydown', event => {
+      if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+      const tabs = [...scroller.querySelectorAll('[role=tab]:not(:disabled):not([hidden])')];
+      const current = tabs.indexOf(document.activeElement);
+      if (current < 0 || !tabs.length) return;
+      event.preventDefault();
+      const next = event.key === 'Home' ? 0 : event.key === 'End' ? tabs.length - 1
+        : (current + (event.key === 'ArrowLeft' ? -1 : 1) + tabs.length) % tabs.length;
+      tabs[next].focus();
+      const box = scroller.getBoundingClientRect(), item = tabs[next].getBoundingClientRect();
+      if (item.left < box.left + 24) scroller.scrollLeft -= (box.left + 24 - item.left);
+      else if (item.right > box.right - 24) scroller.scrollLeft += (item.right - (box.right - 24));
+    });
+  }
+  return scroller;
+}
+
+export function horizontalScroller(scroller, {
+  className = '',
+  activeSelector = '.active,[aria-selected="true"],[aria-checked="true"]',
+  stepRatio = 0.65,
+  label = '',
+} = {}) {
+  enableHorizontalScroll(scroller);
+  const reducedMotion = () => matchMedia('(prefers-reduced-motion:reduce)').matches || document.body.classList.contains('wb-reduce-motion');
+  const scrollByStep = dir => {
+    const step = Math.max(140, Math.round(scroller.clientWidth * stepRatio));
+    const target = Math.max(0, Math.min(scroller.scrollWidth - scroller.clientWidth, scroller.scrollLeft + dir * step));
+    if (typeof scroller.scrollTo === 'function') {
+      scroller.scrollTo({left: target, behavior: reducedMotion() ? 'auto' : 'smooth'});
+    } else {
+      scroller.scrollLeft = target;
+    }
+  };
+  const prefix = label ? label + '：' : '';
+  const prev = el('button', {
+    type: 'button',
+    class: 'v3-hscroll-btn is-prev',
+    'aria-label': prefix + '向左滚动',
+    title: '向左滚动',
+    hidden: true,
+    onclick: () => scrollByStep(-1),
+  }, icon('M15 18l-6-6 6-6'));
+  const next = el('button', {
+    type: 'button',
+    class: 'v3-hscroll-btn is-next',
+    'aria-label': prefix + '向右滚动',
+    title: '向右滚动',
+    hidden: true,
+    onclick: () => scrollByStep(1),
+  }, icon('M9 6l6 6-6 6'));
+  const wrap = el('div', {class: ('v3-hscroll-wrap ' + className).trim()}, prev, scroller, next);
+
+  let raf = 0;
+  function update() {
+    raf = 0;
+    const max = Math.max(0, scroller.scrollWidth - scroller.clientWidth);
+    const overflowing = max > 2;
+    const canLeft = overflowing && scroller.scrollLeft > 2;
+    const canRight = overflowing && scroller.scrollLeft < max - 2;
+    wrap.dataset.overflowing = overflowing ? '1' : '0';
+    wrap.dataset.canScrollLeft = canLeft ? '1' : '0';
+    wrap.dataset.canScrollRight = canRight ? '1' : '0';
+    prev.hidden = !canLeft;
+    next.hidden = !canRight;
+  }
+  function scheduleUpdate() {
+    if (!raf) raf = requestAnimationFrame(update);
+  }
+  function revealActive() {
+    const active = scroller.querySelector(activeSelector);
+    if (!active || scroller.scrollWidth <= scroller.clientWidth + 2) return;
+    const box = scroller.getBoundingClientRect();
+    const item = active.getBoundingClientRect();
+    if (!box.width || !item.width) return;
+    const pad = 34;
+    if (item.left < box.left + pad) {
+      scroller.scrollLeft = Math.max(0, scroller.scrollLeft - (box.left + pad - item.left));
+    } else if (item.right > box.right - pad) {
+      scroller.scrollLeft = Math.min(scroller.scrollWidth - scroller.clientWidth, scroller.scrollLeft + (item.right - (box.right - pad)));
+    }
+  }
+  wrap.syncScroll = (reveal = false) => {
+    if (reveal) revealActive();
+    update();
+  };
+  scroller.addEventListener('scroll', scheduleUpdate, {passive: true});
+  if (window.ResizeObserver) {
+    const ro = new ResizeObserver(scheduleUpdate);
+    ro.observe(wrap);
+    ro.observe(scroller);
+  }
+  if (window.MutationObserver) {
+    new MutationObserver(scheduleUpdate).observe(scroller, {childList: true, subtree: false});
+  }
+  window.addEventListener('resize', scheduleUpdate, {passive: true});
+  requestAnimationFrame(() => wrap.syncScroll(true));
+  return wrap;
+}

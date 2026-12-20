@@ -299,3 +299,134 @@ def test_browser_prompts_and_tools_tabs_render_and_interact(browser_context, wor
 
     assert not errors, errors
     page.close()
+
+
+def test_browser_narrow_settings_horizontal_scroll_and_ux(browser_context, workspace_url):
+    """Verify horizontal scrolling of settings sub-tabs, narrow nav bar, and auto-retry UX."""
+    base = workspace_url["url"]
+    page = browser_context.new_page()
+    errors = []
+    page.on("pageerror", lambda exc: errors.append(str(exc)))
+
+    # 1. Narrow desktop viewport (780x720): left rail stays vertical, 8 sub-tabs overflow & scroll smoothly
+    page.set_viewport_size({"width": 780, "height": 720})
+    page.goto(base + "/#/models")
+    page.locator("#wb-page .v3-subtabs").wait_for()
+    page.wait_for_timeout(120)
+
+    metrics = page.evaluate("""() => {
+      const wrap = document.querySelector('.v3-subtabs-wrap');
+      const scroller = document.querySelector('.v3-subtabs');
+      const navScroll = document.querySelector('.wb-settings-nav-scroll');
+      const nextBtn = wrap.querySelector('.v3-hscroll-btn.is-next');
+      const prevBtn = wrap.querySelector('.v3-hscroll-btn.is-prev');
+      return {
+        overflowing: scroller.scrollWidth > scroller.clientWidth,
+        scrollLeft: scroller.scrollLeft,
+        nextVisible: !nextBtn.hidden,
+        prevVisible: !prevBtn.hidden,
+        navDirection: getComputedStyle(navScroll).flexDirection,
+      };
+    }""")
+    assert metrics["overflowing"], metrics
+    assert metrics["nextVisible"] is True and metrics["prevVisible"] is False, metrics
+    assert metrics["navDirection"] == "column", metrics
+
+    # Click right arrow button -> scrolls right & reveals left arrow button
+    page.locator(".v3-subtabs-wrap .v3-hscroll-btn.is-next").click()
+    page.wait_for_timeout(320)
+    after_btn = page.evaluate("""() => {
+      const wrap = document.querySelector('.v3-subtabs-wrap');
+      const scroller = document.querySelector('.v3-subtabs');
+      return {
+        scrollLeft: scroller.scrollLeft,
+        prevVisible: !wrap.querySelector('.v3-hscroll-btn.is-prev').hidden,
+      };
+    }""")
+    assert after_btn["scrollLeft"] > 0, after_btn
+    assert after_btn["prevVisible"] is True, after_btn
+
+    # Scroll left then right using vertical mouse wheel over .v3-subtabs
+    box = page.locator(".v3-subtabs").bounding_box()
+    assert box is not None
+    cx, cy = box["x"] + box["width"] / 2, box["y"] + box["height"] / 2
+    page.mouse.move(cx, cy)
+    page.mouse.wheel(0, -180)
+    page.wait_for_timeout(120)
+    after_wheel_left = page.evaluate("document.querySelector('.v3-subtabs').scrollLeft")
+    assert after_wheel_left < after_btn["scrollLeft"], (after_btn, after_wheel_left)
+
+    page.mouse.wheel(0, 400)
+    page.wait_for_timeout(120)
+    after_wheel_right = page.evaluate("document.querySelector('.v3-subtabs').scrollLeft")
+    assert after_wheel_right > after_wheel_left, (after_wheel_left, after_wheel_right)
+
+    # Verify mouse drag-to-scroll also slides the strip without triggering unintended tab click
+    page.mouse.move(cx, cy)
+    page.mouse.down()
+    page.mouse.move(cx + 120, cy, steps=6)
+    page.mouse.up()
+    page.wait_for_timeout(120)
+    after_drag = page.evaluate("document.querySelector('.v3-subtabs').scrollLeft")
+    assert after_drag < after_wheel_right, (after_wheel_right, after_drag)
+
+    # Scroll back right via wheel and click rightmost tab (共享记忆)
+    page.mouse.move(cx, cy)
+    page.mouse.wheel(0, 600)
+    page.wait_for_timeout(120)
+    page.get_by_role("tab", name="共享记忆", exact=True).click()
+    page.locator(".wb-memories-page").wait_for()
+
+    # 2. Switch to 对话与重试 & verify auto-retry toggle dynamically mutes dependent rows & save clears dirty
+    page.get_by_role("tab", name="对话与重试", exact=True).click()
+    toggle = page.locator('#settings-content input[name="auto_retry_enabled"]')
+    toggle.wait_for()
+    was_checked = toggle.is_checked()
+    if was_checked:
+        toggle.click()
+    assert page.locator('#settings-content input[name="auto_retry_keywords"]').evaluate(
+        "n => n.closest('.v3-row').classList.contains('is-muted')"
+    )
+    toggle.click()
+    assert not page.locator('#settings-content input[name="auto_retry_keywords"]').evaluate(
+        "n => n.closest('.v3-row').classList.contains('is-muted')"
+    )
+    if not was_checked:
+        toggle.click()
+    page.get_by_role("button", name="保存设置", exact=True).click()
+    page.locator("#settings-content .wb-success").wait_for()
+
+    # 3. Mobile viewport (390x760): category bar turns horizontal with arrows & quick search stays usable
+    page.set_viewport_size({"width": 390, "height": 760})
+    page.wait_for_timeout(150)
+    mobile_metrics = page.evaluate("""() => {
+      const navScroll = document.querySelector('.wb-settings-nav-scroll');
+      const nav = document.querySelector('.wb-settings-nav');
+      const search = document.querySelector('.wb-nav-filter-input');
+      return {
+        navDirection: getComputedStyle(nav).flexDirection,
+        navOverflowing: nav.scrollWidth > nav.clientWidth,
+        searchVisible: search.getBoundingClientRect().height > 0,
+        nextVisible: !navScroll.querySelector('.v3-hscroll-btn.is-next').hidden,
+      };
+    }""")
+    assert mobile_metrics["navDirection"] == "row", mobile_metrics
+    assert mobile_metrics["navOverflowing"] is True, mobile_metrics
+    assert mobile_metrics["searchVisible"] is True, mobile_metrics
+    assert mobile_metrics["nextVisible"] is True, mobile_metrics
+
+    # Use quick search on mobile to jump to 提示词管理 & verify sub-tab scrolls into view
+    page.locator(".wb-nav-filter-input").fill("提示词")
+    page.locator(".wb-nav-hit").first.click()
+    page.locator(".v3-prompt-layout").wait_for()
+    page.wait_for_timeout(120)
+    active_visible = page.evaluate("""() => {
+      const scroller = document.querySelector('.v3-subtabs');
+      const active = scroller.querySelector('.v3-subtab.active');
+      const s = scroller.getBoundingClientRect(), a = active.getBoundingClientRect();
+      return a.left >= s.left - 2 && a.right <= s.right + 2;
+    }""")
+    assert active_visible is True
+
+    assert not errors, errors
+    page.close()

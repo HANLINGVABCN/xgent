@@ -1,4 +1,4 @@
-import {el,icon} from './ui.js';
+import {el,icon,horizontalScroller} from './ui.js';
 import {renderBrandLogo} from './branding.js';
 
 /*
@@ -179,13 +179,23 @@ export function settingsNavigation({onSelect, onBack}) {
     )
   );
 
+  const navScroll = horizontalScroller(nav, {
+    className: 'wb-settings-nav-scroll',
+    activeSelector: '.wb-nav-item.active',
+    label: '设置分类',
+  });
+  function syncNavVisibility(hidden) {
+    navScroll.hidden = hidden;
+    nav.hidden = hidden;
+    if (!hidden) requestAnimationFrame(() => navScroll.syncScroll(true));
+  }
   function applyFilter() {
     const q = filterInput.value.trim().toLowerCase();
     filterClear.hidden = !q;
     if (!q) {
       quickHits.hidden = true;
       quickHits.replaceChildren();
-      nav.hidden = false;
+      syncNavVisibility(false);
       return;
     }
     const matches = [];
@@ -212,7 +222,7 @@ export function settingsNavigation({onSelect, onBack}) {
       }
     }
     quickHits.hidden = false;
-    nav.hidden = true;
+    syncNavVisibility(true);
   }
 
   filterInput.addEventListener('input', applyFilter);
@@ -234,5 +244,5 @@ export function settingsNavigation({onSelect, onBack}) {
     items[index].scrollIntoView({block: 'nearest', inline: 'nearest'});
   });
 
-  return el('aside', {class: 'wb-settings-side'}, railHead, nav);
+  return el('aside', {class: 'wb-settings-side'}, railHead, navScroll);
 }

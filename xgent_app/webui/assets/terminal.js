@@ -1,6 +1,7 @@
 import './appearance.js';
 import {initializeTheme,acceptTheme} from './theme.js';
 import {preventAutofill} from './input-policy.js';
+import {enableHorizontalScroll} from './ui.js';
 
 var tg = window.Telegram && window.Telegram.WebApp ? window.Telegram.WebApp : null;
 if (tg) { try { tg.ready(); tg.expand(); } catch (e) {} }
@@ -424,6 +425,8 @@ window.addEventListener('message',function(e){
   acceptTheme(e.data);
 });
 initializeTheme({telegram:tg});
+enableHorizontalScroll($('keybar'));
+enableHorizontalScroll($('sessionTabs'));
 
 new ResizeObserver(()=>{if(fit&&term){try{fit.fit();}catch{}}}).observe($('term-wrap'));
 window.visualViewport?.addEventListener('resize',()=>{if(fit&&term){try{fit.fit();}catch{}}});

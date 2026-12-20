@@ -35,7 +35,9 @@
 }
 .brand-upload-row .wb-btn { height:32px; min-height:32px; }
 
-.brand-avatar-strip { display:flex; gap:7px; min-width:0; padding:2px 2px 4px; overflow-x:auto; scroll-snap-type:x proximity; overscroll-behavior-x:contain; }
+.brand-avatar-scroll { min-width:0; width:100%; }
+.brand-avatar-strip { display:flex; flex:1; gap:7px; min-width:0; padding:2px 2px 4px; overflow-x:auto; overflow-y:hidden; scrollbar-width:none; scroll-snap-type:x proximity; overscroll-behavior-x:contain; -webkit-overflow-scrolling:touch; }
+.brand-avatar-strip::-webkit-scrollbar { display:none; }
 .brand-avatar-option { position:relative; flex:0 0 56px; min-width:0; scroll-snap-align:start; }
 .brand-preset {
   display:flex; flex-direction:column; align-items:center; justify-content:center; gap:4px;

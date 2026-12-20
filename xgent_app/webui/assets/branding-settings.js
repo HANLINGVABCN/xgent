@@ -1,4 +1,5 @@
 import {el,button,field,message} from './components.js';
+import {horizontalScroller} from './ui.js';
 import {brandingPresets,defaultBranding,maxImageBytes,brandingSource,renderBrandLogo,sourceKind,previewBranding,saveBranding,deleteBrandingAvatar} from './branding.js';
 
 export function brandingCard({card,actions,state,dirtyForm}) {
@@ -8,6 +9,7 @@ export function brandingCard({card,actions,state,dirtyForm}) {
   const name=field('系统名称','brand_name',draft.name,'text');
   const nameInput=name.querySelector('input');nameInput.maxLength=80;nameInput.required=true;
   const list=el('div',{class:'brand-avatar-strip',role:'radiogroup','aria-label':'头像列表'});
+  const listWrap=horizontalScroller(list,{className:'brand-avatar-scroll',activeSelector:'[aria-checked="true"]',label:'头像列表'});
   const preview=el('span',{class:'brand-editor-preview','aria-hidden':'true'});
   const avatarName=field('头像名称','avatar_name','','text');
   const avatarInput=avatarName.querySelector('input');avatarInput.maxLength=40;avatarInput.placeholder='输入头像名称';
@@ -42,6 +44,7 @@ export function brandingCard({card,actions,state,dirtyForm}) {
     for(const item of draft.avatars)choice(item.id,item.name,{...defaultBranding,mode:item.mode,source:item.source},
       ()=>select({mode:item.mode,source:'',avatar_id:item.id}),item.name,true);
     list.scrollLeft=left;
+    requestAnimationFrame(()=>listWrap.syncScroll(false));
   }
   function setCodeMode(){code.readOnly=draft.mode==='preset';}
   function reflect(){setCodeMode();sourceKind(brandingSource(draft));renderBrandLogo(preview,draft);previewBranding(draft);drawStrip();}
@@ -118,7 +121,7 @@ export function brandingCard({card,actions,state,dirtyForm}) {
     el('div',{class:'wb-card-head'},
       el('div',{},el('h3',{},'品牌与头像'),el('p',{class:'wb-card-sub'},'自定义系统名称与头像，所有网页设备实时同步。'))),
     identityRow,
-    list,
+    listWrap,
     codeDetails,
     feedback,
     el('div',{class:'wb-card-footer brand-footer-row'},el('p',{class:'wb-note'},'支持 8 MB 内图片或 65,536 字符 SVG／HTML 代码。'),actions(save))

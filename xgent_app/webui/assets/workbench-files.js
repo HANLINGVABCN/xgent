@@ -1,6 +1,6 @@
 /* File and attachment views. Paging, versions and downloads use the existing API. */
 import {$,el,button,fmt,stamp,bytes,message,empty,field,select,check,table,formData,api,wb,download,query,tag,copyText,requestId,safeLocalUrl,inlineState} from './components.js';
-import {heading,card,toolbar,actions} from './ui.js';
+import {heading,card,toolbar,actions,enableHorizontalScroll} from './ui.js';
 export function createViews(context) {
 const {state,pageCache,filter,render,selectFilter,searchFilter,sourceLink,filePagination,outputViewer,showError,detail,closeDetail,confirmAction,dialog,closeDialog,submit,dirtyForm,errorOr,refreshBootstrap,chatControls,localFilters,managementModule,taskSourceSearch}=context;
 async function filePage(read){
@@ -8,7 +8,7 @@ async function filePage(read){
   const data=await read('artifacts'+query({kind,source_conversation_id:source,q:filter('q'),media_type:filter('media_type'),availability:filter('availability'),execution_status:filter('execution_status'),start_date:filter('start_date'),end_date:filter('end_date'),sort:filter('sort')||'newest',offset:filter('offset')||0}));
   const page=el('div',{class:'wb-file-page'},heading('文件与输出','按来源对话查找附件、生成文件和完整命令日志。'));
   const change=()=>{filter('offset',0);render();};
-  const tabs=el('div',{class:'wb-tabs',role:'tablist','aria-label':'文件来源'},[['files','附件与生成文件'],['outputs','命令输出']].map(([value,label])=>el('button',{type:'button',role:'tab','aria-selected':kind===value,class:kind===value?'active':'',onclick:()=>{filter('kind',value);filter('media_type','');filter('execution_status','');change();}},label)));
+  const tabs=enableHorizontalScroll(el('div',{class:'wb-tabs',role:'tablist','aria-label':'文件来源'},[['files','附件与生成文件'],['outputs','命令输出']].map(([value,label])=>el('button',{type:'button',role:'tab','aria-selected':kind===value,class:kind===value?'active':'',onclick:()=>{filter('kind',value);filter('media_type','');filter('execution_status','');change();}},label))));
   const origin=selectFilter('source',[{value:'all',label:'全部来源对话'},{value:'current',label:'当前对话'},...(data.sources||[]).map(c=>({value:c.id,label:c.name+(c.archived?'（已归档）':'')}))],source,change);origin.setAttribute('aria-label','文件来源对话');
   const sourceSearch=button('',taskSourceSearch);sourceSearch.classList.add('wb-source-search');sourceSearch.setAttribute('aria-label','搜索对话');sourceSearch.title='搜索对话名称或历史内容';sourceSearch.innerHTML='<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-search"/></svg>';
   const origins=el('div',{class:'wb-source-picker'},origin,sourceSearch);

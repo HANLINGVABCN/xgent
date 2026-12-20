@@ -25,7 +25,7 @@ function sheetSection(title,subtitle,...children){
     el('div',{class:'v3-sheet'},...children));
 }
 
-export async function settingsView({logout,boot,state,render,dialog,closeDialog,submit,dirtyForm,confirmAction,refreshBootstrap,setTheme,filter,card,actions,read,localFilters,detail,closeDetail,toolbar,managementModule}) {
+export async function settingsView({logout,boot,state,render,dialog,closeDialog,submit,dirtyForm,confirmAction,refreshBootstrap,chatControls,setTheme,filter,card,actions,read,localFilters,detail,closeDetail,toolbar,managementModule}) {
   const settings=boot.settings;
   const tab=state.tab||filter('section')||'theme';
   const page=el('div',{class:'v3-panel','data-v3-tab':tab});
@@ -161,11 +161,26 @@ export async function settingsView({logout,boot,state,render,dialog,closeDialog,
     );
     const responseSelect=form.querySelector('select[name="response_mode"]');
     if(responseSelect){responseSelect.dataset.savedMode=responseSelect.value;responseSelect.setAttribute('aria-label','回复方式');}
+    if(tab==='conversation'){
+      const retryToggle=form.querySelector('input[name="auto_retry_enabled"]');
+      const dependentRows=['auto_retry_max_attempts','auto_retry_keywords']
+        .map(k=>form.querySelector(`[name="${k}"]`)?.closest('.v3-row'))
+        .filter(Boolean);
+      const syncRetryRows=()=>{
+        const enabled=retryToggle?retryToggle.checked:true;
+        dependentRows.forEach(row=>row.classList.toggle('is-muted',!enabled));
+      };
+      retryToggle?.addEventListener('change',syncRetryRows);
+      syncRetryRows();
+    }
+    form.addEventListener('input',()=>feedback.replaceChildren());
+    form.addEventListener('change',()=>feedback.replaceChildren());
     dirtyForm(form);
     form.onsubmit=e=>{e.preventDefault();submit(form,async d=>{
       const saved=await wb('settings',{data:{items:fields.map(([key,,type])=>({key,value:type==='number'?Number(d[key]):d[key]}))}});
       if(state.boot&&saved?.values)state.boot={...state.boot,settings:saved};
       if(responseSelect&&saved?.values?.response_mode){responseSelect.value=saved.values.response_mode;responseSelect.dataset.savedMode=responseSelect.value;}
+      chatControls?.();
       feedback.replaceChildren(message('设置已保存','success'));
     });};
     page.append(form);
@@ -202,7 +217,7 @@ export async function settingsView({logout,boot,state,render,dialog,closeDialog,
         el('div',{class:'v3-row-ctl is-toggle'},check('启用网页终端','terminal_enabled',values.terminal_enabled))),
       el('div',{class:'v3-row'},
         el('div',{class:'v3-row-info'},el('span',{class:'v3-row-title'},'监听端口'),el('p',{class:'v3-row-desc'},'仅监听 127.0.0.1，修改端口后当前连接会断开。')),
-        el('div',{class:'v3-row-ctl is-num'},field('监听端口','web_port',values.web_port||8790,'number'))),
+        el('div',{class:'v3-row-ctl is-num'},(()=>{const ctl=field('监听端口','web_port',values.web_port||8790,'number');const inp=ctl.querySelector('input');if(inp){inp.min='1';inp.max='65535';inp.step='1';}return ctl;})())),
       el('div',{class:'v3-row'},
         el('div',{class:'v3-row-info'},el('span',{class:'v3-row-title'},'公开 HTTPS 地址'),el('p',{class:'v3-row-desc'},'用于 Telegram 网页入口；留空使用本地地址。')),
         el('div',{class:'v3-row-ctl is-wide'},field('公开 HTTPS 地址','web_public_url',values.web_public_url||'','url'))),

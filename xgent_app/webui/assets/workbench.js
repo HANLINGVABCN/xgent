@@ -3,7 +3,7 @@ import {updateComposerControls} from './composer-controls.js';
 import {PageCache} from './page-cache.js';
 import {openGlobalSearch} from './global-search.js';
 import {$,el,button,fmt,stamp,bytes,message,empty,field,select,check,table,formData,api,wb,download,query,tag,copyText,requestId,safeLocalUrl,inlineState} from './components.js';
-import {heading,card,toolbar,actions,icon as sharedIcon,readPreference,writePreference} from './ui.js';
+import {heading,card,toolbar,actions,icon as sharedIcon,readPreference,writePreference,horizontalScroller} from './ui.js';
 import {setThemeMode} from './theme.js';
 import {appPages as pages,settingsCategories,categoryById,resolveSettingsTarget,getTabMeta,panelNames,settingsNavigation} from './navigation.js';
 const state={routed:false,authEpoch:0,route:'chat',boot:null,request:null,detailRequest:null,filters:{},scroll:{},dirty:false,authenticated:false,dialogReturn:null};
@@ -69,6 +69,10 @@ function markRouteActive(){
   const {cat,tab}=getTabMeta(state.category,state.tab);
   const crumb=$('wb-page-section');
   if(crumb)crumb.textContent=`${cat.label} / ${tab.label}`;
+  requestAnimationFrame(()=>{
+    document.querySelector('#settings-navigation .v3-hscroll-wrap')?.syncScroll?.(true);
+    root.querySelector('.v3-subtabs-wrap')?.syncScroll?.(true);
+  });
 }
 function filter(name,value){
   const route=state.route;state.filters[route]??={};
@@ -161,11 +165,12 @@ function buildCategoryShell(content){
       },item.label);
     })
   );
+  const subtabsBar=horizontalScroller(subtabs,{className:'v3-subtabs-wrap',activeSelector:'.v3-subtab.active',label:cat.label+'子分类'});
   const head=el('header',{class:'v3-cat-header'},
     el('div',{class:'v3-cat-title-row'},
       el('div',{},el('h1',{},cat.label),el('p',{},cat.desc))
     ),
-    subtabs
+    subtabsBar
   );
   const wrap=el('div',{class:'v3-settings-stage','data-category':cat.id,'data-subtab':tab.id},head,el('div',{class:'v3-stage-body'},content));
   return wrap;
@@ -404,7 +409,7 @@ async function settingsPage(read){
   const cached=state.boot&&Date.now()-state.bootUpdatedAt<60000;
   const [{settingsView},boot]=await Promise.all([managementModule('settings'),cached?Promise.resolve(read.cached('bootstrap',state.boot)):read('bootstrap')]);
   state.boot=boot;if(!cached)state.bootUpdatedAt=Date.now();
-  return settingsView({logout,boot,health:{},state,render,dialog,closeDialog,submit,dirtyForm,confirmAction,refreshBootstrap,setTheme,filter,heading,card,actions,read,localFilters,detail,closeDetail,toolbar,managementModule,sideNav:null});
+  return settingsView({logout,boot,health:{},state,render,dialog,closeDialog,submit,dirtyForm,confirmAction,refreshBootstrap,chatControls,setTheme,filter,heading,card,actions,read,localFilters,detail,closeDetail,toolbar,managementModule,sideNav:null});
 }
 function setTheme(value){pageCache.invalidate(['settings']);setThemeMode(value);}
 document.body.classList.toggle('wb-reduce-motion',readPreference('xgent-reduce-motion')==='1');
