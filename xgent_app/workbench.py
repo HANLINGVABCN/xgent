@@ -118,7 +118,7 @@ class Workbench:
                 raise WorkbenchError('更新接口不存在',404)
             except ValueError as exc:raise WorkbenchError(str(exc),409) from exc
         version_operation = resource in {'artifacts/versions', 'artifacts/version_preview', 'artifacts/version_download', 'artifacts/restore_version'}
-        navigation = resource in {'conversations', 'global-search'} or resource.startswith(('conversations/', 'conversation-groups','data/')) or resource in {'tasks','tasks/cancel','skills','memories','mcp'} or resource.startswith(('skills/','memories/','mcp/'))
+        navigation = resource in {'conversations', 'global-search'} or resource.startswith(('conversations/', 'conversation-groups','data/')) or resource in {'tasks','tasks/cancel','skills','memories','mcp','prompts','tools'} or resource.startswith(('skills/','memories/','mcp/','prompts/','tools/'))
         cid = None if navigation else data.get('conversation_id')
         conversation_export = resource == 'conversations/export'
         if conversation_export:
@@ -136,7 +136,7 @@ class Workbench:
             with interaction('web', 'management'):
                 # A tab's explicit target is independent of the shared default.
                 # Scope generation, callback ownership and mutation guards remain.
-                async with conversation_operation(cid, allow_archived=conversation_export or method=='GET' and (version_operation or resource in {'history','search','artifacts/preview','artifacts/cover','visual','visual/source','command-output'}), fresh=True, selector='shared'):
+                async with conversation_operation(cid, allow_archived=conversation_export or method=='GET' and (version_operation or resource in {'history','search','artifacts/preview','artifacts/cover','visual','visual/source','command-output','conversation-usage'}), fresh=True, selector='shared'):
                     return await self._handle_scoped(method, resource, data)
         except ConversationError as exc:
             raise WorkbenchError(str(exc), exc.status) from exc
@@ -341,9 +341,9 @@ class Workbench:
                     return await global_search(await (await self.db())._get_conn(), data)
                 except SearchError as exc:
                     raise WorkbenchError(str(exc)) from exc
-            operations = {'conversations': self.conversations, 'conversations/delete_info': self.conversation_delete_info, 'conversations/search': self.search_conversations, 'bootstrap': self.bootstrap, 'history': self.history, 'search': self.search,
+            operations = {'conversations': self.conversations, 'conversations/delete_info': self.conversation_delete_info, 'conversations/search': self.search_conversations, 'conversation-usage': self.conversation_usage, 'bootstrap': self.bootstrap, 'history': self.history, 'search': self.search,
                           'tasks': self.tasks, 'artifacts': self.artifacts, 'providers': self.providers,
-                          'mcp': self.mcp_servers,
+                          'mcp': self.mcp_servers, 'prompts': self.prompts, 'tools': self.tools_catalog,
                           'skills': self.skills, 'memories': self.memories, 'usage': self.usage, 'usage/records': self.usage_records,
                           'artifacts/preview': self.artifact_preview, 'artifacts/cover': self.artifact_cover, 'settings/blacklist': self.blacklist, 'settings': self.read_settings}
         else:
@@ -356,6 +356,9 @@ class Workbench:
                           'mcp/toggle': self.toggle_mcp, 'mcp/test': self.test_mcp_server,
                           'mcp/refresh': self.refresh_mcp, 'mcp/import': self.import_mcp_servers,
                           'mcp/export': self.export_mcp_servers,
+                          'prompts/save': self.save_prompt, 'prompts/reset': self.reset_prompt,
+                          'prompts/reload': self.reload_prompts,
+                          'tools/search-key': self.save_search_key, 'tools/search-test': self.test_search_key,
                           'skills/state': self.skill_state, 'settings': self.settings,
                           'settings/blacklist': self.save_blacklist, 'password': self.password, 'memory/clear': self.clear_memory, 'settings/web': self.web_settings}
         operation = operations.get(resource)
@@ -1482,3 +1485,369 @@ class Workbench:
             {'count': len(exported['mcpServers']), 'include_secrets': include_secrets},
         )
         return exported
+
+    # --- 提示词文件管理 ---
+    _PROMPT_ORDER = (
+        'assistant_prompt',
+        'global_prompt_addon',
+        'agent_toolcall_addon',
+        'agent_prompt_addon',
+        'agent_disabled_addon',
+        'compression_prompt',
+        'idle_message_prompt',
+        'unauthorized_reply_messages',
+    )
+    _PROMPT_META = {
+        'assistant_prompt': ('core', '对话基础身份与核心规则，每次请求最先注入。'),
+        'global_prompt_addon': ('core', '紧接在助手提示词之后，约束多端呈现、页面代码块与上下文事实原则。'),
+        'agent_toolcall_addon': ('core', 'Agent 开启且工具调用方式为 Tool call 时注入的执行与授权规范。'),
+        'agent_prompt_addon': ('core', 'Agent 开启且工具调用方式为正则围栏时注入的旧协议规则。'),
+        'agent_disabled_addon': ('core', 'Agent 关闭时注入的能力边界说明。'),
+        'compression_prompt': ('core', '执行 /compress 上下文压缩时发给模型的归档摘要指令。'),
+        'idle_message_prompt': ('extras', '长时间无交互时生成空闲提醒所用的模板。'),
+        'unauthorized_reply_messages': ('extras', '拦截未授权 Telegram 访问时随机返回的语录（使用独立一行 --- 分隔）。'),
+    }
+    _REQUIRED_PROMPTS = {'agent_toolcall_addon', 'compression_prompt'}
+    _RUNTIME_SYNCED_PROMPTS = {'assistant_prompt', 'global_prompt_addon'}
+
+    def _prompt_default(self, key: str):
+        if key == 'global_prompt_addon':
+            from .prompt_defaults import DEFAULT_GLOBAL_PROMPT
+            return DEFAULT_GLOBAL_PROMPT
+        if key == 'agent_toolcall_addon':
+            from .prompt_defaults import DEFAULT_TOOLCALL_PROMPT
+            return DEFAULT_TOOLCALL_PROMPT
+        if key == 'compression_prompt':
+            from .compression import DEFAULT_COMPRESSION_PROMPT
+            return DEFAULT_COMPRESSION_PROMPT + '\n'
+        return None
+
+    def _prompt_item(self, key: str) -> dict:
+        manager = self.ns['PromptFileManager']
+        if key in self._RUNTIME_SYNCED_PROMPTS:
+            content = str(self.ns['get_runtime_prompt'](key) or '')
+        else:
+            content = str(manager.get(key) or '')
+        group, desc = self._PROMPT_META.get(key, ('extras', ''))
+        default_content = self._prompt_default(key)
+        has_default = default_content is not None
+        is_default = (
+            content.replace('\r\n', '\n') == default_content.replace('\r\n', '\n')
+            if has_default else None
+        )
+        filename = str(manager.FILES.get(key, '')).replace('\\', '/')
+        return {
+            'key': key,
+            'label': manager.get_label(key),
+            'filename': filename,
+            'path': manager.get_path(key),
+            'group': group,
+            'description': desc,
+            'content': content,
+            'chars': len(content),
+            'lines': content.count('\n') + (1 if content else 0),
+            'required': key in self._REQUIRED_PROMPTS,
+            'has_default': has_default,
+            'is_default': is_default,
+            'revision': hashlib.sha256(content.encode('utf-8')).hexdigest(),
+        }
+
+    def _prompts_preview(self) -> dict:
+        builder = self.ns.get('build_conversation_system_prompt')
+        udm = self.ns['UserDataManager']
+        agent_on = ''
+        agent_on_error = ''
+        agent_off = ''
+        agent_off_error = ''
+        if callable(builder):
+            try:
+                agent_on = str(builder(True) or '')
+            except Exception as exc:
+                agent_on_error = str(exc)
+            try:
+                agent_off = str(builder(False) or '')
+            except Exception as exc:
+                agent_off_error = str(exc)
+        return {
+            'agent_on': agent_on,
+            'agent_on_error': agent_on_error,
+            'agent_off': agent_off,
+            'agent_off_error': agent_off_error,
+            'current_agent_mode': bool(udm.get('agent_mode', False)),
+            'current_call_mode': str(udm.get('agent_call_mode', 'fence') or 'fence'),
+        }
+
+    async def prompts(self, data):
+        manager = self.ns['PromptFileManager']
+        ordered = [k for k in self._PROMPT_ORDER if k in manager.FILES]
+        for key in manager.FILES:
+            if key not in ordered:
+                ordered.append(key)
+        items = [self._prompt_item(key) for key in ordered]
+        return {'items': items, 'preview': self._prompts_preview()}
+
+    async def _write_prompt_content(self, key: str, content: str):
+        if key in self._RUNTIME_SYNCED_PROMPTS:
+            await self.ns['save_runtime_prompt'](key, content)
+        else:
+            await asyncio.to_thread(self.ns['PromptFileManager'].set, key, content)
+
+    async def save_prompt(self, data):
+        manager = self.ns['PromptFileManager']
+        key = str(data.get('key') or '').strip()
+        if key not in manager.FILES:
+            raise WorkbenchError('未知提示词项', 404)
+        content = data.get('content')
+        if not isinstance(content, str):
+            raise WorkbenchError('提示词内容必须是文本', 400)
+        if len(content) > 200_000:
+            raise WorkbenchError('提示词内容过长（最多 200,000 字符）', 400)
+        if key in self._REQUIRED_PROMPTS and not content.strip():
+            raise WorkbenchError(f'{manager.get_label(key)}不能为空；如需还原请使用“恢复原版默认”。', 400)
+        async with self._settings_lock:
+            current = self._prompt_item(key)
+            if data.get('revision') and data.get('revision') != current['revision']:
+                raise WorkbenchError('该提示词文件已在其他位置修改，请重新加载后再保存', 409)
+            await self._write_prompt_content(key, content)
+            updated = self._prompt_item(key)
+        await self.ns['GlobalRecorder'].record_system_op(
+            f'修改提示词: {manager.get_label(key)}',
+            {'key': key, 'chars': updated['chars']},
+        )
+        return {'ok': True, 'item': updated, 'preview': self._prompts_preview()}
+
+    async def reset_prompt(self, data):
+        manager = self.ns['PromptFileManager']
+        key = str(data.get('key') or '').strip()
+        if key not in manager.FILES:
+            raise WorkbenchError('未知提示词项', 404)
+        if data.get('confirm') is not True:
+            raise WorkbenchError('恢复默认提示词需要确认', 400)
+        default_content = self._prompt_default(key)
+        if default_content is None:
+            raise WorkbenchError('该提示词没有内置原版模板，请直接编辑内容。', 400)
+        async with self._settings_lock:
+            await self._write_prompt_content(key, default_content)
+            updated = self._prompt_item(key)
+        await self.ns['GlobalRecorder'].record_system_op(
+            f'恢复默认提示词: {manager.get_label(key)}',
+            {'key': key, 'chars': updated['chars']},
+        )
+        return {'ok': True, 'item': updated, 'preview': self._prompts_preview()}
+
+    async def reload_prompts(self, data):
+        manager = self.ns['PromptFileManager']
+        async with self._settings_lock:
+            await asyncio.to_thread(manager.reload_all)
+            for key in self._RUNTIME_SYNCED_PROMPTS:
+                if key in manager.FILES:
+                    await self.ns['reload_runtime_prompt'](key)
+        await self.ns['GlobalRecorder'].record_system_op('从磁盘重载全部提示词')
+        return {'ok': True, **await self.prompts({})}
+
+    # --- 工具清单与联网搜索密钥 ---
+    _TOOL_CATEGORIES = {
+        'run': '终端与命令',
+        'shell': '终端与命令',
+        'stdin': '终端与命令',
+        'shellkill': '终端与命令',
+        'read': '文件与代码',
+        'grep': '文件与代码',
+        'intel': '文件与代码',
+        'file': '文件与代码',
+        'file_base64': '文件与代码',
+        'edit': '文件与代码',
+        'search': '联网与搜索',
+        'fetch': '联网与搜索',
+        'sendfile': '交付与交互',
+        'media': '交付与交互',
+        'ask': '交付与交互',
+        'over': '交付与交互',
+    }
+
+    def _search_status(self) -> dict:
+        key = str(getattr(self.ns['BotConfig'], 'TAVILY_API_KEY', '') or '').strip()
+        return {
+            'provider': 'Tavily',
+            'configured': bool(key),
+            'masked_key': self.ns['mask_search_api_key'](key),
+        }
+
+    async def tools_catalog(self, data):
+        from .tool_calls import TOOLS
+        from .presentation import LABELS
+        from .web_display import PROTOCOL_NAMES
+
+        builtin = []
+        for name, spec in TOOLS.items():
+            kind = spec['kind']
+            icon, label = LABELS.get(kind, ('✅', '任务收尾') if kind == 'over' else ('🔧', name))
+            params = spec.get('parameters') or {}
+            builtin.append({
+                'name': name,
+                'kind': kind,
+                'protocol': PROTOCOL_NAMES.get(kind, f'{kind}-x'),
+                'icon': icon,
+                'label': label,
+                'category': self._TOOL_CATEGORIES.get(kind, '其他'),
+                'description': spec.get('description', ''),
+                'parameters': params,
+                'required': list(params.get('required') or []),
+            })
+
+        mcp_tools = []
+        mcp_summary = {'servers': 0, 'enabled_servers': 0, 'total_tools': 0, 'enabled_tools': 0}
+        try:
+            mcp_status = await self._mcp_manager().list_status(db=await self.db())
+            servers = mcp_status.get('items') or []
+            mcp_summary['servers'] = len(servers)
+            for srv in servers:
+                srv_enabled = bool(srv.get('enabled'))
+                if srv_enabled:
+                    mcp_summary['enabled_servers'] += 1
+                for tool in srv.get('tools') or []:
+                    mcp_summary['total_tools'] += 1
+                    tool_active = srv_enabled and bool(tool.get('enabled', True))
+                    if tool_active:
+                        mcp_summary['enabled_tools'] += 1
+                    mcp_tools.append({
+                        'server': srv.get('name', ''),
+                        'server_enabled': srv_enabled,
+                        'server_status': srv.get('status', 'idle'),
+                        'name': tool.get('name', ''),
+                        'wire_name': tool.get('wire_name') or tool.get('name', ''),
+                        'description': tool.get('description', ''),
+                        'parameters': tool.get('input_schema') or {},
+                        'enabled': bool(tool.get('enabled', True)),
+                        'active': tool_active,
+                    })
+        except Exception:
+            pass
+
+        udm = self.ns['UserDataManager']
+        media_provider = self.ns['get_model_target_provider_name']('media')
+        media_model_name = self.ns['get_model_target_name']('media')
+        return {
+            'builtin': builtin,
+            'mcp_tools': mcp_tools,
+            'mcp_summary': mcp_summary,
+            'search': self._search_status(),
+            'agent_mode': bool(udm.get('agent_mode', False)),
+            'agent_call_mode': str(udm.get('agent_call_mode', 'fence') or 'fence'),
+            'media_model': {
+                'provider': media_provider or '',
+                'model': media_model_name or '',
+                'configured': bool(media_provider and media_model_name),
+            },
+        }
+
+    async def save_search_key(self, data):
+        action = str(data.get('action') or 'set').strip().lower()
+        async with self._settings_lock:
+            if action == 'clear':
+                if data.get('confirm') is not True:
+                    raise WorkbenchError('清除搜索 API Key 需要确认', 400)
+                await asyncio.to_thread(self.ns['clear_search_api_key'])
+                await self.ns['GlobalRecorder'].record_system_op('清除搜索 API Key')
+            else:
+                api_key = str(data.get('api_key') or '').replace('\r', '').replace('\n', '').strip()
+                if not api_key:
+                    raise WorkbenchError('请输入有效的 Tavily API Key', 400)
+                if len(api_key) > 512:
+                    raise WorkbenchError('API Key 长度超出限制', 400)
+                self.ns['register_runtime_secret'](api_key)
+                await asyncio.to_thread(self.ns['persist_search_api_key'], api_key)
+                await self.ns['GlobalRecorder'].record_system_op('设置搜索 API Key')
+        return {'ok': True, 'search': self._search_status()}
+
+    async def test_search_key(self, data):
+        key = str(getattr(self.ns['BotConfig'], 'TAVILY_API_KEY', '') or '').strip()
+        if not key:
+            raise WorkbenchError('请先配置并保存 Tavily API Key', 400)
+        redact = self.ns.get('redact_sensitive_text', lambda s: s)
+        try:
+            result = await self.ns['run_search']('hello world\nmax: 2', key)
+        except Exception as exc:
+            raise WorkbenchError(f'搜索测试失败：{redact(str(exc))[:300]}', 502) from None
+        if result.get('success'):
+            hits = len(result.get('results') or [])
+            return {
+                'ok': True,
+                'hits': hits,
+                'message': f'搜索连通正常，返回 {hits} 条测试结果。Agent 现可使用 search_web / fetch_urls。',
+            }
+        detail = redact(str(result.get('output') or '搜索不可用'))[:400]
+        raise WorkbenchError(f'搜索不可用：{detail}', 502)
+
+    # --- 单会话累计 Token 遥测 ---
+    async def conversation_usage(self, data):
+        cid = current_scope().conversation_id
+        db = await self.db()
+        conn = await db._get_conn()
+        cur = await conn.execute(
+            '''
+            SELECT t.model, COUNT(*) AS calls,
+                   COALESCE(SUM(t.input_tokens), 0) AS input,
+                   COALESCE(SUM(t.output_tokens), 0) AS output,
+                   COALESCE(SUM(t.cached_tokens), 0) AS cached,
+                   COALESCE(SUM(t.reasoning_tokens), 0) AS reasoning,
+                   COALESCE(SUM(t.total_tokens), 0) AS total
+            FROM token_usage_stats t
+            JOIN global_messages m ON m.id = t.source_rowid
+            WHERE m.session_id = ? AND m.withdrawn = 0
+            GROUP BY t.model
+            ''',
+            (cid,),
+        )
+        rows = [dict(r) for r in await cur.fetchall()]
+        await cur.close()
+
+        for key in ('model_price_table', 'model_merge_map', 'stats_auto_merge'):
+            self.ns['UserDataManager'].set(key, await db.get_config_fresh(key, self.ns['UserDataManager'].get(key)))
+        prices = self.ns['_get_price_table']()
+        merge = self.ns['_get_merge_map']()
+        auto = self.ns['UserDataManager'].get('stats_auto_merge', True)
+        raw_models = sorted({row['model'] for row in rows if row.get('model')})
+        clusters = self.ns['_build_clusters'](raw_models) if auto else {}
+
+        totals = {'calls': 0, 'input': 0, 'output': 0, 'cached': 0, 'reasoning': 0, 'total': 0}
+        per_model = {}
+        missing = set()
+        for row in rows:
+            model = self.ns['_resolve_name'](row['model'], merge, clusters, auto)
+            price = self.ns['_model_price'](model, prices) if model in prices or 'default' in prices else None
+            pm = per_model.setdefault(model, {
+                'model': model, 'calls': 0, 'input': 0, 'output': 0,
+                'cached': 0, 'reasoning': 0, 'total': 0, 'cost': 0.0, 'cache_saved': 0.0,
+            })
+            for k in totals:
+                val = int(row[k] or 0)
+                pm[k] += val
+                totals[k] += val
+            if price is None:
+                missing.add(model)
+                pm['cost'] = pm['cache_saved'] = None
+            else:
+                cost = self.ns['_compute_cost'](row, price)
+                pm['cost'] += cost
+                pm['cache_saved'] += int(row['cached'] or 0) / 1e6 * max(0, price['input'] - price['cached'])
+
+        grand_cost = None if missing else sum(m['cost'] for m in per_model.values())
+        known_cost = sum(m['cost'] or 0 for m in per_model.values())
+        cache_saved = None if missing else sum(m['cache_saved'] for m in per_model.values())
+        cache_hit_rate = round(totals['cached'] / totals['input'] * 100, 1) if totals['input'] > 0 else None
+        return {
+            'conversation_id': cid,
+            'calls': totals['calls'],
+            'input_tokens': totals['input'],
+            'output_tokens': totals['output'],
+            'cached_tokens': totals['cached'],
+            'reasoning_tokens': totals['reasoning'],
+            'total_tokens': totals['total'],
+            'cache_hit_rate': cache_hit_rate,
+            'cost': grand_cost,
+            'known_cost': known_cost,
+            'cache_saved': cache_saved,
+            'missing_prices': sorted(missing),
+            'models': sorted(per_model.values(), key=lambda m: m['total'], reverse=True),
+        }

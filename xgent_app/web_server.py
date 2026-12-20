@@ -712,7 +712,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         allowed.add('command-output.js')
         allowed.add('viewport.js')
         allowed.add('history-loader.js')
-        allowed.update({'visual-viewer.js', 'visual-viewer.css', 'workbench-mcp.js'})
+        allowed.update({'visual-viewer.js', 'visual-viewer.css', 'workbench-mcp.js', 'workbench-prompts.js', 'workbench-tools.js'})
         if name not in allowed:
             self._send_json({"error": "not found"}, status=404)
             return

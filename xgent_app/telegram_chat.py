@@ -53,16 +53,25 @@ def output_chunks(operation):
     header = f'<b>{label} {html.escape(protocol)} · {status}</b> · {body.count(chr(10)) + 1} 行'
     preview, note = ProtocolParser._telegram_preview(body)
     opening, closing = '<blockquote expandable>', '</blockquote>'
-    text = opening + header + '\n' + preview + note
+    block = opening + header + '\n' + preview + note + closing
     path = operation.get('output_path')
     if not path:
-        return [text + closing]
-    suffix = (' · ' if note else '\n') + '存档：' + html.escape(str(path), quote=False)
-    if _telegram_units(text + suffix + closing) <= MESSAGE_BUDGET:
-        return [text + suffix + closing]
-    # Preserve the same 50-line/3200-character preview. An exceptional long path
-    # becomes a continuation of this output, rather than reducing that preview.
-    return [text + closing, *quote_chunks('存档：' + str(path))]
+        return [block]
+    escaped_path = html.escape(str(path), quote=False)
+    archive_line = '存档：<code>' + escaped_path + '</code>'
+    if _telegram_units(block + '\n' + archive_line) <= MESSAGE_BUDGET:
+        return [block + '\n' + archive_line]
+    # Keep archive path strictly outside expandable blockquotes; split long paths safely.
+    extra = []
+    remaining = str(path)
+    while remaining:
+        prefix = '存档：<code>' if not extra else '<code>'
+        suffix = '</code>'
+        budget = MESSAGE_BUDGET - _telegram_units(prefix + suffix)
+        encoded = escaped_chunks(remaining, budget)[0]
+        extra.append(prefix + encoded + suffix)
+        remaining = remaining[len(html.unescape(encoded)):]
+    return [block, *extra]
 
 
 def reply_details(row, facts, summary=None, *, timezone='Asia/Shanghai'):

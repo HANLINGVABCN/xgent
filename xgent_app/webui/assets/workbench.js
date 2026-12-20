@@ -54,6 +54,7 @@ window.addEventListener('xgent-workbench-change',event=>{
 window.addEventListener('xgent-turn-finished',()=>{
   pageCache.invalidate(['tasks','files','usage']);state.retryAfter=0;
   if(['tasks','files','usage'].includes(state.route))backgroundRefresh();
+  refreshConversationUsage();
 });
 function icon(path){const svg=document.createElementNS('http://www.w3.org/2000/svg','svg');svg.setAttribute('viewBox','0 0 24 24');svg.setAttribute('aria-hidden','true');const p=document.createElementNS(svg.namespaceURI,'path');p.setAttribute('d',path);p.setAttribute('stroke-linejoin','round');p.setAttribute('stroke-linecap','round');svg.append(p);return svg;}
 for(const container of [$('wb-nav-links')])for(const [id,title,path] of pages.filter(p=>p[0]!=='settings'))container.append(el('a',{href:'#/'+id,class:'wb-nav-item',role:'menuitem','data-route':id,title},icon(path),el('span',{},title)));
@@ -143,7 +144,7 @@ async function followSource(){
   }catch(error){if(stillHere())showBanner(el('span',{class:'wb-source-label wb-source-error'},error.message),el('a',{class:'wb-source-return',href:'#/'+(state.sourceReturn||'tasks')},'返回设置'));}
 }
 document.addEventListener('click',event=>{const link=event.target.closest('.wb-source-link');if(link&&!event.ctrlKey&&!event.metaKey&&!event.shiftKey&&event.button===0){state.sourceReturn=state.route;sourceVisit='';if(link.dataset.archiveConversation){event.preventDefault();revealArchive(link.dataset.archiveConversation,link.dataset.archiveMessage);}}});
-window.addEventListener('xgent-new-conversation',()=>{sourceNavigationSequence++;sourceVisit='';clearSourceReader();});
+window.addEventListener('xgent-new-conversation',()=>{sourceNavigationSequence++;sourceVisit='';clearSourceReader();resetConversationUsage();});
 
 function currentAppUrl(){return state.route==='chat'?(window.XGentConversations?.href(window.XGentConversations.current)||'#/chat'):'#/settings';}
 function targetRoute(category,tab){return getTabMeta(category,tab).tab.route||'settings';}
@@ -413,11 +414,12 @@ const resize=$('wb-resizer');let resizing=false;resize.onpointerdown=e=>{resizin
 new MutationObserver(()=>document.body.classList.toggle('wb-terminal-open',$('terminal-modal').classList.contains('open'))).observe($('terminal-modal'),{attributes:true,attributeFilter:['class']});
 // Composer measurement also handles software keyboards and multiline drafts.
 new ResizeObserver(()=>document.documentElement.style.setProperty('--footer-height',($('composer').parentElement.offsetHeight||118)+'px')).observe($('composer').parentElement);
-let started=false;async function start(){if(started)return;const epoch=state.authEpoch;started=true;try{await refreshBootstrap();if(epoch!==state.authEpoch)return;state.authenticated=true;await route();}catch(e){if(epoch!==state.authEpoch)return;started=false;if(e.status!==401&&e.name!=='AbortError')$('wb-history-state').textContent='设置读取失败：'+e.message;}}
+let started=false;async function start(){if(started)return;const epoch=state.authEpoch;started=true;try{await refreshBootstrap();if(epoch!==state.authEpoch)return;state.authenticated=true;await route();refreshConversationUsage();}catch(e){if(epoch!==state.authEpoch)return;started=false;if(e.status!==401&&e.name!=='AbortError')$('wb-history-state').textContent='设置读取失败：'+e.message;}}
 window.addEventListener('xgent-authenticated',start);
 window.addEventListener('xgent-auth-expired',()=>{
   state.authEpoch++;started=false;state.authenticated=false;state.request?.abort();state.renderSequence++;
   state.boot=null;state.bootUpdatedAt=0;state.pendingKey=null;state.pageKey=null;state.dirty=false;state.retryAfter=0;
+  resetConversationUsage();
   pageCache.clear();root.replaceChildren();closeDetail(true);
   if($('wb-dialog').open)$('wb-dialog').close();$('wb-dialog-body').replaceChildren();
   $('login').showModal();
@@ -448,12 +450,92 @@ window.XGentWorkbench={
 window.dispatchEvent(new Event('xgent-workbench-ready'));
 
 window.addEventListener('xgent-conversation-changed',()=>{
+  refreshConversationUsage();
   if(state.navigatingSource){pageCache.invalidate(['tasks','files']);return;}
   if(['models','settings'].includes(state.route))return; // Shared document/configuration drafts are not chat-bound.
   state.request?.abort();state.detailRequest?.abort();state.renderSequence++;
   pageCache.clear();state.pageKey=null;state.pendingKey=null;state.retryAfter=0;
   closeDetail();if(state.route!=='chat'&&state.authenticated)render();
 });
+
+let convUsageController=null,convUsageData=null;
+function compactTokens(n){
+  const v=Number(n||0);
+  if(v>=1e6)return (v/1e6).toFixed(2).replace(/\.?0+$/,'')+'M';
+  if(v>=1e4)return (v/1e3).toFixed(1).replace(/\.0$/,'')+'k';
+  if(v>=1e3)return (v/1e3).toFixed(2).replace(/\.?0+$/,'')+'k';
+  return fmt(v);
+}
+function fmtUsd(value){
+  if(value==null||!Number.isFinite(value))return '未定价';
+  if(value===0)return '$0.00';
+  return value<0.01?'$'+value.toFixed(4):'$'+value.toFixed(2);
+}
+function resetConversationUsage(){
+  convUsageController?.abort();convUsageController=null;convUsageData=null;
+  const pill=$('conversation-usage-pill');
+  if(pill){pill.hidden=true;pill.textContent='';}
+}
+async function refreshConversationUsage(){
+  const pill=$('conversation-usage-pill');
+  if(!pill||!state.authenticated)return;
+  convUsageController?.abort();
+  const controller=new AbortController();convUsageController=controller;
+  try{
+    const data=await wb('conversation-usage',{signal:controller.signal});
+    if(controller.signal.aborted||!state.authenticated)return;
+    convUsageData=data;
+    if(!data||!data.calls){pill.hidden=true;pill.textContent='';return;}
+    const parts=[`${fmt(data.calls)} 轮`,compactTokens(data.total_tokens)+' tok'];
+    if(data.cache_hit_rate!=null&&data.cached_tokens>0)parts.push(`缓存 ${data.cache_hit_rate}%`);
+    if(data.cost!=null&&data.cost>0)parts.push(fmtUsd(data.cost));
+    pill.textContent=parts.join(' · ');
+    pill.title=`本对话累计：${fmt(data.calls)} 次调用 · ↑${fmt(data.input_tokens)}（缓存 ${fmt(data.cached_tokens)}） · ↓${fmt(data.output_tokens)} · 总计 ${fmt(data.total_tokens)} Token（点击查看详情）`;
+    pill.hidden=false;
+  }catch(err){
+    if(err?.name==='AbortError')return;
+    pill.hidden=true;
+  }
+}
+function openConversationUsageDialog(){
+  const d=convUsageData;
+  if(!d||!d.calls)return;
+  const stats=[
+    ['模型调用',`${fmt(d.calls)} 次`],
+    ['总 Token',fmt(d.total_tokens)],
+    ['输入 Token',fmt(d.input_tokens)],
+    ['缓存命中',d.cache_hit_rate!=null?`${fmt(d.cached_tokens)} (${d.cache_hit_rate}%)`:fmt(d.cached_tokens)],
+    ['输出 Token',fmt(d.output_tokens)],
+  ];
+  if(d.reasoning_tokens>0)stats.push(['思考 Token',fmt(d.reasoning_tokens)]);
+  if(d.cost!=null){
+    stats.push(['估算费用',fmtUsd(d.cost)]);
+    if(d.cache_saved>0)stats.push(['缓存节省',fmtUsd(d.cache_saved)]);
+  }else if(d.known_cost>0){
+    stats.push(['已定价部分',fmtUsd(d.known_cost)]);
+  }
+  const grid=el('div',{class:'wb-conv-usage-grid'},
+    ...stats.map(([k,v])=>el('div',{class:'wb-conv-usage-stat'},el('span',{},k),el('strong',{},v)))
+  );
+  const body=el('div',{class:'wb-conv-usage-dialog'},grid);
+  if(Array.isArray(d.models)&&d.models.length){
+    body.append(
+      el('h3',{class:'wb-section-title'},'按模型统计'),
+      table(['模型','调用','输入','缓存','输出','总 Token','费用'],d.models.map(m=>[
+        el('code',{},m.model||'—'),fmt(m.calls),fmt(m.input),fmt(m.cached),fmt(m.output),fmt(m.total),fmtUsd(m.cost)
+      ]))
+    );
+  }
+  if(Array.isArray(d.missing_prices)&&d.missing_prices.length){
+    body.append(el('p',{class:'wb-note'},'未配置单价的模型：'+d.missing_prices.join('、')));
+  }
+  body.append(actions(
+    button('关闭',closeDialog),
+    button('查看全局用量与成本',()=>{closeDialog();selectSettingsPanel('usage');},'primary')
+  ));
+  dialog('本对话累计用量',body);
+}
+$('conversation-usage-pill')?.addEventListener('click',openConversationUsageDialog);
 let archiveSignature='';
 window.addEventListener('xgent-conversation-state',event=>{
   const signature=JSON.stringify((event.detail.items||[]).filter(item=>item.archived).map(item=>[item.id,item.name,item.group_id,item.pinned]));

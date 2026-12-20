@@ -141,7 +141,9 @@ async def display_matrix(bot, root):
                         assert '↑'+('333' if outcome=='success' else '111')+'（' in all_text
                         assert '（未提供）' in all_text
                         assert any(('🟢 run-x' if outcome!='stopped' else '⚪ run-x') in message['text'] for message in native.messages.values())
-                        assert '已折叠 11 行 · 存档：' in html.unescape(re.sub(r'<[^>]+>', '', all_text))
+                        assert '已折叠 11 行' in html.unescape(re.sub(r'<[^>]+>', '', all_text))
+                        assert '存档：' in html.unescape(re.sub(r'<[^>]+>', '', all_text))
+                        assert all('存档：' not in m['text'].split('</blockquote>', 1)[0] for m in native.messages.values() if '</blockquote>' in m['text'])
                         metadata = json.loads(ai[-1]['metadata']) if isinstance(ai[-1]['metadata'],str) else ai[-1]['metadata']
                         assert metadata['telegram_reply']['record_id']==ai[-1]['id']
                         shared = [frame for frame in h.drain_frames() if usage_detail_count(str(frame.get('text','')))]

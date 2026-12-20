@@ -44,12 +44,14 @@ export function affectedPages(path,key) {
   if(path.startsWith('/api/workbench/mcp/')) {
     return /\/(test|export)$/.test(path)?[]:['models','settings'];
   }
+  if(path.startsWith('/api/workbench/prompts/'))return ['models'];
+  if(path==='/api/workbench/tools/search-key')return ['models'];
   if(path.startsWith('/api/workbench/tasks/'))return ['tasks','files','usage'];
   if(path.startsWith('/api/workbench/skills/')||path.startsWith('/api/workbench/memories/'))return ['models','settings'];
   if(path==='/api/workbench/memory/clear')return ['tasks','files','usage','settings'];
   if(path==='/api/workbench/settings') {
     if(['model_price_table','model_merge_map','stats_auto_merge','stats_metric'].includes(key))return ['settings','usage'];
-    if(['chat_model','skill_state','disabled_skills','hidden_skills'].includes(key))return ['settings','models'];
+    if(['chat_model','skill_state','disabled_skills','hidden_skills','agent_mode','agent_call_mode'].includes(key))return ['settings','models'];
     return ['settings'];
   }
   if(path==='/api/workbench/settings/web'||path==='/api/workbench/password')return ['settings'];

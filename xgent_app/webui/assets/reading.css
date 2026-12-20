@@ -17,6 +17,13 @@
 .bubble .footer-meta:empty { display:none; }
 .bubble .footer-meta .reply-timestamp { display:inline; margin:0 11px 0 0; padding:0; color:inherit; font:inherit; }
 .bubble .footer-meta .token-hud { display:inline; margin:0; color:inherit; font:var(--font-xs)/1.55 var(--font); }
+.bubble .footer-meta .token-hud.is-interactive { cursor:pointer; border-radius:4px; padding:1px 4px; margin:-1px -4px; transition:background var(--t),color var(--t); }
+.bubble .footer-meta .token-hud.is-interactive:hover { background:var(--surface-hover); color:var(--text); }
+.wb-conv-usage-dialog { display:flex; flex-direction:column; gap:12px; min-width:min(520px,82vw); }
+.wb-conv-usage-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(120px,1fr)); gap:8px; }
+.wb-conv-usage-stat { display:flex; flex-direction:column; gap:3px; padding:9px 11px; border:1px solid var(--line); border-radius:9px; background:var(--surface-2); }
+.wb-conv-usage-stat span { font-size:11px; color:var(--text-3); }
+.wb-conv-usage-stat strong { font-size:14.5px; font-weight:700; color:var(--text); font-variant-numeric:tabular-nums; }
 .usage-line { font-style:normal; font-variant-numeric:tabular-nums; overflow-wrap:anywhere; }
 .usage-line .usage-time,.usage-line .usage-model { color:var(--text-3); }
 .usage-line .usage-input,.usage-line .usage-output { color:var(--text-2); }

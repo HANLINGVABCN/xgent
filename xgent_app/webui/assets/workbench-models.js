@@ -18,7 +18,7 @@ export function createViews(context) {
   const {state,filter,render,showError,detail,closeDetail,confirmAction,dialog,closeDialog,submit,dirtyForm,errorOr,refreshBootstrap,chatControls,localFilters,managementModule}=context;
 
   async function modelPage(read){
-    const mode=(state.tab==='skills'||state.tab==='mcp')?state.tab:(filter('mode')||'providers');
+    const mode=(['skills','mcp','prompts','tools'].includes(state.tab))?state.tab:(filter('mode')||'providers');
     const page=el('div',{class:'wb-models-page','data-models-mode':mode});
     if(mode==='skills'){
       const {knowledgePage}=await managementModule('knowledge');
@@ -29,6 +29,16 @@ export function createViews(context) {
       const mcpMod=await managementModule('workbench-mcp');
       const mcpCtx={state,filter,render,detail,closeDetail,confirmAction,dialog,closeDialog,submit,dirtyForm,showError,errorOr,localFilters};
       return mcpMod.mcpSection(page,await read('mcp'),mcpCtx);
+    }
+    if(mode==='prompts'){
+      const promptsMod=await managementModule('workbench-prompts');
+      const promptsCtx={state,filter,localFilters,render,confirmAction,showError,errorOr,toolbar};
+      return promptsMod.promptsSection(page,await read('prompts'),promptsCtx);
+    }
+    if(mode==='tools'){
+      const toolsMod=await managementModule('workbench-tools');
+      const toolsCtx={state,filter,localFilters,render,confirmAction,showError,errorOr,toolbar};
+      return toolsMod.toolsSection(page,await read('tools'),toolsCtx);
     }
 
     const bootReady=state.boot&&Date.now()-state.bootUpdatedAt<60000;

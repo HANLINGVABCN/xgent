@@ -708,6 +708,20 @@ import {readHistory,canRetryHistory} from './history-loader.js';
     }
     const huds=entry.body.querySelectorAll('.token-hud');
     if(huds.length){entry.footerMeta.querySelectorAll('.token-hud').forEach(node=>node.remove());huds.forEach(node=>entry.footerMeta.append(node));}
+    const display=entry.webDisplay;
+    const hasUsageDetails=!!(display&&(display.usage_details||display.task_details)&&['ai','user'].includes(entry.role));
+    const openUsageDetails=()=>{const content=actionNode('pre',[entry.webDisplay?.usage_details,entry.webDisplay?.task_details].filter(Boolean).join('\n\n'),'plain-details');showAction('用量与汇总',content);};
+    entry.footerMeta.querySelectorAll('.token-hud').forEach(node=>{
+      node.classList.toggle('is-interactive',hasUsageDetails);
+      if(hasUsageDetails){
+        node.setAttribute('role','button');node.tabIndex=0;node.title='点击查看本轮完整 Token、思考量与速率明细';
+        node.onclick=openUsageDetails;
+        node.onkeydown=e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();openUsageDetails();}};
+      }else{
+        node.removeAttribute('role');node.removeAttribute('tabindex');node.removeAttribute('title');
+        node.onclick=null;node.onkeydown=null;
+      }
+    });
     const unifiedUsage=!!entry.footerMeta.querySelector('[data-usage-version="2"]');
     const ts=entry.bubble.querySelector('.ts');if(ts&&!entry.footerMeta.contains(ts))entry.footerMeta.prepend(ts);
     if(entry.aiMeta&&entry.head&&!entry.head.contains(entry.aiMeta))entry.head.append(entry.aiMeta);
@@ -718,13 +732,12 @@ import {readHistory,canRetryHistory} from './history-loader.js';
       entry.replyTime.hidden=!entry.replyTime.textContent;
       if(!entry.footerMeta.contains(entry.replyTime))entry.footerMeta.prepend(entry.replyTime);
     }
-    const display=entry.webDisplay;
     const hasFooterText=!!entry.footerMeta.querySelector('.token-hud')||
       entry.role==='ai'&&!!entry.replyTime?.textContent||entry.role==='user'&&!!ts?.textContent;
     if(entry.actions){
       let info=entry.actions.querySelector('.usage-action');
-      if(display&&(display.usage_details||display.task_details)&&['ai','user'].includes(entry.role)){
-        if(!info){info=document.createElement('button');info.type='button';info.className='act-btn usage-action secondary-action';info.innerHTML=svgIcon('info');info.title='用量与汇总';info.setAttribute('aria-label','用量与汇总');info.onclick=()=>{const content=actionNode('pre',[entry.webDisplay?.usage_details,entry.webDisplay?.task_details].filter(Boolean).join('\n\n'),'plain-details');showAction('用量与汇总',content);};entry.actions.append(info);}
+      if(hasUsageDetails){
+        if(!info){info=document.createElement('button');info.type='button';info.className='act-btn usage-action secondary-action';info.innerHTML=svgIcon('info');info.title='用量与汇总';info.setAttribute('aria-label','用量与汇总');info.onclick=openUsageDetails;entry.actions.append(info);}
       }else info?.remove();
       let more=entry.actions.querySelector('.more-message-actions');
       if(!more&&entry.actions.querySelector('.secondary-action')){more=document.createElement('button');more.type='button';more.className='act-btn more-message-actions';more.innerHTML=svgIcon('more');more.title='更多消息操作';more.setAttribute('aria-label','更多消息操作');more.setAttribute('aria-haspopup','menu');more.setAttribute('aria-expanded','false');more.onclick=event=>{event.stopPropagation();showMessageActions(entry,more);};entry.actions.append(more);}

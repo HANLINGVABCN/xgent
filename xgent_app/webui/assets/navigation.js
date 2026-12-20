@@ -20,10 +20,12 @@ export const settingsCategories = [
   {
     id: 'ai',
     label: '模型与智能',
-    desc: '模型接口、对话策略、Agent 执行边界、技能库、MCP 工具与共享记忆。',
+    desc: '模型接口、提示词文件、内置工具与联网搜索、对话策略、Agent 权限、技能库、MCP 与共享记忆。',
     icon: 'm12 3 9 5v8l-9 5-9-5V8l9-5ZM3 8l9 5 9-5M12 13v8',
     tabs: [
       {id: 'providers', label: '模型提供商', route: 'models', keywords: '模型 提供商 接口 api key 对话模型 媒体模型 provider model'},
+      {id: 'prompts', label: '提示词管理', route: 'models', keywords: '提示词 prompt system main global toolcall compression 系统提示词 模板 文件'},
+      {id: 'tools', label: '工具与搜索', route: 'models', keywords: '工具 tool call 内置工具 联网 搜索 tavily api key 密钥 search_web fetch_urls'},
       {id: 'conversation', label: '对话与重试', route: 'settings', keywords: '对话 回复 流式 思考 拼接 记忆深度 超时 自动重试 报错 conversation retry'},
       {id: 'agent', label: 'Agent 与权限', route: 'settings', keywords: 'agent 工具 调用 迭代 超时 匹配 空闲 黑名单 权限 blacklist'},
       {id: 'skills', label: '技能库', route: 'models', keywords: '技能 skill 公共 私有 启用 隐藏 文档'},
@@ -77,6 +79,8 @@ const LEGACY_MAP = {
   shortcuts: {category: 'general', tab: 'shortcuts'},
   models: {category: 'ai', tab: 'providers'},
   providers: {category: 'ai', tab: 'providers'},
+  prompts: {category: 'ai', tab: 'prompts'},
+  tools: {category: 'ai', tab: 'tools'},
   conversation: {category: 'ai', tab: 'conversation'},
   agent: {category: 'ai', tab: 'agent'},
   skills: {category: 'ai', tab: 'skills'},

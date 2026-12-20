@@ -48,6 +48,14 @@ body.viewport-fit { height:calc(var(--app-viewport-height) + var(--app-viewport-
 .conn-dot.connecting { background:var(--warn); box-shadow:0 0 0 2.5px color-mix(in srgb,var(--warn) 22%,transparent); animation:soft-pulse 1.4s infinite; }
 .conn-dot.disconnected { background:var(--danger); box-shadow:0 0 0 2.5px color-mix(in srgb,var(--danger) 22%,transparent); }
 .model-pill { max-width:180px; border:1px solid var(--line); border-radius:6px; padding:2px 7px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:var(--font-caption); color:var(--text-2); background:var(--surface); }
+.header-usage-pill {
+  display:inline-flex; align-items:center; gap:5px; flex-shrink:0; max-width:260px; min-height:29px;
+  padding:3px 9px; border:1px solid var(--line); border-radius:8px; background:var(--surface);
+  color:var(--text-2); font:550 11.5px/1.35 var(--font); font-variant-numeric:tabular-nums;
+  white-space:nowrap; overflow:hidden; text-overflow:ellipsis; box-shadow:var(--shadow-1);
+  transition:border-color var(--t),color var(--t),background var(--t),box-shadow var(--t);
+}
+.header-usage-pill:hover { border-color:var(--accent); color:var(--text); background:var(--surface-hover); box-shadow:var(--shadow-2); }
 .header-search {
   display:flex; align-items:center; gap:7px; min-height:31px; padding:4px 8px 4px 10px;
   border:1px solid var(--line); border-radius:8px; background:var(--surface);
@@ -58,8 +66,9 @@ body.viewport-fit { height:calc(var(--app-viewport-height) + var(--app-viewport-
 .header-search kbd { margin-left:12px; background:var(--surface-2); border-color:var(--line); border-bottom-width:1px; color:var(--text-3); font-size:10px; padding:1px 5px; box-shadow:none; }
 .header-search:hover { border-color:var(--line-2); color:var(--text); box-shadow:var(--shadow-2); }
 .header-divider { width:1px; height:18px; margin:0 2px; background:var(--line); }
-body:not([data-page="chat"]) #wb-conversation-title,body:not([data-page="chat"]) #status-text,body:not([data-page="chat"]) #conversation-current-status { display:none; }
+body:not([data-page="chat"]) #wb-conversation-title,body:not([data-page="chat"]) #status-text,body:not([data-page="chat"]) #conversation-current-status,body:not([data-page="chat"]) #conversation-usage-pill { display:none; }
 body[data-page="settings"] #workspace-search-open,body[data-page="settings"] .header-divider { display:none; }
+@media (max-width:767px) { .header-usage-pill { display:none!important; } }
 
 /* Conversation reading surface (message composition & JS logic strictly preserved) */
 #wb-chat { position:relative; display:flex; flex-direction:column; flex:1; min-height:0; overflow:hidden; }
