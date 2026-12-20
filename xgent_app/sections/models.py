@@ -145,6 +145,172 @@ class ModelClient:
         raw = data if isinstance(data, str) else json.dumps(data, ensure_ascii=False)
         return redact_sensitive_text(redact_media_data(raw))[:2000]
 
+    _GEMINI_SAFETY_SETTINGS = [
+        {"category": "HARM_CATEGORY_HARASSMENT", "threshold": "BLOCK_NONE"},
+        {"category": "HARM_CATEGORY_HATE_SPEECH", "threshold": "BLOCK_NONE"},
+        {"category": "HARM_CATEGORY_SEXUALLY_EXPLICIT", "threshold": "BLOCK_NONE"},
+        {"category": "HARM_CATEGORY_DANGEROUS_CONTENT", "threshold": "BLOCK_NONE"},
+    ]
+
+    @staticmethod
+    def _record_http_error(
+        *,
+        label: str,
+        provider_format: str,
+        model: str,
+        status_code: int,
+        raw_error: str,
+        history: list,
+        trace_id: Optional[str] = None,
+        prov_name: str = "",
+        stream: bool = False,
+    ) -> str:
+        """统一处理各模型接口 HTTP 错误的脱敏、trace 与异常抛出。"""
+        error_text = redact_sensitive_text(raw_error or '')
+        trace_payload: Dict[str, Any] = {
+            "trace_id": trace_id,
+            "provider_format": provider_format,
+            "model": model,
+            "status_code": status_code,
+            "error": error_text,
+        }
+        if prov_name:
+            trace_payload["provider"] = prov_name
+        if stream or provider_format == "openai_compatible_http":
+            trace_payload["stream"] = stream
+        write_model_trace("model_error", trace_payload)
+        formatted = f"{label} API error ({status_code}): {error_text}"
+        ModelClient._raise_conversation_request_error(history, formatted)
+        return formatted
+
+    @staticmethod
+    def _record_provider_exception(
+        exc: Exception,
+        *,
+        log_prefix: str,
+        provider_format: str,
+        model: str,
+        history: list,
+        trace_id: Optional[str] = None,
+        prov_name: str = "",
+        stream: bool = False,
+        log_error: bool = True,
+    ) -> Tuple[str, str]:
+        """统一处理各模型接口未捕获异常的脱敏日志、trace 与异常抛出，返回 (formatted, safe_str)。"""
+        safe_err = redact_sensitive_text(str(exc))
+        formatted = format_provider_exception(exc)
+        if log_error:
+            logger.error(f"{log_prefix}: {safe_err}")
+        trace_payload: Dict[str, Any] = {
+            "trace_id": trace_id,
+            "provider_format": provider_format,
+            "model": model,
+            "stream": stream,
+            "error": formatted,
+        }
+        if prov_name:
+            trace_payload["provider"] = prov_name
+        write_model_trace("model_error", trace_payload)
+        ModelClient._raise_conversation_request_error(history, formatted)
+        return formatted, safe_err
+
+    @staticmethod
+    def _trace_model_response(
+        *,
+        provider_format: str,
+        model: str,
+        response: Any,
+        usage_sink: Optional[List[Dict[str, int]]],
+        trace_id: Optional[str] = None,
+        prov_name: str = "",
+        extra: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        payload: Dict[str, Any] = {
+            "trace_id": trace_id,
+            "provider_format": provider_format,
+            "model": model,
+            "stream": False,
+            "response": response,
+            "usage": usage_sink[0] if usage_sink else None,
+        }
+        if prov_name:
+            payload["provider"] = prov_name
+        if extra:
+            payload.update(extra)
+        write_model_trace("model_response", payload)
+
+    @staticmethod
+    def _parse_sse_json(payload: str, history: list, label: str) -> Optional[Dict[str, Any]]:
+        """统一解析 SSE JSON 块；严格模式下损坏分片立即中断避免静默丢失。"""
+        try:
+            return json.loads(payload)
+        except json.JSONDecodeError:
+            if getattr(history, 'require_complete', False) or native_tools.current_response() is not None:
+                raise AttachmentContextError('模型响应流包含损坏的数据，原文归档保留。')
+            logger.debug(f"{label} SSE parse failed: {payload[:200]}")
+            return None
+
+    @staticmethod
+    def _build_gemini_request_body(
+        *,
+        system_prompt: str,
+        history: list,
+        model: str,
+        base_url: str,
+        prov_name: str,
+        max_tokens: Optional[int],
+    ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+        generation_config: Dict[str, Any] = {"temperature": 0.7}
+        if max_tokens is not None:
+            generation_config["maxOutputTokens"] = max_tokens
+        body: Dict[str, Any] = {
+            "contents": ModelClient._build_gemini_contents(history),
+            "generationConfig": generation_config,
+            "safetySettings": [dict(item) for item in ModelClient._GEMINI_SAFETY_SETTINGS],
+        }
+        if system_prompt:
+            body["systemInstruction"] = {"parts": [{"text": system_prompt}]}
+        thinking_params = ModelClient._build_thinking_params('gemini', model, base_url, prov_name)
+        ModelClient._merge_thinking_params(body, thinking_params)
+        ModelClient._validate_conversation_request(body, history)
+        return body, thinking_params
+
+    @staticmethod
+    def _build_claude_request_body(
+        *,
+        system_prompt: str,
+        history: list,
+        model: str,
+        base_url: str,
+        prov_name: str,
+        max_tokens: Optional[int],
+        stream: bool,
+    ) -> Tuple[Dict[str, Any], Dict[str, Any], Dict[str, Any]]:
+        body: Dict[str, Any] = {
+            "model": model,
+            "messages": ModelClient._build_claude_messages(history),
+            "max_tokens": max_tokens if max_tokens is not None else CLAUDE_DEFAULT_MAX_TOKENS,
+        }
+        if stream:
+            body["stream"] = True
+            if system_prompt:
+                body["system"] = system_prompt
+        else:
+            body["system"] = system_prompt
+        thinking_params = ModelClient._build_thinking_params('claude', model, base_url, prov_name)
+        if thinking_params and max_tokens is not None:
+            budget = thinking_params["thinking"]["budget_tokens"]
+            thinking_params["max_tokens"] = max(max_tokens, budget + CLAUDE_THINKING_ANSWER_HEADROOM)
+        ModelClient._merge_thinking_params(body, thinking_params)
+        cache_state: Dict[str, Any] = {}
+
+        def _prepare_claude_body(req_body: Dict[str, Any]) -> None:
+            if ModelClient._should_apply_claude_prompt_cache(prov_name, model):
+                cache_state.update(apply_claude_prompt_cache(req_body))
+
+        ModelClient._validate_conversation_request(body, history, prepare_body=_prepare_claude_body)
+        return body, thinking_params, cache_state
+
     @classmethod
     async def _get_http_client(cls) -> Any:
         """获取进程级共享 HTTP 客户端，复用连接池与 TLS 会话。"""
@@ -926,34 +1092,27 @@ class ModelClient:
                             timeout=ModelClient._build_stream_timeout(),
                         )
             if resp.status_code >= 400:
-                error_text = redact_sensitive_text(resp.text or '')
-                write_model_trace("model_error", {
-                    "trace_id": trace_id,
-                    "provider": prov_name,
-                    "provider_format": "openai_compatible_http",
-                    "model": model,
-                    "stream": False,
-                    "status_code": resp.status_code,
-                    "error": error_text,
-                })
-                ModelClient._raise_conversation_request_error(
-                    history, f"OpenAI compatible API error ({resp.status_code}): {error_text}",
+                return None, ModelClient._record_http_error(
+                    label="OpenAI compatible",
+                    provider_format="openai_compatible_http",
+                    model=model,
+                    status_code=resp.status_code,
+                    raw_error=resp.text or '',
+                    history=history,
+                    trace_id=trace_id,
+                    prov_name=prov_name,
+                    stream=False,
                 )
-                return None, f"OpenAI compatible API error ({resp.status_code}): {error_text}"
 
             raw_text = resp.text or ""
             if raw_text.lstrip().startswith("data:"):
                 text = ModelClient._extract_openai_compatible_sse_text(raw_text, usage_sink, history)
                 if text or native_tools.has_calls():
-                    write_model_trace("model_response", {
-                        "trace_id": trace_id,
-                        "provider": prov_name,
-                        "provider_format": "openai_compatible_http",
-                        "model": model,
-                        "stream": False,
-                        "response": text,
-                        "usage": usage_sink[0] if usage_sink else None,
-                    })
+                    ModelClient._trace_model_response(
+                        provider_format="openai_compatible_http",
+                        model=model, response=text, usage_sink=usage_sink,
+                        trace_id=trace_id, prov_name=prov_name,
+                    )
                     return text, None
                 error = raw_text[:2000] or "对方暂时没反应，用户稍后再试试？"
                 ModelClient._raise_conversation_request_error(history, error)
@@ -967,15 +1126,11 @@ class ModelClient:
                 ModelClient._check_compression_completion(history, choice.get('finish_reason'))
             text = ModelClient._extract_openai_compatible_text(data)
             if text or native_tools.has_calls():
-                write_model_trace("model_response", {
-                    "trace_id": trace_id,
-                    "provider": prov_name,
-                    "provider_format": "openai_compatible_http",
-                    "model": model,
-                    "stream": False,
-                    "response": text,
-                    "usage": usage_sink[0] if usage_sink else None,
-                })
+                ModelClient._trace_model_response(
+                    provider_format="openai_compatible_http",
+                    model=model, response=text, usage_sink=usage_sink,
+                    trace_id=trace_id, prov_name=prov_name,
+                )
                 return text, None
             error = ModelClient._provider_response_error(data)
             ModelClient._raise_conversation_request_error(history, error)
@@ -986,16 +1141,13 @@ class ModelClient:
             ModelClient._raise_conversation_request_error(history, "网络超时了，用户稍后再试试")
             return None, "网络超时了，用户稍后再试试"
         except Exception as e:
-            write_model_trace("model_error", {
-                "trace_id": trace_id,
-                "provider": prov_name,
-                "provider_format": "openai_compatible_http",
-                "model": model,
-                "stream": False,
-                "error": format_provider_exception(e),
-            })
-            ModelClient._raise_conversation_request_error(history, format_provider_exception(e))
-            return None, format_provider_exception(e)
+            formatted, _ = ModelClient._record_provider_exception(
+                e, log_prefix="OpenAI compatible Non-Stream Error",
+                provider_format="openai_compatible_http", model=model,
+                history=history, trace_id=trace_id, prov_name=prov_name,
+                stream=False, log_error=False,
+            )
+            return None, formatted
 
     @staticmethod
     async def _stream_openai_compatible_http(api_key: str, base_url: str, model: str,
@@ -1053,32 +1205,25 @@ class ModelClient:
                                 and ModelClient._strip_thinking_params(body, thinking_params, prov_name, model)
                             ):
                                 continue
-                            write_model_trace("model_error", {
-                                "trace_id": trace_id,
-                                "provider": prov_name,
-                                "provider_format": "openai_compatible_http",
-                                "model": model,
-                                "stream": True,
-                                "status_code": resp.status_code,
-                                "error": error_text,
-                            })
-                            ModelClient._raise_conversation_request_error(
-                                history,
-                                f"OpenAI compatible API error ({resp.status_code}): {error_text}",
+                            yield ModelClient._record_http_error(
+                                label="OpenAI compatible",
+                                provider_format="openai_compatible_http",
+                                model=model,
+                                status_code=resp.status_code,
+                                raw_error=error_text,
+                                history=history,
+                                trace_id=trace_id,
+                                prov_name=prov_name,
+                                stream=True,
                             )
-                            yield f"OpenAI compatible API error ({resp.status_code}): {error_text}"
                             return
 
                         async for payload in ModelClient._iter_sse_payloads(resp):
                             if payload == '[DONE]':
                                 finished = True
                                 break
-                            try:
-                                data = json.loads(payload)
-                            except json.JSONDecodeError:
-                                if getattr(history, 'require_complete', False) or native_tools.current_response() is not None:
-                                    raise AttachmentContextError('模型响应流包含损坏的数据，原文归档保留。')
-                                logger.debug(f"OpenAI compatible SSE parse failed: {payload[:200]}")
+                            data = ModelClient._parse_sse_json(payload, history, "OpenAI compatible")
+                            if data is None:
                                 continue
                             if data.get("error"):
                                 ModelClient._raise_conversation_request_error(history, data["error"])
@@ -1120,16 +1265,13 @@ class ModelClient:
             ModelClient._raise_conversation_request_error(history, "网络超时了，用户稍后再试试")
             yield "网络超时了，用户稍后再试试"
         except Exception as e:
-            write_model_trace("model_error", {
-                "trace_id": trace_id,
-                "provider": prov_name,
-                "provider_format": "openai_compatible_http",
-                "model": model,
-                "stream": True,
-                "error": format_provider_exception(e),
-            })
-            ModelClient._raise_conversation_request_error(history, format_provider_exception(e))
-            yield format_provider_exception(e)
+            formatted, _ = ModelClient._record_provider_exception(
+                e, log_prefix="OpenAI compatible Stream Error",
+                provider_format="openai_compatible_http", model=model,
+                history=history, trace_id=trace_id, prov_name=prov_name,
+                stream=True, log_error=False,
+            )
+            yield formatted
 
     @staticmethod
     async def _iter_sse_payloads(resp: Any):
@@ -1174,26 +1316,11 @@ class ModelClient:
         headers = {**PROVIDER_HTTP_HEADERS, "Accept": "application/json", "x-goog-api-key": api_key}
         try:
             async with ModelClient._http_client_context() as client:
-                generation_config = {"temperature": 0.7}
-                if max_tokens is not None:
-                    generation_config["maxOutputTokens"] = max_tokens
-                body = {
-                    "contents": ModelClient._build_gemini_contents(history),
-                    "generationConfig": generation_config,
-                    "safetySettings": [
-                        {"category": "HARM_CATEGORY_HARASSMENT", "threshold": "BLOCK_NONE"},
-                        {"category": "HARM_CATEGORY_HATE_SPEECH", "threshold": "BLOCK_NONE"},
-                        {"category": "HARM_CATEGORY_SEXUALLY_EXPLICIT", "threshold": "BLOCK_NONE"},
-                        {"category": "HARM_CATEGORY_DANGEROUS_CONTENT", "threshold": "BLOCK_NONE"}
-                    ]
-                }
-                if system_prompt:
-                    body["systemInstruction"] = {"parts": [{"text": system_prompt}]}
-                thinking_params = ModelClient._build_thinking_params(
-                    'gemini', model, base_url, prov_name
+                body, thinking_params = ModelClient._build_gemini_request_body(
+                    system_prompt=system_prompt, history=history,
+                    model=model, base_url=base_url, prov_name=prov_name,
+                    max_tokens=max_tokens,
                 )
-                ModelClient._merge_thinking_params(body, thinking_params)
-                ModelClient._validate_conversation_request(body, history)
                 write_model_trace("model_request", {
                     "trace_id": trace_id,
                     "provider_format": "gemini",
@@ -1219,18 +1346,11 @@ class ModelClient:
                         )
 
                 if resp.status_code != 200:
-                    error_text = redact_sensitive_text(resp.text or '')
-                    write_model_trace("model_error", {
-                        "trace_id": trace_id,
-                        "provider_format": "gemini",
-                        "model": model,
-                        "status_code": resp.status_code,
-                        "error": error_text,
-                    })
-                    ModelClient._raise_conversation_request_error(
-                        history, f"Gemini API error ({resp.status_code}): {error_text}",
+                    return None, ModelClient._record_http_error(
+                        label="Gemini", provider_format="gemini", model=model,
+                        status_code=resp.status_code, raw_error=resp.text or '',
+                        history=history, trace_id=trace_id, stream=False,
                     )
-                    return None, f"Gemini API error ({resp.status_code}): {error_text}"
 
                 data = resp.json()
                 if data.get("error"):
@@ -1247,14 +1367,10 @@ class ModelClient:
                 )
 
                 if text or native_tools.has_calls():
-                    write_model_trace("model_response", {
-                        "trace_id": trace_id,
-                        "provider_format": "gemini",
-                        "model": model,
-                        "stream": False,
-                        "response": text,
-                        "usage": usage_sink[0] if usage_sink else None,
-                    })
+                    ModelClient._trace_model_response(
+                        provider_format="gemini", model=model,
+                        response=text, usage_sink=usage_sink, trace_id=trace_id,
+                    )
                     return text, None
 
                 logger.warning(
@@ -1270,16 +1386,12 @@ class ModelClient:
             ModelClient._raise_conversation_request_error(history, "网络超时了，用户稍后再试试")
             return None, "网络超时了，用户稍后再试试"
         except Exception as e:
-            safe_err = redact_sensitive_text(str(e))
-            logger.error(f"Gemini Non-Stream Error: {safe_err}")
-            write_model_trace("model_error", {
-                "trace_id": trace_id,
-                "provider_format": "gemini",
-                "model": model,
-                "error": format_provider_exception(e),
-            })
-            ModelClient._raise_conversation_request_error(history, format_provider_exception(e))
-            return None, format_provider_exception(e)
+            formatted, _ = ModelClient._record_provider_exception(
+                e, log_prefix="Gemini Non-Stream Error",
+                provider_format="gemini", model=model,
+                history=history, trace_id=trace_id, stream=False,
+            )
+            return None, formatted
 
     @staticmethod
     async def _complete_claude(api_key: str, base_url: str, model: str,
@@ -1300,29 +1412,10 @@ class ModelClient:
         }
         try:
             async with ModelClient._http_client_context() as client:
-                body = {
-                    "model": model,
-                    "system": system_prompt,
-                    "messages": ModelClient._build_claude_messages(history),
-                    "max_tokens": max_tokens if max_tokens is not None else CLAUDE_DEFAULT_MAX_TOKENS,
-                }
-                # Claude 的思考参数会连带把 max_tokens 抬到 budget 之上（API 硬性要求）。
-                thinking_params = ModelClient._build_thinking_params(
-                    'claude', model, base_url, prov_name
-                )
-                if thinking_params and max_tokens is not None:
-                    # 调用方显式给了上限时以调用方为准，但仍要保证大于 budget。
-                    budget = thinking_params["thinking"]["budget_tokens"]
-                    thinking_params["max_tokens"] = max(max_tokens, budget + CLAUDE_THINKING_ANSWER_HEADROOM)
-                ModelClient._merge_thinking_params(body, thinking_params)
-                cache_state: Dict[str, Any] = {}
-
-                def _prepare_claude_body(req_body: Dict[str, Any]) -> None:
-                    if ModelClient._should_apply_claude_prompt_cache(prov_name, model):
-                        cache_state.update(apply_claude_prompt_cache(req_body))
-
-                ModelClient._validate_conversation_request(
-                    body, history, prepare_body=_prepare_claude_body
+                body, thinking_params, cache_state = ModelClient._build_claude_request_body(
+                    system_prompt=system_prompt, history=history,
+                    model=model, base_url=base_url, prov_name=prov_name,
+                    max_tokens=max_tokens, stream=False,
                 )
                 write_model_trace("model_request", {
                     "trace_id": trace_id,
@@ -1358,18 +1451,11 @@ class ModelClient:
                     break
 
                 if resp.status_code != 200:
-                    error_text = redact_sensitive_text(resp.text or '')
-                    write_model_trace("model_error", {
-                        "trace_id": trace_id,
-                        "provider_format": "claude",
-                        "model": model,
-                        "status_code": resp.status_code,
-                        "error": error_text,
-                    })
-                    ModelClient._raise_conversation_request_error(
-                        history, f"Claude API error ({resp.status_code}): {error_text}",
+                    return None, ModelClient._record_http_error(
+                        label="Claude", provider_format="claude", model=model,
+                        status_code=resp.status_code, raw_error=resp.text or '',
+                        history=history, trace_id=trace_id, stream=False,
                     )
-                    return None, f"Claude API error ({resp.status_code}): {error_text}"
 
                 data = resp.json()
                 if data.get("error"):
@@ -1385,14 +1471,10 @@ class ModelClient:
                 )
 
                 if text or native_tools.has_calls():
-                    write_model_trace("model_response", {
-                        "trace_id": trace_id,
-                        "provider_format": "claude",
-                        "model": model,
-                        "stream": False,
-                        "response": text,
-                        "usage": usage_sink[0] if usage_sink else None,
-                    })
+                    ModelClient._trace_model_response(
+                        provider_format="claude", model=model,
+                        response=text, usage_sink=usage_sink, trace_id=trace_id,
+                    )
                     return text, None
 
                 logger.warning(
@@ -1408,16 +1490,12 @@ class ModelClient:
             ModelClient._raise_conversation_request_error(history, "网络超时了，用户稍后再试试")
             return None, "网络超时了，用户稍后再试试"
         except Exception as e:
-            err_msg = str(e)
-            logger.error(f"Claude Non-Stream Error: {err_msg}")
-            write_model_trace("model_error", {
-                "trace_id": trace_id,
-                "provider_format": "claude",
-                "model": model,
-                "error": format_provider_exception(e),
-            })
-            ModelClient._raise_conversation_request_error(history, format_provider_exception(e))
-            return None, format_provider_exception(e)
+            formatted, _ = ModelClient._record_provider_exception(
+                e, log_prefix="Claude Non-Stream Error",
+                provider_format="claude", model=model,
+                history=history, trace_id=trace_id, stream=False,
+            )
+            return None, formatted
 
     @staticmethod
     async def fetch_knowledge(prov_name: str, api_key: str, base_url: str, api_format: str = 'openai') -> list:
@@ -1776,18 +1854,13 @@ class ModelClient:
         except AttachmentContextError:
             raise
         except Exception as e:
-            err_msg = str(e)
-            logger.error(f"Stream Think Error: {err_msg}")
-            write_model_trace("model_error", {
-                "trace_id": trace_id,
-                "provider": prov_name,
-                "provider_format": api_format,
-                "model": model,
-                "stream": True,
-                "error": format_provider_exception(e),
-            })
-            ModelClient._raise_conversation_request_error(history, format_provider_exception(e))
-            yield format_provider_exception(e)
+            formatted, _ = ModelClient._record_provider_exception(
+                e, log_prefix="Stream Think Error",
+                provider_format=api_format, model=model,
+                history=history, trace_id=trace_id, prov_name=prov_name,
+                stream=True,
+            )
+            yield formatted
     
     @staticmethod
     async def _stream_gemini(api_key: str, base_url: str, model: str,
@@ -1798,37 +1871,13 @@ class ModelClient:
         """Google 原生 Gemini 流式回复（Gemini / Vertex 通用）"""
         import httpx
 
-        # 构建 Gemini 格式消息
-        contents = []
-        for msg in ModelClient.clean_memories(history):
-            role = 'model' if msg['role'] == 'assistant' else 'user'
-            parts = ModelClient._to_gemini_parts(msg['content'])
-            if parts:
-                contents.append({"role": role, "parts": parts})
-
         url = f"{base_url.rstrip('/')}/models/{model}:streamGenerateContent?alt=sse"
         headers = {**PROVIDER_HTTP_HEADERS, "Accept": "text/event-stream", "x-goog-api-key": api_key}
-        body = {
-            "contents": contents,
-            "generationConfig": {
-                "temperature": 0.7
-            },
-            "safetySettings": [
-                {"category": "HARM_CATEGORY_HARASSMENT", "threshold": "BLOCK_NONE"},
-                {"category": "HARM_CATEGORY_HATE_SPEECH", "threshold": "BLOCK_NONE"},
-                {"category": "HARM_CATEGORY_SEXUALLY_EXPLICIT", "threshold": "BLOCK_NONE"},
-                {"category": "HARM_CATEGORY_DANGEROUS_CONTENT", "threshold": "BLOCK_NONE"}
-            ]
-        }
-        if system_prompt:
-            body["systemInstruction"] = {"parts": [{"text": system_prompt}]}
-        if max_tokens is not None:
-            body["generationConfig"]["maxOutputTokens"] = max_tokens
-        thinking_params = ModelClient._build_thinking_params(
-            'gemini', model, base_url, prov_name
+        body, thinking_params = ModelClient._build_gemini_request_body(
+            system_prompt=system_prompt, history=history,
+            model=model, base_url=base_url, prov_name=prov_name,
+            max_tokens=max_tokens,
         )
-        ModelClient._merge_thinking_params(body, thinking_params)
-        ModelClient._validate_conversation_request(body, history)
         write_model_trace("model_request", {
             "trace_id": trace_id,
             "provider_format": "gemini",
@@ -1863,18 +1912,11 @@ class ModelClient:
                             and ModelClient._strip_thinking_params(body, thinking_params, prov_name, model)
                         ):
                             continue
-                        write_model_trace("model_error", {
-                            "trace_id": trace_id,
-                            "provider_format": "gemini",
-                            "model": model,
-                            "stream": True,
-                            "status_code": resp.status_code,
-                            "error": error_text,
-                        })
-                        ModelClient._raise_conversation_request_error(
-                            history, f"Gemini API error ({resp.status_code}): {error_text}",
+                        yield ModelClient._record_http_error(
+                            label="Gemini", provider_format="gemini", model=model,
+                            status_code=resp.status_code, raw_error=error_text,
+                            history=history, trace_id=trace_id, stream=True,
                         )
-                        yield f"Gemini API error ({resp.status_code}): {error_text}"
                         return
                     
                     async for payload in ModelClient._iter_sse_payloads(resp):
@@ -1890,12 +1932,8 @@ class ModelClient:
                             logger.info(f"Gemini stream done after {event_count} events, {text_event_count} text events")
                             break
 
-                        try:
-                            data = json.loads(payload)
-                        except json.JSONDecodeError:
-                            if getattr(history, 'require_complete', False) or native_tools.current_response() is not None:
-                                raise AttachmentContextError('模型响应流包含损坏的数据，原文归档保留。')
-                            logger.debug(f"Gemini SSE parse failed: {payload[:200]}")
+                        data = ModelClient._parse_sse_json(payload, history, "Gemini")
+                        if data is None:
                             continue
 
                         if data.get("error"):
@@ -1952,16 +1990,11 @@ class ModelClient:
             ModelClient._raise_conversation_request_error(history, "Gemini 流式连接超时。")
             yield "📖 Gemini 流式连接超时，像是线路在回复途中被中断了，请稍后再试试"
         except Exception as e:
-            safe_err = redact_sensitive_text(str(e))
-            logger.error(f"Gemini Stream Error: {safe_err}")
-            write_model_trace("model_error", {
-                "trace_id": trace_id,
-                "provider_format": "gemini",
-                "model": model,
-                "stream": True,
-                "error": format_provider_exception(e),
-            })
-            ModelClient._raise_conversation_request_error(history, format_provider_exception(e))
+            _, safe_err = ModelClient._record_provider_exception(
+                e, log_prefix="Gemini Stream Error",
+                provider_format="gemini", model=model,
+                history=history, trace_id=trace_id, stream=True,
+            )
             yield f"Gemini 连接失败: {safe_err[:150]}"
     
     @staticmethod
@@ -1973,47 +2006,18 @@ class ModelClient:
         """Claude (Anthropic) 流式回复"""
         import httpx
 
-        messages = []
-        for msg in ModelClient.clean_memories(history):
-            # Claude 消息仅支持 user/assistant；系统旁白（[系统操作] 前缀）降级为 user 保留内容
-            role = 'user' if msg['role'] == 'system' else msg['role']
-            messages.append({
-                "role": role,
-                "content": ModelClient._to_claude_content(msg['content'])
-            })
-
         url = f"{base_url.rstrip('/')}/messages"
         headers = {
             **PROVIDER_HTTP_HEADERS,
             "x-api-key": api_key,
             "anthropic-version": "2023-06-01",
-            "content-type": "application/json"
+            "content-type": "application/json",
+            "accept": "text/event-stream",
         }
-        headers["accept"] = "text/event-stream"
-        body = {
-            "model": model,
-            "messages": messages,
-            "stream": True,
-            "max_tokens": max_tokens if max_tokens is not None else CLAUDE_DEFAULT_MAX_TOKENS,
-        }
-        if system_prompt:
-            body["system"] = system_prompt
-        # Claude 的思考参数会连带把 max_tokens 抬到 budget 之上（API 硬性要求）。
-        thinking_params = ModelClient._build_thinking_params(
-            'claude', model, base_url, prov_name
-        )
-        if thinking_params and max_tokens is not None:
-            budget = thinking_params["thinking"]["budget_tokens"]
-            thinking_params["max_tokens"] = max(max_tokens, budget + CLAUDE_THINKING_ANSWER_HEADROOM)
-        ModelClient._merge_thinking_params(body, thinking_params)
-        cache_state: Dict[str, Any] = {}
-
-        def _prepare_claude_body(req_body: Dict[str, Any]) -> None:
-            if ModelClient._should_apply_claude_prompt_cache(prov_name, model):
-                cache_state.update(apply_claude_prompt_cache(req_body))
-
-        ModelClient._validate_conversation_request(
-            body, history, prepare_body=_prepare_claude_body
+        body, thinking_params, cache_state = ModelClient._build_claude_request_body(
+            system_prompt=system_prompt, history=history,
+            model=model, base_url=base_url, prov_name=prov_name,
+            max_tokens=max_tokens, stream=True,
         )
         write_model_trace("model_request", {
             "trace_id": trace_id,
@@ -2055,18 +2059,11 @@ class ModelClient:
                             and ModelClient._strip_claude_prompt_cache(body, cache_state, prov_name, model)
                         ):
                             continue
-                        write_model_trace("model_error", {
-                            "trace_id": trace_id,
-                            "provider_format": "claude",
-                            "model": model,
-                            "stream": True,
-                            "status_code": resp.status_code,
-                            "error": error_text,
-                        })
-                        ModelClient._raise_conversation_request_error(
-                            history, f"Claude API error ({resp.status_code}): {error_text}",
+                        yield ModelClient._record_http_error(
+                            label="Claude", provider_format="claude", model=model,
+                            status_code=resp.status_code, raw_error=error_text,
+                            history=history, trace_id=trace_id, stream=True,
                         )
-                        yield f"Claude API error ({resp.status_code}): {error_text}"
                         return
                     
                     async for payload in ModelClient._iter_sse_payloads(resp):
@@ -2074,12 +2071,8 @@ class ModelClient:
                             finished = True
                             break
 
-                        try:
-                            data = json.loads(payload)
-                        except json.JSONDecodeError:
-                            if getattr(history, 'require_complete', False) or native_tools.current_response() is not None:
-                                raise AttachmentContextError('模型响应流包含损坏的数据，原文归档保留。')
-                            logger.debug(f"Claude SSE parse failed: {payload[:200]}")
+                        data = ModelClient._parse_sse_json(payload, history, "Claude")
+                        if data is None:
                             continue
 
                         if data.get("error"):
@@ -2125,16 +2118,11 @@ class ModelClient:
             ModelClient._raise_conversation_request_error(history, "Claude 流式连接超时。")
             yield "📖 Claude 流式连接超时，线路可能在回复途中被打断了，请稍后再试试"
         except Exception as e:
-            safe_err = redact_sensitive_text(str(e))
-            logger.error(f"Claude Stream Error: {safe_err}")
-            write_model_trace("model_error", {
-                "trace_id": trace_id,
-                "provider_format": "claude",
-                "model": model,
-                "stream": True,
-                "error": format_provider_exception(e),
-            })
-            ModelClient._raise_conversation_request_error(history, format_provider_exception(e))
+            _, safe_err = ModelClient._record_provider_exception(
+                e, log_prefix="Claude Stream Error",
+                provider_format="claude", model=model,
+                history=history, trace_id=trace_id, stream=True,
+            )
             yield f"Claude 连接失败: {safe_err[:150]}"
 
     @staticmethod
@@ -2236,35 +2224,26 @@ class ModelClient:
                 f"elapsed={time.monotonic() - started_at:.2f}s, "
                 f"max_tokens_param={max_tokens}"
             )
-            write_model_trace("model_response", {
-                "trace_id": trace_id,
-                "provider": prov_name,
-                "provider_format": api_format,
-                "model": model,
-                "stream": False,
-                "finish_reason": finish_reason,
-                "elapsed_seconds": time.monotonic() - started_at,
-                "response": content,
-                "usage": usage_sink[0] if usage_sink else None,
-            })
+            ModelClient._trace_model_response(
+                provider_format=api_format, model=model,
+                response=content, usage_sink=usage_sink,
+                trace_id=trace_id, prov_name=prov_name,
+                extra={
+                    "finish_reason": finish_reason,
+                    "elapsed_seconds": time.monotonic() - started_at,
+                },
+            )
             return content, None
         except AttachmentContextError:
             raise
         except Exception as e:
-            err_msg = str(e)
-            logger.error(
-                f"Think Error: provider={prov_name}, model={model}, "
-                f"api_format={api_format}, error_type={type(e).__name__}, error={err_msg}"
+            formatted, _ = ModelClient._record_provider_exception(
+                e,
+                log_prefix=f"Think Error: provider={prov_name}, model={model}, api_format={api_format}, error_type={type(e).__name__}",
+                provider_format=api_format, model=model,
+                history=history, trace_id=trace_id, prov_name=prov_name,
+                stream=False,
             )
-            write_model_trace("model_error", {
-                "trace_id": trace_id,
-                "provider": prov_name,
-                "provider_format": api_format,
-                "model": model,
-                "stream": False,
-                "error": format_provider_exception(e),
-            })
-            ModelClient._raise_conversation_request_error(history, format_provider_exception(e))
-            return None, format_provider_exception(e)
+            return None, formatted
 
 # --- ☆ 全局消息记录器 ☆ ---

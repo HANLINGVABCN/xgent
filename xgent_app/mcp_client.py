@@ -14,6 +14,8 @@ import json
 import logging
 import os
 import shutil
+import signal
+import subprocess
 import time
 from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 from urllib.parse import urljoin, urlsplit, urlunsplit
@@ -418,6 +420,11 @@ class StdioMcpTransport(BaseMcpTransport):
         cwd = self.cwd or None
         if cwd and not os.path.isdir(cwd):
             raise McpError(f"stdio 工作目录不存在：{cwd}")
+        spawn_kwargs: Dict[str, Any] = {}
+        if os.name != "nt":
+            spawn_kwargs["start_new_session"] = True
+        else:
+            spawn_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
         try:
             self._process = await asyncio.create_subprocess_exec(
                 resolved,
@@ -427,6 +434,7 @@ class StdioMcpTransport(BaseMcpTransport):
                 stderr=asyncio.subprocess.PIPE,
                 env=merged_env,
                 cwd=cwd,
+                **spawn_kwargs,
             )
         except FileNotFoundError as exc:
             raise McpError(f"找不到 MCP 可执行文件：{self.command}") from exc
@@ -610,13 +618,11 @@ class StdioMcpTransport(BaseMcpTransport):
                 with contextlib.suppress(Exception):
                     await asyncio.wait_for(proc.wait(), timeout=1.5)
             if proc.returncode is None:
-                with contextlib.suppress(ProcessLookupError, OSError):
-                    proc.terminate()
+                await self._terminate_process_group(proc, force=False)
                 with contextlib.suppress(Exception):
                     await asyncio.wait_for(proc.wait(), timeout=1.5)
             if proc.returncode is None:
-                with contextlib.suppress(ProcessLookupError, OSError):
-                    proc.kill()
+                await self._terminate_process_group(proc, force=True)
                 with contextlib.suppress(Exception):
                     await asyncio.wait_for(proc.wait(), timeout=1.0)
         for task in (self._stdout_task, self._stderr_task):
@@ -626,6 +632,35 @@ class StdioMcpTransport(BaseMcpTransport):
                     await task
         self._stdout_task = None
         self._stderr_task = None
+
+    @staticmethod
+    async def _terminate_process_group(proc: asyncio.subprocess.Process, *, force: bool) -> None:
+        """按进程组终止 stdio MCP 子进程树，避免 npx/uvx 等留下孤儿孙进程。"""
+        if proc.returncode is not None:
+            return
+        if os.name != "nt":
+            sig = signal.SIGKILL if force else signal.SIGTERM
+            try:
+                os.killpg(os.getpgid(proc.pid), sig)
+                return
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
+        elif force and proc.pid:
+            try:
+                killer = await asyncio.create_subprocess_exec(
+                    "taskkill", "/F", "/T", "/PID", str(proc.pid),
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.DEVNULL,
+                )
+                await asyncio.wait_for(killer.wait(), timeout=2.0)
+                return
+            except Exception:
+                pass
+        with contextlib.suppress(ProcessLookupError, OSError):
+            if force:
+                proc.kill()
+            else:
+                proc.terminate()
 
 
 class StreamableHttpMcpTransport(BaseMcpTransport):

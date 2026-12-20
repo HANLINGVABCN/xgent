@@ -253,3 +253,75 @@ class SearchClientPoolingRetryTests(unittest.IsolatedAsyncioTestCase):
                 await _post_json("https://api.tavily.com/search", {"query": "hi"}, "tvly-key")
         self.assertEqual(1, fake_client.post.await_count)
         await close_search_client()
+
+
+class PartAStabilityTests(SectionsProbeMixin, unittest.TestCase):
+    def test_atomic_write_and_trigger_output_file_cap(self):
+        result = self.run_probe(self.SECTIONS_PREAMBLE + r'''
+import asyncio, os, sys
+from pathlib import Path
+
+async def run():
+    # 1. Atomic write_file + edit_file leaves zero temp files and preserves exact content
+    work = Path(ns['AgentExecutor'].WORK_DIR) / 'workspace'
+    work.mkdir(parents=True, exist_ok=True)
+    target = work / 'atomic_probe.txt'
+    res_w = await ns['AgentExecutor'].write_file(str(target), 'line1\nline2\n', native_content=True)
+    res_e = await ns['AgentExecutor'].edit_file('', explicit_path=str(target), native_edit=('line2', 'line2_updated'))
+    leftover_tmp = [p.name for p in work.glob('.xgent-write-*')]
+    final_content = target.read_text(encoding='utf-8')
+
+    # 2. Trigger command output file is capped cleanly and cleans _processes
+    orig_cap = ns['SelfTriggerManager'].MAX_OUTPUT_FILE_BYTES
+    ns['SelfTriggerManager'].MAX_OUTPUT_FILE_BYTES = 4096
+    try:
+        cmd = f'"{sys.executable}" -c "print(\'X\' * 20000)"'
+        task = {'id': 'cap_task_1', 'command': cmd, 'chat_id': 1, 'conversation_id': 'global_memory', 'condition_expr': ''}
+        trig_res = await ns['SelfTriggerManager']._run_trigger_command(task, 'run_cap_1')
+        out_file = Path(trig_res['output_path'])
+        out_text = out_file.read_text(encoding='utf-8')
+        proc_cleaned = 'cap_task_1' not in ns['SelfTriggerManager']._processes
+    finally:
+        ns['SelfTriggerManager'].MAX_OUTPUT_FILE_BYTES = orig_cap
+
+    print(json.dumps({
+        'write_bytes': res_w['bytes'],
+        'edit_ok': res_e['success'],
+        'leftover_tmp': leftover_tmp,
+        'final_content': final_content,
+        'trig_status': trig_res['status'],
+        'has_cap_notice': '上限，后续输出已省略写入磁盘' in out_text,
+        'out_file_size': len(out_text.encode('utf-8')),
+        'proc_cleaned': proc_cleaned,
+    }))
+
+asyncio.run(run())
+''')
+        self.assertTrue(result['edit_ok'])
+        self.assertEqual([], result['leftover_tmp'])
+        self.assertEqual('line1\nline2_updated\n', result['final_content'])
+        self.assertEqual('completed', result['trig_status'])
+        self.assertTrue(result['has_cap_notice'])
+        self.assertLess(result['out_file_size'], 12000)
+        self.assertTrue(result['proc_cleaned'])
+
+    def test_web_outbox_deleted_conversations_is_bounded(self):
+        from xgent_app.web_bridge import WebOutbox
+
+        outbox = WebOutbox()
+        for i in range(700):
+            outbox.put({'type': 'conversation_deleted', 'conversation_id': f'cid_{i}'})
+        self.assertLessEqual(len(outbox._deleted_conversations), outbox._max_deleted_conversations)
+        self.assertEqual(512, len(outbox._deleted_conversations))
+        self.assertIn('cid_699', outbox._deleted_conversations)
+        self.assertNotIn('cid_0', outbox._deleted_conversations)
+        outbox.close()
+
+    def test_mcp_stdio_terminate_process_group_exists_and_handles_exited_proc(self):
+        from types import SimpleNamespace
+        from xgent_app.mcp_client import StdioMcpTransport
+
+        exited = SimpleNamespace(returncode=0, pid=999999)
+        asyncio.run(StdioMcpTransport._terminate_process_group(exited, force=False))
+        asyncio.run(StdioMcpTransport._terminate_process_group(exited, force=True))
+

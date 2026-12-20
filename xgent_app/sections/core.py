@@ -260,7 +260,10 @@ async def download_telegram_file(telegram_obj, destination=None):
                 if destination is not None:
                     await asyncio.to_thread(shutil.copyfile, host_path, destination)
                     return destination
-                return await loop.run_in_executor(None, lambda: open(host_path, 'rb').read())
+                def _read_local_bytes() -> bytes:
+                    with open(host_path, 'rb') as local_file:
+                        return local_file.read()
+                return await loop.run_in_executor(None, _read_local_bytes)
             except FileNotFoundError:
                 logger.warning(f"本地 API 文件宿主机路径不存在，回退原生下载: {host_path}")
         # 路径不符合预期或宿主机文件不存在，回退到 PTB 原生下载
@@ -274,7 +277,7 @@ async def download_telegram_file(telegram_obj, destination=None):
                     response.raise_for_status()
                     with open(destination, 'wb') as output:
                         async for chunk in response.aiter_bytes(64 * 1024):
-                            output.write(chunk)
+                            await asyncio.to_thread(output.write, chunk)
             return destination
         return bytes(await file_obj.download_as_bytearray())
 

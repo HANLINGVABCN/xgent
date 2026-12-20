@@ -1430,6 +1430,7 @@ class SelfTriggerManager:
     REPEAT_DUPLICATE_BACKOFF_MAX_SECONDS = 300.0
     DEFAULT_TIMEZONE = os.getenv('TRIGGER_TIMEZONE', 'Asia/Shanghai')
     MAX_CAPTURE_CHARS = 200000
+    MAX_OUTPUT_FILE_BYTES = 50 * 1024 * 1024  # 50 MiB 单次触发器落盘上限，防失控日志撑爆磁盘
     # 触发器命令没有时间上限：tail -f、长时数据迁移等可以真·长跑，不设死线、
     # 不因耗时杀任务。同一任务由 _task_lock 单飞守卫（_launch_runtime 保证上次
     # 没跑完就跳过本次调度），不同任务之间目前不设并发上限——个人 bot 场景任务
@@ -2511,37 +2512,76 @@ class SelfTriggerManager:
             **kwargs,
         )
         cls._processes[task['id']] = process
+        written_file_bytes = 0
+        file_truncated = False
+        file_limit = max(4096, int(getattr(cls, 'MAX_OUTPUT_FILE_BYTES', 50 * 1024 * 1024)))
+        pending_writes: List[str] = []
+        pending_bytes = 0
 
-        with open(output_path, 'w', encoding='utf-8', errors='replace') as output_file:
-            output_file.write(f"Command:\n{command}\n\nStarted at: {datetime.now().isoformat(timespec='seconds')}\n\nOutput:\n")
-            if process.stdout is None:
-                raise RuntimeError('触发器子进程没有可读的 stdout')
-            while True:
-                # 触发器命令没有时间上限（见类头说明）：读到自然 EOF 或条件命中
-                # 为止，不设死线，不因耗时杀任务。
-                chunk = await process.stdout.read(4096)
-                if not chunk:
-                    break
-                text_chunk = decoder.decode(chunk)
-                output_file.write(text_chunk)
-                if captured_length < cls.MAX_CAPTURE_CHARS:
-                    remaining = cls.MAX_CAPTURE_CHARS - captured_length
-                    captured_parts.append(text_chunk[:remaining])
-                    captured_length += min(len(text_chunk), remaining)
-                    if len(text_chunk) > remaining:
+        def _flush_file(handle, parts: List[str]) -> None:
+            if parts:
+                handle.write(''.join(parts))
+
+        try:
+            with open(output_path, 'w', encoding='utf-8', errors='replace') as output_file:
+                header_text = (
+                    f"Command:\n{command}\n\n"
+                    f"Started at: {datetime.now().isoformat(timespec='seconds')}\n\nOutput:\n"
+                )
+                await asyncio.to_thread(output_file.write, header_text)
+                if process.stdout is None:
+                    raise RuntimeError('触发器子进程没有可读的 stdout')
+                while True:
+                    # 触发器命令没有时间上限（见类头说明）：读到自然 EOF 或条件命中
+                    # 为止，不设死线，不因耗时杀任务。
+                    chunk = await process.stdout.read(4096)
+                    if not chunk:
+                        break
+                    text_chunk = decoder.decode(chunk)
+                    if not file_truncated:
+                        chunk_size = len(text_chunk.encode('utf-8', errors='replace'))
+                        if written_file_bytes + chunk_size <= file_limit:
+                            pending_writes.append(text_chunk)
+                            pending_bytes += chunk_size
+                            written_file_bytes += chunk_size
+                        else:
+                            file_truncated = True
+                            pending_writes.append(
+                                f"\n\n[触发器存档输出已达 {file_limit // (1024 * 1024) or 1}MB 上限，后续输出已省略写入磁盘]\n"
+                            )
+                            await asyncio.to_thread(_flush_file, output_file, pending_writes)
+                            pending_writes.clear()
+                            pending_bytes = 0
+                        if pending_bytes >= 65536:
+                            await asyncio.to_thread(_flush_file, output_file, pending_writes)
+                            pending_writes.clear()
+                            pending_bytes = 0
+                    if captured_length < cls.MAX_CAPTURE_CHARS:
+                        remaining = cls.MAX_CAPTURE_CHARS - captured_length
+                        captured_parts.append(text_chunk[:remaining])
+                        captured_length += min(len(text_chunk), remaining)
+                        if len(text_chunk) > remaining:
+                            output_truncated = True
+                    else:
                         output_truncated = True
-                else:
-                    output_truncated = True
-                if condition and not matched and condition.feed(text_chunk):
-                    matched = True
-                    await terminate_async_process(process)
-            final_text = decoder.decode(b'', final=True)
-            if final_text:
-                output_file.write(final_text)
-                if captured_length < cls.MAX_CAPTURE_CHARS:
-                    captured_parts.append(final_text[:cls.MAX_CAPTURE_CHARS - captured_length])
-            await process.wait()
-            output_file.write(f"\n\nFinished at: {datetime.now().isoformat(timespec='seconds')}\nExit code: {process.returncode}\n")
+                    if condition and not matched and condition.feed(text_chunk):
+                        matched = True
+                        await terminate_async_process(process)
+                final_text = decoder.decode(b'', final=True)
+                if final_text:
+                    if not file_truncated:
+                        pending_writes.append(final_text)
+                    if captured_length < cls.MAX_CAPTURE_CHARS:
+                        captured_parts.append(final_text[:cls.MAX_CAPTURE_CHARS - captured_length])
+                await process.wait()
+                pending_writes.append(
+                    f"\n\nFinished at: {datetime.now().isoformat(timespec='seconds')}\nExit code: {process.returncode}\n"
+                )
+                await asyncio.to_thread(_flush_file, output_file, pending_writes)
+                pending_writes.clear()
+        finally:
+            if cls._processes.get(task['id']) is process:
+                cls._processes.pop(task['id'], None)
 
         output = ''.join(captured_parts).strip() or '(无输出)'
         if output_truncated:

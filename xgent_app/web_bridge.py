@@ -253,7 +253,8 @@ class WebOutbox:
         self._lock = threading.Lock()
         self._changed = threading.Condition(self._lock)
         self._inflight = collections.OrderedDict()
-        self._deleted_conversations = set()
+        self._deleted_conversations = collections.OrderedDict()
+        self._max_deleted_conversations = 512
         self._inflight_bytes = 0
         self._queues: Dict["queue.Queue[Optional[Dict[str, Any]]]", bool] = {}
         self._closed = threading.Event()
@@ -289,7 +290,11 @@ class WebOutbox:
         with self._lock:
             cid = saved.get('conversation_id')
             if saved.get('type') == 'conversation_deleted':
-                self._deleted_conversations.add(cid)
+                if cid is not None:
+                    self._deleted_conversations[cid] = True
+                    self._deleted_conversations.move_to_end(cid)
+                    while len(self._deleted_conversations) > self._max_deleted_conversations:
+                        self._deleted_conversations.popitem(last=False)
                 self._events = collections.deque((event, n) for event, n in self._events if event['frame'].get('conversation_id') != cid)
                 self._event_bytes = sum(n for _, n in self._events)
             elif cid in self._deleted_conversations:

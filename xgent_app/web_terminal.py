@@ -207,9 +207,11 @@ class TerminalManager:
             session.condition.notify_all()
 
     def _pump(self, session):
+        idle_expired = False
         try:
             while not session.closed:
                 if time.time() - session.last_activity > self.idle_timeout:
+                    idle_expired = True
                     break
                 readable, _, _ = select.select([session.master_fd], [], [], .5)
                 if not readable: continue
@@ -223,6 +225,15 @@ class TerminalManager:
             pass
         finally:
             self._terminate(session)
+            if idle_expired:
+                removed = False
+                with self._lock:
+                    if self._sessions.get(session.id) is session:
+                        self._sessions.pop(session.id, None)
+                        removed = True
+                if removed:
+                    logger.info("终端空闲超时自动关闭 sid=%s pid=%s",
+                                session.id[:_LOG_SID_LEN], session.pid)
 
     def read_frames(self, session_id, after=0, timeout=1.0):
         session = self.get(session_id)

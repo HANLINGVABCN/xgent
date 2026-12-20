@@ -934,22 +934,54 @@ class AgentExecutor:
             return str(target)
         return cls._map_conversation_path(cleaned)
 
+    @staticmethod
+    def _atomic_write_text(target_path: str, content: str, *, newline: Optional[str] = None) -> None:
+        """同目录临时文件 + fsync + os.replace 原子落盘，保留既有权限位。"""
+        parent = os.path.dirname(target_path) or '.'
+        os.makedirs(parent, exist_ok=True)
+        existing_mode: Optional[int] = None
+        if os.name != 'nt':
+            with contextlib.suppress(OSError):
+                existing_mode = os.stat(target_path).st_mode & 0o777
+        tmp_path: Optional[str] = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode='w',
+                encoding='utf-8',
+                newline=newline,
+                dir=parent,
+                prefix='.xgent-write-',
+                suffix='.tmp',
+                delete=False,
+            ) as f:
+                tmp_path = f.name
+                f.write(content)
+                f.flush()
+                os.fsync(f.fileno())
+            if existing_mode is not None:
+                with contextlib.suppress(OSError):
+                    os.chmod(tmp_path, existing_mode)
+            os.replace(tmp_path, target_path)
+            tmp_path = None
+        finally:
+            if tmp_path is not None:
+                with contextlib.suppress(OSError):
+                    os.unlink(tmp_path)
+
     @classmethod
     async def write_file(cls, requested_path: str, content: str, *, native_content=False) -> Dict[str, Any]:
-        """将文件真实写入服务器。"""
+        """将文件真实写入服务器（原子替换，防止中途中断破坏原文件）。"""
         target_path = cls.resolve_write_path(requested_path)
         existed = os.path.exists(target_path)
         byte_size = len(content.encode('utf-8'))
 
-        def _write():
-            parent = os.path.dirname(target_path)
-            if parent:
-                os.makedirs(parent, exist_ok=True)
-            with open(target_path, 'w', encoding='utf-8', newline='' if native_content else None) as f:
-                f.write(content)
-
         loop = asyncio.get_running_loop()
-        await loop.run_in_executor(None, _write)
+        await loop.run_in_executor(
+            None,
+            lambda: cls._atomic_write_text(
+                target_path, content, newline='' if native_content else None,
+            ),
+        )
         return {
             'path': target_path,
             'existed': existed,
@@ -1003,7 +1035,7 @@ class AgentExecutor:
             sample: Optional[bytes] = None
             if os.path.getsize(target_path) <= cls.EDIT_SNIFF_MAX_BYTES:
                 sample = await asyncio.get_running_loop().run_in_executor(
-                    None, lambda: open(target_path, 'rb').read()
+                    None, Path(target_path).read_bytes
                 )
             if sample is None or cls.decode_text_file(sample) is None:
                 msg = f"非文本文件，拒绝原地编辑: {to_display_path(target_path)}"
@@ -1062,8 +1094,9 @@ class AgentExecutor:
                 shutil.copy2(target_path, backup_path)
             except Exception:
                 backup_path = ''
-            with open(target_path, 'w', encoding='utf-8', newline='' if native_edit is not None else None) as f:
-                f.write(new_content)
+            cls._atomic_write_text(
+                target_path, new_content, newline='' if native_edit is not None else None,
+            )
             return backup_path
 
         try:
@@ -1501,7 +1534,7 @@ class AgentExecutor:
             )
 
         loop = asyncio.get_running_loop()
-        raw_content = await loop.run_in_executor(None, lambda: open(target_path, 'rb').read())
+        raw_content = await loop.run_in_executor(None, Path(target_path).read_bytes)
 
         looks_like_text = cls.is_text_file(target_path, mime_type)
         text_content: Optional[str] = None

@@ -166,6 +166,11 @@ async def periodic_memory_maintenance(
     """Wait one interval, then perform best-effort maintenance forever."""
     while True:
         await asyncio.sleep(interval_seconds)
+        try:
+            from xgent_app.web_terminal import get_terminal_manager
+            await asyncio.to_thread(get_terminal_manager().cleanup_idle)
+        except Exception:
+            logger.debug("idle terminal cleanup failed", exc_info=True)
         await trim_process_memory_async()
 
 
