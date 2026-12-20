@@ -1036,6 +1036,7 @@ class ModelClient:
             async with ModelClient._http_client_context() as client:
                 # 最多两轮：第一轮带思考参数，被拒时去掉参数重开一次流。
                 for attempt in range(2):
+                    await ModelClient._before_request(history)
                     async with client.stream(
                         "POST",
                         url,
@@ -1269,8 +1270,8 @@ class ModelClient:
             ModelClient._raise_conversation_request_error(history, "网络超时了，用户稍后再试试")
             return None, "网络超时了，用户稍后再试试"
         except Exception as e:
-            err_msg = str(e)
-            logger.error(f"Gemini Non-Stream Error: {err_msg}")
+            safe_err = redact_sensitive_text(str(e))
+            logger.error(f"Gemini Non-Stream Error: {safe_err}")
             write_model_trace("model_error", {
                 "trace_id": trace_id,
                 "provider_format": "gemini",
@@ -1520,9 +1521,10 @@ class ModelClient:
         headers = {**PROVIDER_HTTP_HEADERS, "Accept": "application/json", "x-goog-api-key": api_key}
         models: List[str] = []
         page_token: Optional[str] = None
+        seen_tokens: set = set()
 
         async with ModelClient._http_client_context() as client:
-            while True:
+            for _ in range(20):
                 params: Dict[str, Any] = {"pageSize": 1000}
                 if page_token:
                     params["pageToken"] = page_token
@@ -1557,9 +1559,11 @@ class ModelClient:
                     if name and 'embedding' not in name.lower():
                         models.append(name)
 
-                page_token = data.get('nextPageToken') if isinstance(data, dict) else None
-                if not page_token:
+                next_token = data.get('nextPageToken') if isinstance(data, dict) else None
+                if not next_token or next_token in seen_tokens:
                     break
+                seen_tokens.add(next_token)
+                page_token = next_token
 
         return sorted(set(models))
 
@@ -1733,6 +1737,7 @@ class ModelClient:
                 ):
                     if max_tokens is None:
                         request_kwargs.pop("max_tokens", None)
+                    await ModelClient._before_request(history)
                     stream = await ModelClient._chat_completions_api(client).create(
                         **request_kwargs,
                         stream_options={"include_usage": True}
@@ -1741,6 +1746,7 @@ class ModelClient:
                     raise
                 else:
                     logger.info(f"Provider {prov_name} does not support stream usage metadata; retrying without it")
+                    await ModelClient._before_request(history)
                     stream = await ModelClient._chat_completions_api(client).create(**request_kwargs)
             
             # 用 async with 持有 stream：async for 中途抛错或生成器被提前关闭时，
@@ -1840,6 +1846,7 @@ class ModelClient:
             async with ModelClient._http_client_context() as client:
               # 最多两轮：第一轮带思考参数，被拒时去掉参数重开一次流。
               for attempt in range(2):
+                await ModelClient._before_request(history)
                 async with client.stream(
                     'POST',
                     url,
@@ -1945,7 +1952,8 @@ class ModelClient:
             ModelClient._raise_conversation_request_error(history, "Gemini 流式连接超时。")
             yield "📖 Gemini 流式连接超时，像是线路在回复途中被中断了，请稍后再试试"
         except Exception as e:
-            logger.error(f"Gemini Stream Error: {e}")
+            safe_err = redact_sensitive_text(str(e))
+            logger.error(f"Gemini Stream Error: {safe_err}")
             write_model_trace("model_error", {
                 "trace_id": trace_id,
                 "provider_format": "gemini",
@@ -1954,7 +1962,7 @@ class ModelClient:
                 "error": format_provider_exception(e),
             })
             ModelClient._raise_conversation_request_error(history, format_provider_exception(e))
-            yield f"Gemini 连接失败: {str(e)[:150]}"
+            yield f"Gemini 连接失败: {safe_err[:150]}"
     
     @staticmethod
     async def _stream_claude(api_key: str, base_url: str, model: str,
@@ -2022,6 +2030,7 @@ class ModelClient:
             async with ModelClient._http_client_context() as client:
               # 最多三轮：思考参数与 Prompt Caching 各自独立降级，互不干扰。
               for attempt in range(3):
+                await ModelClient._before_request(history)
                 async with client.stream(
                     'POST',
                     url,
@@ -2116,7 +2125,8 @@ class ModelClient:
             ModelClient._raise_conversation_request_error(history, "Claude 流式连接超时。")
             yield "📖 Claude 流式连接超时，线路可能在回复途中被打断了，请稍后再试试"
         except Exception as e:
-            logger.error(f"Claude Stream Error: {e}")
+            safe_err = redact_sensitive_text(str(e))
+            logger.error(f"Claude Stream Error: {safe_err}")
             write_model_trace("model_error", {
                 "trace_id": trace_id,
                 "provider_format": "claude",
@@ -2125,7 +2135,7 @@ class ModelClient:
                 "error": format_provider_exception(e),
             })
             ModelClient._raise_conversation_request_error(history, format_provider_exception(e))
-            yield f"Claude 连接失败: {str(e)[:150]}"
+            yield f"Claude 连接失败: {safe_err[:150]}"
 
     @staticmethod
     @capture_complete

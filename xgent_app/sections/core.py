@@ -107,7 +107,8 @@ _stop_generation_event: Optional[asyncio.Event] = None   # 停止生成事件
 _is_processing = False                                    # 处理中锁
 _compression_running = False
 _conversation_processing_lock = ConversationProcessingLock()
-_scoped_stop_events = {}
+_MAX_SCOPED_STOP_EVENTS = 256
+_scoped_stop_events: "OrderedDict[tuple, asyncio.Event]" = OrderedDict()
 _startup_commands_synced = False
 _startup_menu_sent = False
 _startup_menu_lock = asyncio.Lock()                        # 启动菜单发送锁，防止并发双发
@@ -120,7 +121,16 @@ def get_or_create_stop_event() -> asyncio.Event:
         event = get_conversations().stop_event()
         if event is not None:
             return event
-        return _scoped_stop_events.setdefault((scope.conversation_id, scope.generation, scope.run_id), asyncio.Event())
+        key = (scope.conversation_id, scope.generation, scope.run_id)
+        existing = _scoped_stop_events.get(key)
+        if existing is not None:
+            _scoped_stop_events.move_to_end(key)
+            return existing
+        created = asyncio.Event()
+        _scoped_stop_events[key] = created
+        while len(_scoped_stop_events) > _MAX_SCOPED_STOP_EVENTS:
+            _scoped_stop_events.popitem(last=False)
+        return created
     if _stop_generation_event is None:
         _stop_generation_event = asyncio.Event()
     return _stop_generation_event
@@ -393,25 +403,40 @@ def redact_sensitive_text(text: str) -> str:
     if not text:
         return text
 
-    secrets = {
-        BotConfig.TOKEN: "[REDACTED_BOT_TOKEN]",
-        BotConfig.UPDATE_GITHUB_TOKEN: "[REDACTED_UPDATE_GITHUB_TOKEN]",
-        BotConfig.TAVILY_API_KEY: "[REDACTED_TAVILY_API_KEY]",
-    }
-    for secret, replacement in secrets.items():
-        if secret:
-            text = text.replace(secret, replacement)
+    static_secrets = [
+        (BotConfig.TOKEN, "[REDACTED_BOT_TOKEN]"),
+        (BotConfig.UPDATE_GITHUB_TOKEN, "[REDACTED_UPDATE_GITHUB_TOKEN]"),
+        (BotConfig.TAVILY_API_KEY, "[REDACTED_TAVILY_API_KEY]"),
+    ]
+    for secret, replacement in sorted(
+        ((s, r) for s, r in static_secrets if s),
+        key=lambda item: len(item[0]),
+        reverse=True,
+    ):
+        text = text.replace(secret, replacement)
     # provider 的 api_key 存在数据库里，不是环境变量常量，但它同样会出现在
     # 错误响应体、trace 日志里，必须一起脱敏。
-    for secret in _runtime_secrets():
-        for variant in {secret, escape(secret, quote=False), escape(secret, quote=True)}:
+    # 1) 加锁拍快照，避免并发 HTTP/后台线程注册密钥时触发 Set changed size during iteration；
+    # 2) 按长度降序替换，防止短密钥先把长密钥的前缀/子串打断导致尾部明文泄露。
+    with _RUNTIME_SECRETS_LOCK:
+        runtime_snapshot = tuple(_RUNTIME_SECRETS)
+    for secret in sorted(runtime_snapshot, key=len, reverse=True):
+        variants = sorted(
+            {secret, escape(secret, quote=False), escape(secret, quote=True)},
+            key=len,
+            reverse=True,
+        )
+        for variant in variants:
             text = text.replace(variant, "[REDACTED_API_KEY]")
     return text
 
 
 # provider 的 api_key 在运行时才知道，这里维护一份供脱敏使用的快照。
 # 用 set 而不是每次去查数据库：脱敏在错误处理和日志热路径上，不能是 async。
+import threading as _redaction_threading
+
 _RUNTIME_SECRETS: set = set()
+_RUNTIME_SECRETS_LOCK = _redaction_threading.Lock()
 
 
 def _runtime_secrets() -> set:
@@ -420,10 +445,10 @@ def _runtime_secrets() -> set:
 
 def register_runtime_secret(value: Any) -> None:
     """登记一个需要脱敏的运行时密钥（provider api_key 等）。"""
-    for key in parse_api_keys(str(value or '')):
-        # 太短的值容易在正常文本里误伤，跳过。
-        if len(key) >= 8:
-            _RUNTIME_SECRETS.add(key)
+    keys = [key for key in parse_api_keys(str(value or '')) if len(key) >= 8]
+    if keys:
+        with _RUNTIME_SECRETS_LOCK:
+            _RUNTIME_SECRETS.update(keys)
 
 
 def register_runtime_secret_raw(value: Any) -> None:
@@ -435,12 +460,16 @@ def register_runtime_secret_raw(value: Any) -> None:
     """
     text = str(value or '')
     if text:
-        _RUNTIME_SECRETS.add(text)
+        with _RUNTIME_SECRETS_LOCK:
+            _RUNTIME_SECRETS.add(text)
 
 
 def unregister_runtime_secret_raw(value: Any) -> None:
     """从脱敏名单移除一个原样登记的密钥明文（清空上下文时调用）。"""
-    _RUNTIME_SECRETS.discard(str(value or ''))
+    text = str(value or '')
+    if text:
+        with _RUNTIME_SECRETS_LOCK:
+            _RUNTIME_SECRETS.discard(text)
 
 
 # 把 ask 协议的密钥存储接上脱敏名单：录入即登记明文，清空即移除。

@@ -66,7 +66,8 @@ def _asset_raw_info(name: str):
     if sig is None:
         return None
     cache_key = "raw:" + name
-    cached = _ASSET_MEMCACHE.get(cache_key)
+    with _ASSET_MEMCACHE_LOCK:
+        cached = _ASSET_MEMCACHE.get(cache_key)
     if cached and cached["sig"] == sig:
         return cached
     try:
@@ -84,7 +85,8 @@ def _asset_raw_info(name: str):
                 seen_deps.add(dep)
                 deps.append(dep)
     info = {"sig": sig, "hash": raw_hash, "deps": tuple(deps)}
-    _ASSET_MEMCACHE[cache_key] = info
+    with _ASSET_MEMCACHE_LOCK:
+        _ASSET_MEMCACHE[cache_key] = info
     return info
 
 
@@ -150,6 +152,7 @@ GZIP_LEVEL = 6
 
 # 静态/vendor 资源的内存缓存：文件未改动时不再读盘、不再重算哈希与压缩。
 _ASSET_MEMCACHE: Dict[str, Dict[str, Any]] = {}
+_ASSET_MEMCACHE_LOCK = threading.Lock()
 
 COMPRESSIBLE_TYPE_PREFIXES = ("text/", "application/json", "application/javascript", "image/svg+xml")
 
@@ -725,7 +728,8 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         # 自身或任意被静态 import 的子 JS 变更时自动失效，避免旧父模块引用旧子模块缓存。
         cache_key = "asset:" + name
         ver = _asset_version(name)
-        entry = _ASSET_MEMCACHE.get(cache_key)
+        with _ASSET_MEMCACHE_LOCK:
+            entry = _ASSET_MEMCACHE.get(cache_key)
         if entry is None or entry["sig"] != sig or entry.get("version") != ver:
             try:
                 with open(asset_path, "rb") as handle:
@@ -738,7 +742,8 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             entry = {"sig": sig, "version": ver, "body": body,
                      "etag": '"' + hashlib.sha256(body).hexdigest() + '"',
                      "gzip": None}
-            _ASSET_MEMCACHE[cache_key] = entry
+            with _ASSET_MEMCACHE_LOCK:
+                _ASSET_MEMCACHE[cache_key] = entry
         content_type = ('text/javascript; charset=utf-8' if name.endswith('.js') else
                         'image/svg+xml' if name.endswith('.svg') else 'text/css; charset=utf-8')
         query_v = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query).get("v")
@@ -759,11 +764,17 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         payload = entry["body"]
         gzip_body = (len(payload) >= GZIP_MIN_BYTES and self._accepts_gzip()
                      and content_type.startswith(COMPRESSIBLE_TYPE_PREFIXES))
-        if gzip_body and entry["gzip"] is None:
-            entry["gzip"] = gzip.compress(payload, GZIP_LEVEL)
-        self.send_response(200)
+        compressed = None
         if gzip_body:
-            payload = entry["gzip"]
+            with _ASSET_MEMCACHE_LOCK:
+                compressed = entry["gzip"]
+            if compressed is None:
+                compressed = gzip.compress(payload, GZIP_LEVEL)
+                with _ASSET_MEMCACHE_LOCK:
+                    entry["gzip"] = compressed
+        self.send_response(200)
+        if gzip_body and compressed is not None:
+            payload = compressed
             self.send_header('Content-Encoding', 'gzip')
         self.send_header('ETag', etag)
         self.send_header('Cache-Control', cache_control)
@@ -1732,7 +1743,8 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             self._send_json({"error": "asset missing"}, status=404)
             return
         cache_key = "vendor:" + filename
-        entry = _ASSET_MEMCACHE.get(cache_key)
+        with _ASSET_MEMCACHE_LOCK:
+            entry = _ASSET_MEMCACHE.get(cache_key)
         if entry is None or entry["sig"] != sig:
             try:
                 with open(asset_path, "rb") as handle:
@@ -1743,7 +1755,8 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             entry = {"sig": sig, "body": body,
                      "etag": '"' + hashlib.sha256(body).hexdigest() + '"',
                      "gzip": None}
-            _ASSET_MEMCACHE[cache_key] = entry
+            with _ASSET_MEMCACHE_LOCK:
+                _ASSET_MEMCACHE[cache_key] = entry
         # 静态资源内容按文件名固定，可以放心长期缓存；改版本号（文件名或加
         # query）时浏览器会当新资源处理，不用担心缓存吃到旧内容。
         # no-cache + ETag：每次协商，命中则 304，不再整包重传。
@@ -1966,6 +1979,10 @@ class WebChatServer:
         if self._thread is not None:
             self._thread.join(timeout=5.0)
             self._thread = None
+        if self._transfer_temporary is not None:
+            with contextlib.suppress(Exception):
+                self._transfer_temporary.cleanup()
+            self._transfer_temporary = None
         logger.info("Web Chat 已停止")
 
     @property

@@ -341,6 +341,12 @@ async def on_shutdown(app: Optional[Any] = None):
     except Exception as e:
         logger.error(f"关闭模型 HTTP 连接池失败: {e}")
     try:
+        from xgent_app.agent_search import close_search_client
+        await close_search_client()
+        logger.info("✅ 搜索 HTTP 连接池已关闭")
+    except Exception as e:
+        logger.error(f"关闭搜索 HTTP 连接池失败: {e}")
+    try:
         if TelegramRichAPI._client and not TelegramRichAPI._client.is_closed:
             await TelegramRichAPI._client.aclose()
             logger.info("✅ Rich API httpx 客户端已关闭")

@@ -8,6 +8,7 @@ from collections import defaultdict
 from datetime import datetime, timedelta
 import hashlib
 import json
+import logging
 import math
 import re
 from pathlib import Path
@@ -32,6 +33,8 @@ def _web_asset_version():
 
 
 WEB_ASSET_VERSION = _web_asset_version()
+_logger = logging.getLogger(__name__)
+_WORKBENCH_REQUEST_TTL_SECONDS = 7 * 86400
 
 class WorkbenchError(ValueError):
     def __init__(self, message, status=400):
@@ -92,9 +95,11 @@ class Workbench:
                 if not self._ready:
                     async with db._write() as conn:
                         await conn.execute('CREATE INDEX IF NOT EXISTS wb_history_order ON global_messages(timestamp, id)')
+                        await conn.execute('CREATE INDEX IF NOT EXISTS wb_history_session_active ON global_messages(session_id, withdrawn, timestamp, id)')
                         await conn.execute('CREATE INDEX IF NOT EXISTS wb_ui_order ON ui_messages(generation, timestamp, ui_message_id)')
                         await conn.execute('CREATE INDEX IF NOT EXISTS wb_runs_order ON trigger_runs(task_id, created_at)')
                         await conn.execute('CREATE TABLE IF NOT EXISTS workbench_requests (request_id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, result TEXT, created_at REAL NOT NULL)')
+                        await conn.execute('DELETE FROM workbench_requests WHERE created_at < ? AND result IS NOT NULL', (time.time() - _WORKBENCH_REQUEST_TTL_SECONDS,))
                     self._ready = True
         return db
 
@@ -103,7 +108,11 @@ class Workbench:
         self._background.add(task)
         def done(t):
             self._background.discard(t)
-            if not t.cancelled(): t.exception()
+            if not t.cancelled():
+                exc = t.exception()
+                if exc is not None:
+                    redact = self.ns.get('redact_sensitive_text', str)
+                    _logger.error('Workbench 后台任务失败: %s', redact(str(exc)), exc_info=exc)
         task.add_done_callback(done)
         return task
 
@@ -718,6 +727,7 @@ class Workbench:
         fingerprint = hashlib.sha256(json.dumps({'conversation_id': current_scope().conversation_id, **fields}, sort_keys=True).encode()).hexdigest(); db = await self.db()
         async with self._mutation_lock:
             async with db._transaction() as conn:
+                await conn.execute('DELETE FROM workbench_requests WHERE created_at < ? AND result IS NOT NULL', (time.time() - _WORKBENCH_REQUEST_TTL_SECONDS,))
                 cur = await conn.execute('SELECT * FROM workbench_requests WHERE request_id=?', (request_id,))
                 previous = await cur.fetchone(); await cur.close()
                 if previous:

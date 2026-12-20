@@ -27,10 +27,43 @@ MAX_CONTENT_CHARS = 6000
 MAX_FETCH_URLS = 5
 
 _MISSING_KEY_HINT = (
-    "未配置 TAVILY_API_KEY。请在项目根目录 .env 中添加 "
-    "TAVILY_API_KEY=tvly-xxxx 后重启，即可使用联网搜索。"
+    "未配置 TAVILY_API_KEY。可在网页「设置 → 模型与智能 → 工具与搜索」或 Telegram 搜索设置中直接填写并保存（立即生效），"
+    "或在项目根目录 .env 中添加 TAVILY_API_KEY=tvly-xxxx。"
     "免费额度可在 https://tavily.com 注册获取。"
 )
+
+_RETRYABLE_STATUS_CODES = frozenset({502, 503, 504})
+_RETRY_BACKOFF_SECONDS = 0.5
+_search_client: Optional[httpx.AsyncClient] = None
+_search_client_loop: Optional[asyncio.AbstractEventLoop] = None
+
+
+def _get_search_client() -> httpx.AsyncClient:
+    """复用进程级 HTTP 连接池，并在事件循环切换后自动重建客户端。"""
+    global _search_client, _search_client_loop
+    loop = asyncio.get_running_loop()
+    if (
+        _search_client is not None
+        and not _search_client.is_closed
+        and _search_client_loop is loop
+    ):
+        return _search_client
+    _search_client = httpx.AsyncClient(
+        timeout=httpx.Timeout(connect=15.0, read=REQUEST_TIMEOUT, write=30.0, pool=30.0),
+        limits=httpx.Limits(max_connections=16, max_keepalive_connections=8, keepalive_expiry=30.0),
+    )
+    _search_client_loop = loop
+    return _search_client
+
+
+async def close_search_client() -> None:
+    """应用停机时关闭搜索连接池，释放底层连接。"""
+    global _search_client, _search_client_loop
+    client = _search_client
+    _search_client = None
+    _search_client_loop = None
+    if client is not None and not client.is_closed:
+        await client.aclose()
 
 
 def _truncate(text: str, limit: int) -> str:
@@ -134,10 +167,23 @@ async def _post_json(
         "Content-Type": "application/json",
         "Authorization": f"Bearer {api_key}",
     }
-    async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT) as client:
-        response = await client.post(url, json=payload, headers=headers)
-        response.raise_for_status()
-        return response.json()
+    client = _get_search_client()
+    for attempt in range(2):
+        try:
+            response = await client.post(url, json=payload, headers=headers)
+            if response.status_code in _RETRYABLE_STATUS_CODES and attempt == 0:
+                await asyncio.sleep(_RETRY_BACKOFF_SECONDS)
+                continue
+            response.raise_for_status()
+            return response.json()
+        except httpx.TimeoutException:
+            raise
+        except httpx.TransportError:
+            if attempt == 0:
+                await asyncio.sleep(_RETRY_BACKOFF_SECONDS)
+                continue
+            raise
+    raise RuntimeError("unreachable")
 
 
 def _describe_http_error(exc: httpx.HTTPStatusError) -> str:
@@ -285,6 +331,7 @@ async def run_fetch(body: str, api_key: Optional[str]) -> Dict[str, Any]:
 __all__ = [
     "run_search",
     "run_fetch",
+    "close_search_client",
     "parse_search_body",
     "parse_fetch_body",
     "format_search_results",

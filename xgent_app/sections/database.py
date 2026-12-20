@@ -114,6 +114,7 @@ class BotMemoryDB(ConversationStore):
                 await connection.execute("PRAGMA journal_mode=WAL")
                 await connection.execute("PRAGMA synchronous=NORMAL")
                 await connection.execute("PRAGMA cache_size=10000")
+                await connection.execute("PRAGMA temp_store=MEMORY")
                 await connection.execute("PRAGMA busy_timeout=5000")
                 # 注意：这里刻意没有开启 PRAGMA foreign_keys。表里声明的
                 # FOREIGN KEY 目前不生效，开启会让历史库中已存在的孤儿行相关
@@ -142,6 +143,7 @@ class BotMemoryDB(ConversationStore):
             await connection.execute('PRAGMA busy_timeout=5000')
             await connection.execute('PRAGMA synchronous=NORMAL')
             await connection.execute('PRAGMA cache_size=10000')
+            await connection.execute('PRAGMA temp_store=MEMORY')
         except BaseException:
             await connection.close()
             raise
@@ -2320,8 +2322,13 @@ class BotMemoryDB(ConversationStore):
             self._config_cache = {}
             self._providers_cache = None
             if writer is not None and writer is not connection:
+                with contextlib.suppress(Exception):
+                    await writer.execute('PRAGMA optimize')
                 await writer.close()
             if connection is not None:
+                if writer is None or writer is connection:
+                    with contextlib.suppress(Exception):
+                        await connection.execute('PRAGMA optimize')
                 await connection.close()
             if self._data_lease is not None:
                 self._data_lease.release()
