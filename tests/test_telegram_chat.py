@@ -31,14 +31,12 @@ def test_preview_and_path_order_keep_the_same_50_line_character_limits():
     path = '/home/hanling/xgent_storage/command_outputs/test.txt'
     output = output_chunks({'kind':'run','success':True,'output':body,'output_path':path})[0]
     preview, note = ProtocolParser._telegram_preview(body)
-    assert preview + note + '</blockquote>\n存档：<code>' + path + '</code>' in output
-    assert '存档：' not in output.split('</blockquote>', 1)[0]
+    assert preview + note + ' · 存档：' + path + '</blockquote>' in output
     assert '  line 49' in output and '  line 50' not in output
     assert ProtocolParser._FOLD_MAX_LINES == 50 and ProtocolParser._FOLD_MAX_CHARS == 3200
     assert _telegram_units(output) <= 3900
     short = output_chunks({'kind':'run','success':True,'output':'two  spaces','output_path':path})[0]
-    assert 'two  spaces</blockquote>\n存档：<code>'+path+'</code>' in short
-    assert '存档：' not in short.split('</blockquote>', 1)[0]
+    assert 'two  spaces\n存档：'+path+'</blockquote>' in short
 
 
 def test_exceptional_long_path_preserves_preview_and_full_path_without_broken_entities():
@@ -47,12 +45,10 @@ def test_exceptional_long_path_preserves_preview_and_full_path_without_broken_en
     chunks = output_chunks({'kind':'run','success':True,'output':body,'output_path':path})
     assert len(chunks) > 1
     assert 'line49' in chunks[0] and '已折叠 30 行' in chunks[0]
-    assert '存档：' not in chunks[0]
-    assert chunks[0].count('<blockquote expandable>') == chunks[0].count('</blockquote>') == 1
-    assert all('<blockquote' not in chunk for chunk in chunks[1:])
     plain = ''.join(html.unescape(re.sub(r'<[^>]+>', '', chunk)) for chunk in chunks[1:])
     assert plain == '存档：'+path
     assert all(_telegram_units(chunk) <= 3900 for chunk in chunks)
+    assert all(chunk.count('<blockquote expandable>') == chunk.count('</blockquote>') == 1 for chunk in chunks)
 
 
 def test_final_details_use_last_reply_and_missing_values_remain_explicit():

@@ -409,10 +409,8 @@ def output_rich(operation):
     body = str(operation.get('output') or operation.get('notice') or '(无输出)')
     preview, note = ProtocolParser._telegram_preview(body)
     header = '<b>' + escape(dot + ' ' + protocol + ' · ' + label) + '</b> · ' + str(body.count('\n') + 1) + ' 行<br>'
-    blocks = [Block('blockquote', {'expandable': True}, children=[
-        Block(text=header, inline=True), Block('code', children=[Block(text=preview, inline=True)]),
-        Block(text=note, inline=True)])]
     path = operation.get('output_path')
-    if path:
-        blocks.append(Block('p', children=[Block(text='存档：'), Block('code', text=str(path))]))
-    return split_blocks(blocks)
+    suffix = ((' · ' if note else '<br>') + '存档：' + escape(str(path), quote=False)) if path else ''
+    return split_blocks([Block('blockquote', {'expandable': True}, children=[
+        Block(text=header, inline=True), Block('code', children=[Block(text=preview, inline=True)]),
+        Block(text=note + suffix, inline=True)])])
