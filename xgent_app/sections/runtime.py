@@ -572,9 +572,11 @@ async def shutdown_components(app: Any = None) -> None:
     for state in _COMPONENT_STATES.values():
         if state.state in (COMPONENT_UP, COMPONENT_STARTING, COMPONENT_DEGRADED):
             state.set(COMPONENT_DOWN, reason="进程停机")
-    # 配置对账任务先停：它会 start/stop Web 服务器，停机途中被它抢着重启就乱了。
+    # 配置对账与跨端回放任务先停：避免停机途中抢着重启 Web 或在 db.close() 后重开 aiosqlite 连接线程。
     with contextlib.suppress(Exception):
         await stop_web_config_reconciler()
+    with contextlib.suppress(Exception):
+        await stop_external_sync_watcher()
     # 出站通道先停：还没投出去的操作已经落在 channel_outbox 里，下次启动补投。
     with contextlib.suppress(Exception):
         await get_channel_registry().aclose_all()

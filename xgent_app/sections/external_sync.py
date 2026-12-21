@@ -749,3 +749,15 @@ async def start_external_sync_watcher(outbox: Any = None, app: Any = None) -> No
     if _web_external_watch_task is None or _web_external_watch_task.done():
         _web_external_watch_task = asyncio.create_task(_web_external_record_watcher())
 
+
+async def stop_external_sync_watcher() -> None:
+    """停机时取消并等待跨端回放任务退出，避免关库后后台轮询重开 aiosqlite 线程阻塞进程退出。"""
+    global _web_external_watch_task
+    task, _web_external_watch_task = _web_external_watch_task, None
+    if task is None or task.done():
+        return
+    task.cancel()
+    with contextlib.suppress(asyncio.CancelledError, Exception):
+        await task
+
+
