@@ -96,7 +96,7 @@ def request(server, method, path, payload=None, cookie=''):
         client.request(method, path, json.dumps(payload) if payload is not None else None, headers)
         response = client.getresponse()
         body = response.read()
-        return response.status, dict(response.getheaders()), body
+        return response.status, response.headers, body
     finally:
         client.close()
 
