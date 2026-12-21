@@ -38,249 +38,78 @@ from xgent_app.presentation import (
 )
 from xgent_app.presentation_delivery import PresentationContext
 from xgent_app.web_display import web_display_scope, build_web_display
+from xgent_app.message_presentation import (
+    clear_presentation_stops as _clear_presentation_stops_impl,
+    finish_presentation as _finish_presentation_impl,
+    finish_shared_presentation as _finish_shared_presentation_impl,
+    is_presentation_stop as _is_presentation_stop_impl,
+    presentation_buttons as _presentation_buttons_impl,
+    sync_presentation_footer as _sync_presentation_footer_impl,
+    sync_protocol_states as _sync_protocol_states_impl,
+)
+from xgent_app.message_documents import (
+    build_document_attachment_payload_impl as _build_document_attachment_payload_impl,
+    extract_rich_message_plain_text as _extract_rich_message_plain_text_impl,
+    extract_rich_message_text as _extract_rich_message_text_impl,
+    process_incoming_document_impl as _process_incoming_document_impl,
+)
+from xgent_app.message_state_handlers import handle_state_text_input as _handle_state_text_input
+from xgent_app.message_stitching import (
+    cancel_text_conversation_impl as _cancel_text_conversation_impl,
+    delete_text_stitch_prompts_impl as _delete_text_stitch_prompts_impl,
+    finish_text_conversation_impl as _finish_text_conversation_impl,
+    handle_normal_text_conversation_impl as _handle_normal_text_conversation_impl,
+    persist_text_stitch_impl as _persist_text_stitch_impl,
+    queue_text_conversation_impl as _queue_text_conversation_impl,
+    receive_stitched_file_impl as _receive_stitched_file_impl,
+    remove_text_stitch_impl as _remove_text_stitch_impl,
+    restore_text_stitch_impl as _restore_text_stitch_impl,
+    show_or_update_text_stitch_prompt_impl as _show_or_update_text_stitch_prompt_impl,
+    update_text_stitch_prompt_impl as _update_text_stitch_prompt_impl,
+)
+from xgent_app.message_ask import (
+    cancel_ask_impl as _cancel_ask_impl,
+    handle_ask_text_input_impl as _handle_ask_text_input_impl,
+    persist_ask_answer_impl as _persist_ask_answer_impl,
+    resume_from_ask_impl as _resume_from_ask_impl,
+)
 
 
 def _presentation_buttons(row_id, *, expanded=False, stop=False, output=False):
-    rows = []
-    if row_id is not None:
-        rows.append([InlineKeyboardButton('收起用量详情' if expanded else '用量详情',
-            callback_data=f'present_usage:{row_id}:{0 if expanded else 1}')])
-        if output:
-            rows.append([InlineKeyboardButton('完整输出', callback_data=f'present_output:{row_id}')])
-    if stop:
-        rows.extend(build_stop_keyboard().inline_keyboard)
-    return InlineKeyboardMarkup(rows) if rows else None
+    return _presentation_buttons_impl(globals(), row_id, expanded=expanded, stop=stop, output=output)
 
 
 async def _sync_presentation_footer(context, row_id, reply):
-    turn = current_turn()
-    if turn is None:
-        return
-    facts = next((item for item in turn.replies if item.get('record_id') == row_id), None)
-    if facts is None:
-        return
-    db = await BotMemoryDB.get_instance()
-    row = await db.get_display_message(row_id)
-    if row is None:
-        return
-    metadata = metadata_dict(row.get('metadata'))
-    display_raw = (metadata.get('stopped_reply') or {}).get('partial', row['content'])
-    presentation = {k: v for k, v in facts.items() if k not in {'record_id', 'message_ids', 'base_fragment'}}
-    from xgent_app.presentation import reply_usage_facts
-    presentation = reply_usage_facts(presentation, row=row)
-    for key in ('provider', 'model', 'generated_at'):
-        if key in presentation:
-            facts[key] = presentation[key]
-    presentation['revision'] = int((metadata.get('presentation') or {}).get('revision', 0)) + 1
-    metadata['presentation'] = presentation
-    footer = footer_html(presentation) if turn.folded else ''
-    content = _folded_display_html(display_raw)
-    if presentation.get('native_calls'):
-        from xgent_app.native_rendering import segments as native_segments
-        content = '\n'.join(markdown_to_telegram_html(s['text']) if s['kind'] == 'markdown' else s['text']
-                            for s in native_segments(row['content'], presentation['native_calls'], presentation.get('operations', [])))
-    metadata['display'] = {'content': content + ('\n\n' + footer if footer else ''), 'parse_mode': 'HTML'}
-    metadata['web_display'] = build_web_display(display_raw, fold=True,
-        mode=turn.mode, presentation=presentation)
-    ids = facts.get('message_ids') or []
-    context.bot.complete_telegram_reply(facts)
-    message = next((context.bot.messages.get(mid) for mid in reversed(ids)
-                    if context.bot.messages.get(mid) is not None), None)
-    if turn.folded and footer and message is not None:
-        fixed_id = facts.setdefault('footer_message_id', message.message_id)
-        message = context.bot.messages.get(fixed_id, message)
-        base = facts.setdefault('base_fragment', message.base_text)
-        if 'html' not in str(message.parse_mode).lower():
-            base = facts['base_fragment'] = markdown_to_telegram_html(base)
-        presentation['footer_base_html'] = base
-        # One semantic Web reply, even if the Telegram transport needs another fragment.
-        display = build_web_display(display_raw, fold=True, mode=turn.mode,
-            reply_message_id=ids[0], presentation=presentation)
-        stop = bool(AgentExecutor.extract_protocol_blocks(row['content'])) and getattr(turn, 'agent_enabled', False) and not presentation.get('summary')
-        with web_display_scope(display), message_presentation({'kind': 'ai_reply', 'mode': turn.mode,
-                **({'native_calls': presentation['native_calls']} if presentation.get('native_calls') else {}),
-                'telegram_display': {'text': base, 'parse_mode': 'HTML', 'remove_stop': True,
-                    'raw_markdown': row['content'], 'owner_id': ids[0] if ids else None}}):
-            chunks = split_html_for_telegram(base + '\n\n' + footer, 3900)
-            presentation['footer_message_html'] = chunks[-1]
-            await safe_edit_text(message, chunks[0], parse_mode=constants.ParseMode.HTML,
-                reply_markup=_presentation_buttons(row_id, stop=stop) if len(chunks)==1 else None)
-            extra_ids = facts.setdefault('footer_fragment_ids', [])
-            for index, chunk in enumerate(chunks[1:]):
-                extra = context.bot.messages.get(extra_ids[index]) if index < len(extra_ids) else None
-                with message_presentation({'kind': 'ai_reply', 'mode': turn.mode,
-                        'telegram_display': {'skip': True}}):
-                    if extra is not None:
-                        await safe_edit_text(extra, chunk, parse_mode=constants.ParseMode.HTML,
-                            reply_markup=_presentation_buttons(row_id, stop=stop) if index==len(chunks)-2 else None)
-                    else:
-                        sent = await safe_send_message(context, message.chat_id, chunk, parse_mode=constants.ParseMode.HTML,
-                            reply_markup=_presentation_buttons(row_id, stop=stop) if index==len(chunks)-2 else None)
-                        for item in sent or []:
-                            extra_ids.append(item.message_id)
-                            if item.message_id not in ids:
-                                ids.append(item.message_id)
-        message.record_id = row_id
-    live = metadata.get('web_live')
-    if isinstance(live, dict):
-        live['message_ids'] = list(ids)
-    await db.backfill_attachment_metadata(row_id, row.get('metadata'), metadata)
+    return await _sync_presentation_footer_impl(globals(), context, row_id, reply)
 
 
 async def _sync_protocol_states(context, *, terminal=False):
-    turn = current_turn()
-    if turn is None:
-        return
-    for operation in turn.operations:
-        if terminal and operation.get('state') == 'running' and not operation.get('running'):
-            operation['state'] = 'stopped' if is_stop_requested() else 'unknown'
-        if operation.get('success') is not None:
-            from xgent_app.web_display import operation_state
-            operation['state'] = operation_state(operation)
-    for reply in turn.replies:
-        states = [{key: operation.get(key) for key in ('kind', 'sequence', 'command', 'path', 'state', 'native_call_id','command_key','result_record_id','return_code','elapsed_seconds')}
-                  for operation in turn.operations if operation.get('reply_record_id') == reply.get('record_id')]
-        if not states or reply.get('operations') == states:
-            continue
-        reply['operations'] = states
-        await _sync_presentation_footer(context, reply['record_id'], None)
-        await publish_saved_reply(context, reply['record_id'])
+    return await _sync_protocol_states_impl(globals(), context, terminal=terminal)
 
 
 async def _finish_presentation(context, turn):
-    await _finish_shared_presentation(context, turn)
-    await context.bot.finish_telegram_controls()
-    if not turn.replies or getattr(turn, 'awaiting_input', False):
-        return
-    facts = turn.replies[-1]
-    db = await BotMemoryDB.get_instance()
-    row = await db.get_display_message(facts['record_id'])
-    if row is None:
-        return
-    if turn.terminal_status == 'stopped':
-        metadata = metadata_dict(row.get('metadata'))
-        presentation = {**metadata_dict(metadata.get('presentation')), 'terminal_status': 'stopped'}
-        await db.patch_display_metadata(row['id'], {'presentation': presentation})
-        await publish_saved_reply(context, row['id'])
-        row = await db.get_display_message(row['id'])
-    if not str(row['content']).strip() and not metadata_dict(row.get('metadata')).get('attachments'):
-        # Pure tool decisions are input cards, not an invented empty AI answer.
-        for candidate in reversed(turn.replies[:-1]):
-            previous = await db.get_display_message(candidate['record_id'])
-            if previous and (str(previous['content']).strip() or metadata_dict(previous.get('metadata')).get('attachments')):
-                facts, row = candidate, previous
-                break
-        else:
-            return
-    telegram_reply = await context.bot.finish_telegram_reply(row, facts, turn.summary() if turn.operations else None)
-    metadata = metadata_dict(row.get('metadata'))
-    metadata['telegram_reply'] = telegram_reply
-    await db.patch_display_metadata(row['id'], {'telegram_reply': telegram_reply})
-    from xgent_app.visual_pages import deliver_reply_pages
-    for saved in turn.replies:
-        record=await db.get_display_message(saved['record_id'])
-        if record:
-            try:await deliver_reply_pages(globals(),context,record,saved)
-            except Exception as exc:logger.warning('网页回复已保存，电报页面入口投递未完成：%s',str(exc) if isinstance(exc,ValueError) else type(exc).__name__)
+    return await _finish_presentation_impl(globals(), context, turn)
 
 
 async def _finish_shared_presentation(context, turn):
-    await _sync_protocol_states(context, terminal=True)
-    if not turn.operations:
-        return
-    summary = turn.summary()
-    last_reply = turn.replies[-1] if turn.replies else None
-    if last_reply and turn.last_record_id == last_reply['record_id']:
-        last_reply['summary'] = summary
-        await _sync_presentation_footer(context, last_reply['record_id'], None)
-        await publish_saved_reply(context, last_reply['record_id'])
-        return
-    row_id, message = turn.last_record_id, turn.last_message
-    if message is not None and getattr(message, 'media', False) and turn.folded:
-        # A transport without caption editing still needs one readable terminal block.
-        notice = turn.reason or '操作已结束。'
-        note_presentation = {'version': 1, 'mode': turn.mode, 'kind': 'presentation_note', 'summary': {**summary, 'reason': ''}}
-        row_id = await GlobalRecorder.record('presentation_note', 'assistant', notice, chat_id=message.chat_id,
-            metadata={'presentation': note_presentation})
-        with message_presentation({'kind': 'presentation_note', 'mode': turn.mode,
-                'telegram_display': {'text': notice, 'parse_mode': None}}), web_display_scope(build_web_display(notice, mode=turn.mode, presentation=note_presentation)):
-            await safe_send_message(context, message.chat_id,
-                html.escape(notice) + '\n<i>' + html.escape(summary_line({**summary, 'reason': ''})) + '</i>', parse_mode=constants.ParseMode.HTML)
-        await publish_saved_reply(context, row_id)
-        return
-    if row_id is None or message is None:
-        return
-    db = await BotMemoryDB.get_instance()
-    row = await db.get_display_message(row_id)
-    if row is None:
-        return
-    metadata = metadata_dict(row.get('metadata'))
-    presentation = metadata.setdefault('presentation', {'version': 1, 'mode': turn.mode, 'kind': row['msg_type']})
-    presentation['revision'] = int(presentation.get('revision', 0)) + 1
-    presentation['summary'] = summary
-    # A terminal status is sent before its record is saved. Bind that live slot
-    # before editing the summary, so the durable snapshot updates the same row.
-    if message.kind == row['msg_type'] and message.message_id is not None:
-        message.record_id = row_id
-        message.presentation_message_ids = [message.message_id]
-        outbox = getattr(context.bot, 'outbox', None) or get_web_outbox()
-        if outbox is not None:
-            metadata['web_live'] = {'epoch': outbox.snapshot()['epoch'],
-                                    'message_ids': message.presentation_message_ids}
-    if turn.reason and row['msg_type'] == MessageType.AGENT_STATUS:
-        presentation['summary'] = {**summary, 'reason': ''}
-    if turn.folded:
-        base = message.base_text if 'html' in str(message.parse_mode).lower() else html.escape(message.base_text)
-        display = base + '\n\n<i>' + html.escape(summary_line(presentation['summary'])) + '</i>'
-        telegram_base = message.telegram_body if message.kind == 'agent_result' else base
-        preview = build_history_message({**row, 'metadata': metadata}, ArtifactManager.ROOT_DIR, AgentExecutor.WORK_DIR)
-        with message_presentation({'kind': message.kind, 'mode': turn.mode,
-                'telegram_display': {'text': telegram_base, 'parse_mode': 'HTML'}}), web_display_scope(preview.get('web_display')):
-            await safe_edit_text(message, display, parse_mode=constants.ParseMode.HTML,
-                                 reply_markup=message.reply_markup)
-        metadata['display'] = {'content': display, 'parse_mode': 'HTML'}
-    await db.backfill_attachment_metadata(row_id, row.get('metadata'), metadata)
-    await publish_saved_reply(context, row_id, message)
+    return await _finish_shared_presentation_impl(globals(), context, turn)
 
 
 def _is_presentation_stop(button):
-    action = str(button.callback_data or '')
-    try:
-        action = CallbackDataStore.get(action)
-    except (ConversationError, UiHistoryError):
-        pass
-    return action == 'act_stop_generation' or action.startswith('act_stop_generation:')
+    return _is_presentation_stop_impl(globals(), button)
 
 
 async def _clear_presentation_stops(context):
-    for message in list(context.bot.messages.values()):
-        rows = getattr(message.reply_markup, 'inline_keyboard', ())
-        kept = [row for row in rows if not any(_is_presentation_stop(button) for button in row)]
-        if len(kept) != len(rows):
-            with contextlib.suppress(Exception):
-                await context.bot.edit_message_reply_markup(chat_id=message.chat_id, message_id=message.message_id,
-                    reply_markup=InlineKeyboardMarkup(kept) if kept else None)
+    return await _clear_presentation_stops_impl(globals(), context)
+
 
 def build_document_attachment_payload(doc_name: str, content_bytes: bytes, caption: str,
                                       context_prefix: str = "", mime_type: Optional[str] = None,
                                       source_message_id: Optional[int] = None) -> Dict[str, Any]:
-    saved_file = ArtifactManager.save_binary_upload(doc_name, content_bytes)
-    reference = ArtifactManager.attachment_reference(
-        saved_file, doc_name, content_bytes, caption, context_prefix,
-        mime_type=mime_type, source_message_id=source_message_id,
+    return _build_document_attachment_payload_impl(
+        globals(), doc_name, content_bytes, caption,
+        context_prefix=context_prefix, mime_type=mime_type, source_message_id=source_message_id,
     )
-    from xgent_app.attachment_versions import save_original_version
-    save_original_version(reference, content_bytes, ArtifactManager.UPLOAD_DIR)
-    kind = "图片" if reference['kind'] == 'image' else "文件"
-    note = ArtifactManager.shorten_text(caption, 80) if caption else ""
-    return {
-        "saved_file": saved_file,
-        "attachment": reference,
-        "caption": caption,
-        "saved_notice": ArtifactManager.build_saved_notice(kind, saved_file['rel_path']),
-        "index_text": ArtifactManager.build_index_message(kind, doc_name, saved_file['rel_path'], note),
-        "is_document": True,
-    }
 
 
 @conversation_entry(execution=True)
@@ -297,262 +126,15 @@ async def process_incoming_document(
     attachment_generation: Optional[int] = None,
     attachment_received_at_ns: Optional[int] = None,
 ) -> None:
-    """处理一份已经拿到字节的文档，按当前状态机分流。
-
-    Telegram 端（handle_document_message）用 download_telegram_file 拿字节，
-    Web 端（idle.py 的 _web_run_file_conversation）直接拿上传字节——取字节
-    的方式是两端唯一的差异，取到之后的全部逻辑（状态判断、格式校验、落库、
-    回复文案、记忆记录）必须一致，否则会出现"文本能导入、文件不能导入"
-    这类只有一端支持的分裂 bug（历史上 Web 端就是因为没有这个共享函数，
-    完全没做状态判断，把配置导入文件当成普通附件喂给了 AI）。
-
-    ``mime_type`` 仅 Telegram 端能提供（Document.mime_type），用于放宽 txt/md
-    后缀校验（历史行为：mime_type 含 "text" 时也接受）；Web 端上传没有可靠
-    的 mime_type 来源，传 None 即可，退化为仅按扩展名校验。
-
-    ``sync_to_telegram(abs_path, doc_name, caption)`` 仅在网页上传时传入，
-    用于把落盘后的文件同步发到 Telegram；只在「普通文件」分支被调用——
-    提供商配置/黑名单/记忆/提示词这几个状态对应的都是配置类文件（提供商
-    配置还含明文 API Key），不应该被转发进 Telegram 聊天记录再留一份底稿，
-    这与 Telegram 原生行为一致（TG 收到这几类状态下的文件时，本来也不会
-    把文件转发回自己）。传 abs_path 而不是原始字节，是因为该分支下文件
-    已经用 save_binary_upload 落盘一次，同步和记忆/AI 上下文必须引用同一份
-    文件，不能各存一份产生两个路径。
-    """
-    def _looks_like_text_file(name: str) -> bool:
-        return name.endswith('.txt') or name.endswith('.md') or bool(mime_type and 'text' in mime_type)
-
-    state = UserDataManager.get('state')
-
-    if state == BotState.IMPORT_MCP_CONFIG:
-        await GlobalRecorder.record_user_message(
-            f"[MCP 配置文件] {doc_name}",
-            MessageType.USER_FILE,
-            update.effective_chat.id,
-            metadata={'attachment_purpose': 'configuration'},
-        )
-        if not doc_name.lower().endswith('.json'):
-            await update.message.reply_text("⚠️ 请发送 JSON 配置文件，或发送 cancel 取消。")
-            return
-        from xgent_app.mcp_commands import handle_mcp_import_payload
-        await handle_mcp_import_payload(update, content_bytes, globals(), source_label="文件")
-        return
-
-    if state == BotState.IMPORT_PROVIDER_CONFIG:
-        await GlobalRecorder.record_user_message(
-            f"[提供商配置文件] {doc_name}",
-            MessageType.USER_FILE,
-            update.effective_chat.id,
-            metadata={'attachment_purpose': 'configuration'},
-        )
-        if not doc_name.lower().endswith('.json'):
-            await update.message.reply_text("⚠️ 请发送 JSON 配置文件，或发送 cancel 取消。")
-            return
-        if file_size and file_size > PROVIDER_CONFIG_MAX_BYTES:
-            await update.message.reply_text(
-                f"⚠️ 配置文件不能超过 {PROVIDER_CONFIG_MAX_BYTES // 1024 // 1024} MB。"
-            )
-            return
-        status_msg = await update.message.reply_text("📥 正在校验并导入提供商配置...")
-        try:
-            providers, defaults = parse_provider_config_import(content_bytes)
-            import_mode = UserDataManager.get('provider_import_mode')
-            if import_mode not in {'merge', 'replace'}:
-                raise ValueError('请先选择合并导入或覆盖导入')
-            result = await apply_provider_config_import(providers, defaults, import_mode)
-            UserDataManager.set('state', BotState.IDLE)
-            UserDataManager.set('provider_import_mode', None)
-            restored = '、'.join(result['restored_defaults']) or '无'
-            skipped = (
-                f"\n⚠️ 未恢复：{'、'.join(result['skipped_defaults'])}（提供商或模型不存在）"
-                if result['skipped_defaults'] else ''
-            )
-            dangling = (
-                f"\n🧹 已清空失效选择：{'、'.join(result['cleared_dangling'])}（原模型已不在新配置中，请重新选择）"
-                if result.get('cleared_dangling') else ''
-            )
-            await GlobalRecorder.record_system_op(
-                "导入提供商配置",
-                {
-                    'count': result['count'],
-                    'added': result['added'],
-                    'overwritten': result['overwritten'],
-                    'removed': result['removed'],
-                    'mode': result['mode'],
-                    'file_name': doc_name
-                }
-            )
-            mode_label = '覆盖导入' if result['mode'] == 'replace' else '合并导入'
-            removed_line = f"删除旧提供商：{result['removed']} 个\n" if result['mode'] == 'replace' else ''
-            await status_msg.edit_text(
-                f"✅ 提供商配置导入完成。\n"
-                f"方式：{mode_label}\n"
-                f"新增：{result['added']} 个\n"
-                f"更新同名：{result['overwritten']} 个\n"
-                f"{removed_line}"
-                f"默认项：{safe_text(restored)}{safe_text(skipped)}{safe_text(dangling)}",
-                reply_markup=get_providers_menu(),
-                parse_mode=constants.ParseMode.HTML
-            )
-
-            # 记录导入成功到上下文，让 AI 知道用户已完成导入
-            await GlobalRecorder.record_system_message(
-                f"✅ 已成功通过文件导入 {result['count']} 个提供商配置（方式：{mode_label}，新增 {result['added']} 个，更新 {result['overwritten']} 个）。",
-                update.effective_chat.id
-            )
-        except ValueError as e:
-            await status_msg.edit_text(
-                f"❌ 导入失败：{safe_text(await GlobalRecorder.record_error(e, update.effective_chat.id, source='message_handler'))}\n\n请修正文件后重试，或发送 cancel 取消。",
-                parse_mode=constants.ParseMode.HTML
-            )
-        except Exception as e:
-            logger.exception("Provider config import failed")
-            await status_msg.edit_text(
-                f"❌ 导入失败：{safe_text(await GlobalRecorder.record_error(e, update.effective_chat.id, source='message_handler'))}\n\n请检查日志后重试。",
-                parse_mode=constants.ParseMode.HTML
-            )
-        return
-
-    if state == BotState.SET_COMMAND_BLACKLIST:
-        await GlobalRecorder.record_user_message(
-            f"[黑名单文件] {doc_name}",
-            MessageType.USER_FILE,
-            update.effective_chat.id,
-            metadata={'attachment_purpose': 'configuration'},
-        )
-        if not _looks_like_text_file(doc_name):
-            await update.message.reply_text("🫠 黑名单批量导入只接受 txt / md / text 文件。")
-            return
-        try:
-            text_content = ArtifactManager.try_decode_text(content_bytes)
-            if text_content is None:
-                raise ValueError("unsupported blacklist file encoding")
-            current_buffer = UserDataManager.get('command_blacklist_buffer', "")
-            current_buffer = current_buffer + "\n" + text_content if current_buffer else text_content
-            UserDataManager.set('command_blacklist_buffer', current_buffer)
-            parsed_count = len(AgentCommandBlacklist.parse_user_input(current_buffer))
-            kb = InlineKeyboardMarkup([
-                [InlineKeyboardButton("✅ 完成添加", callback_data="act_confirm_command_blacklist")],
-                [InlineKeyboardButton("🔙 返回", callback_data="menu_command_blacklist")]
-            ])
-            await update.message.reply_text(
-                f"📥 已读入 {safe_text(doc_name)}，当前累计 {parsed_count} 条可用黑名单。\n"
-                "可以继续发送；批量内容每条一行，或用独立一行三个横杠 --- 分隔。最后点完成。",
-                reply_markup=kb
-            )
-        except Exception as e:
-            logger.error(f"Blacklist file read error: {e}")
-            await update.message.reply_text("黑名单文件读取失败。")
-        return
-
-    if state == BotState.SET_MEMORY:
-        await GlobalRecorder.record_user_message(
-            f"[记忆文件] {doc_name}",
-            MessageType.USER_FILE,
-            update.effective_chat.id,
-            metadata={'attachment_purpose': 'configuration'},
-        )
-        if not _looks_like_text_file(doc_name):
-            await update.message.reply_text("🫠 记忆导入只接受 txt / md / text 文件。")
-            return
-        try:
-            text_content = ArtifactManager.try_decode_text(content_bytes)
-            if text_content is None:
-                raise ValueError("unsupported memory file encoding")
-            current_buffer = UserDataManager.get('memory_buffer', "")
-            current_buffer = current_buffer + "\n" + text_content if current_buffer else text_content
-            UserDataManager.set('memory_buffer', current_buffer)
-            kb = InlineKeyboardMarkup([
-                [InlineKeyboardButton("✅ 完成并保存", callback_data="act_confirm_memory")],
-                [InlineKeyboardButton("🔙 返回", callback_data="menu_memory")]
-            ])
-            await update.message.reply_text(
-                f"📥 已读入 {safe_text(doc_name)}，当前累计 {len(current_buffer)} 字。\n"
-                "可继续发送文字或文件，会自动拼接为一条；全部发完后点完成并保存。",
-                reply_markup=kb
-            )
-        except Exception as e:
-            logger.error(f"Memory file read error: {e}")
-            await update.message.reply_text("记忆文件读取失败。")
-        return
-
-    if is_prompt_edit_state(state):
-        await GlobalRecorder.record_user_message(
-            f"[文件] {doc_name}",
-            MessageType.USER_FILE,
-            update.effective_chat.id,
-            metadata={'attachment_purpose': 'configuration'},
-        )
-
-        if not _looks_like_text_file(doc_name):
-            await update.message.reply_text("🫠 该文件类型仅可用于更新 txt / md 提示词。")
-            return
-
-        status_msg = await update.message.reply_text("📝 正在读取用户提供的提示词文件...")
-        try:
-            text_content = ArtifactManager.try_decode_text(content_bytes)
-            if text_content is None:
-                raise ValueError("unsupported prompt file encoding")
-
-            prompt_key = get_editing_prompt_key(state)
-            if prompt_key in {'assistant_prompt', 'global_prompt_addon'}:
-                await save_runtime_prompt(prompt_key, text_content)
-            else:
-                PromptFileManager.set(prompt_key, text_content)
-
-            UserDataManager.set('state', BotState.IDLE)
-            UserDataManager.set('editing_prompt_key', "")
-            UserDataManager.set('prompt_buffer', "")
-            prompt_type = PromptFileManager.get_label(prompt_key)
-
-            await GlobalRecorder.record_system_op(
-                f"通过文件更新{prompt_type}提示词",
-                {"length": len(text_content), "file_name": doc_name}
-            )
-            await status_msg.edit_text(
-                f"✅ {prompt_type}提示词已更新，共 {len(text_content)} 字。",
-                reply_markup=get_main_menu()
-            )
-        except Exception as e:
-            logger.error(f"Prompt file read error: {e}")
-            await status_msg.edit_text("提示词文件读取失败。")
-        return
-
-    # 默认：普通文件，喂给 AI 对话。只有这个分支才可能同步到 Telegram
-    # （sync_to_telegram 只在网页上传时传入；TG 原生入口没有必要转发给自己）。
-    # 注意：save_binary_upload 必须只调用一次——sync_to_telegram 和下面的
-    # 记忆/AI 上下文必须引用同一份落盘文件，不能各存一份产生两个路径。
-    try:
-        if attachment_received_at_ns is None:
-            attachment_received_at_ns = time.time_ns()
-        if attachment_generation is None:
-            db = await BotMemoryDB.get_instance()
-            attachment_generation = await db.get_attachment_generation()
-        context_prefix = build_incoming_context_prefix(update.message)
-        payload = await asyncio.to_thread(
-            build_document_attachment_payload,
-            doc_name, content_bytes, caption, context_prefix, mime_type,
-            source_message_id=getattr(update.message, 'message_id', None),
-        )
-        saved_file = payload["saved_file"]
-        memory_text = payload["index_text"]
-        if context_prefix:
-            memory_text = f"{context_prefix}\n{memory_text}"
-
-        await GlobalRecorder.record_attachment_message(
-            memory_text, MessageType.USER_FILE, update.effective_chat.id, [payload["attachment"]],
-            attachment_generation,
-            metadata={'attachment_received_at_ns': attachment_received_at_ns},
-        )
-        if sync_to_telegram is not None:
-            await sync_to_telegram(saved_file['abs_path'], doc_name, caption)
-
-        await process_conversation(update, context, memory_text)
-    except Exception as e:
-        logger.error(f"File save/process error: {e}")
-        await update.message.reply_text(
-            f"文件 {safe_text(doc_name)} 未能完整交给模型：{safe_text(await GlobalRecorder.record_error(e, update.effective_chat.id, source='message_handler'))}"
-        )
+    """处理一份已经拿到字节的文档，按当前状态机分流。"""
+    return await _process_incoming_document_impl(
+        globals(), update, context,
+        doc_name=doc_name, content_bytes=content_bytes, caption=caption,
+        file_size=file_size, mime_type=mime_type,
+        sync_to_telegram=sync_to_telegram,
+        attachment_generation=attachment_generation,
+        attachment_received_at_ns=attachment_received_at_ns,
+    )
 
 
 @media_conversation_entry
@@ -621,31 +203,11 @@ def _rich_block_to_plain_text(block):
 
 def _extract_rich_message_plain_text(msg):
     """提取 rich_message 的纯文本，避免把配置值变成 Markdown。"""
-    extra = getattr(msg, 'api_kwargs', None) or {}
-    rich = extra.get('rich_message')
-    if not isinstance(rich, dict):
-        try:
-            rich = (msg.to_dict() if hasattr(msg, 'to_dict') else {}).get('rich_message')
-        except Exception:
-            rich = None
-    if not isinstance(rich, dict) or not isinstance(rich.get('blocks'), list):
-        return ''
-    return chr(10).join(
-        _rich_block_to_plain_text(block)
-        for block in rich['blocks']
-        if isinstance(block, dict)
-    )
+    return _extract_rich_message_plain_text_impl(msg, rich_block_to_plain_text=_rich_block_to_plain_text)
 
 
 def _initial_message_text(message, state) -> str:
-    r"""handle_text_message 的第一步取文本：Telegram 原文，一字不差。
-
-    这里曾经走过 text_markdown（想给 AI 保留加粗/代码等格式标记），但它会
-    给普通文本插转义符（\_ \*），API Key 两度被改写；后来试过自研"无转义
-    重构"，又引入实体偏移这类新的出错面。最终取舍：格式属性直接丢弃，
-    字符字节直传——"用户发什么，AI 和记忆库就收到什么"是唯一硬性要求，
-    任何为了锦上添花而改写正文的路径都不值得。
-    """
+    r"""handle_text_message 的第一步取文本：Telegram 原文，一字不差。"""
     if message.text:
         return message.text.strip()
     return (getattr(message, "caption", None) or "").strip()
@@ -653,39 +215,7 @@ def _initial_message_text(message, state) -> str:
 
 def _extract_rich_message_text(msg):
     """Extract text from rich_message (Telegram rich text format), preserving formatting as markdown."""
-    extra = getattr(msg, 'api_kwargs', None) or {}
-    rich = extra.get('rich_message')
-    rich_source = "api_kwargs"
-    if not rich or not isinstance(rich, dict):
-        try:
-            msg_dict = msg.to_dict() if hasattr(msg, 'to_dict') else {}
-            rich = msg_dict.get('rich_message')
-            rich_source = "to_dict"
-        except Exception:
-            rich = None
-    if not rich or not isinstance(rich, dict):
-        return ""
-    md = rich.get('markdown')
-    if md and isinstance(md, str) and md.strip():
-        return md
-    blocks = rich.get('blocks')
-    if not blocks or not isinstance(blocks, list):
-        return ""
-    logger.warning(f"_extract_rich_message_text: found {len(blocks)} blocks")
-    paragraphs = []
-    for i, block in enumerate(blocks):
-        if not isinstance(block, dict):
-            continue
-        btype = block.get('type', '')
-        t = _rich_block_to_text(block)
-        if t:
-            logger.warning(f"_extract_rich_message_text: block[{i}] ({btype}) len={len(t)}")
-            paragraphs.append(t)
-        else:
-            logger.warning(f"_extract_rich_message_text: block[{i}] ({btype}) empty, keys={list(block.keys())}")
-    result = chr(10).join(paragraphs)
-    logger.warning(f"_extract_rich_message_text: total len={len(result)}, paragraphs={len(paragraphs)}")
-    return result
+    return _extract_rich_message_text_impl(msg, rich_block_to_text=_rich_block_to_text, logger=logger)
 
 def management_input_output(function):
     @wraps(function)
@@ -819,726 +349,9 @@ async def handle_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE
     # Only structured audit is retained; raw names, secrets and cancel are not prompts.
     if state != BotState.IDLE:
         await GlobalRecorder.record_system_op('提交管理输入', {'workflow': str(state), 'ui_only': True}, update.effective_chat.id)
-
-    if state == BotState.RENAME_CHAT:
-        pending = UserDataManager.get('temp_conversation_rename') or {}
-        scope = current_scope()
-        if pending.get('conversation_id') != scope.conversation_id or pending.get('generation') != scope.generation:
-            UserDataManager.set('state', BotState.IDLE)
-            UserDataManager.set('temp_conversation_rename', None)
-            await update.message.reply_text('重命名操作已过期，请重新打开 /chats；本条输入未提交给模型。')
-            return
-        from xgent_app.ui_history import saved_ui_binding, restore_ui_binding
-        with restore_ui_binding(pending.get('ui_binding')):
-            try:
-                if text.lower() == 'cancel':
-                    UserDataManager.set('state', BotState.IDLE)
-                    UserDataManager.set('temp_conversation_rename', None)
-                    await show_conversation_menu(update, context, message=pending.get('message'), notice='已取消重命名。')
-                    return
-                try:
-                    await get_conversations().manage('rename', pending['conversation_id'], text.strip())
-                except ConversationError as exc:
-                    await edit_conversation_card(update, context,
-                        f'🗂 {safe_text(scope.name)} · {scope.conversation_id[:6]}\n{safe_text(str(exc))}\n请重新输入，或 cancel 取消。',
-                        InlineKeyboardMarkup([[InlineKeyboardButton('🔙 返回', callback_data='conv_cancel_rename')]]),
-                        message=pending.get('message'))
-                    return
-                UserDataManager.set('state', BotState.IDLE)
-                UserDataManager.set('temp_conversation_rename', None)
-                await GlobalRecorder.record_system_op('会话已重命名', {'conversation_id': pending['conversation_id'], 'ui_only': True})
-                await show_conversation_menu(update, context, message=pending.get('message'), notice='🏷️ 会话已重命名。')
-                return
-
-            finally:
-                pending['ui_binding'] = saved_ui_binding()
-
-    if state == BotState.SET_UPDATE_TOKEN:
-        await handle_update_token_input(update, context, text)
-        return
-
-    # 取消操作
-    if text.lower() == 'cancel' and state != BotState.IDLE:
-        UserDataManager.set('state', BotState.IDLE)
-        UserDataManager.set('pending_update_zip_url', "")
-        UserDataManager.set('editing_prompt_key', "")
-        UserDataManager.set('prompt_buffer', "")
-        UserDataManager.set('command_blacklist_buffer', "")
-        UserDataManager.set('memory_buffer', "")
-        UserDataManager.set('provider_import_mode', None)
-        UserDataManager.set('mcp_import_mode', None)
-        UserDataManager.set('editing_provider', None)
-        await update.message.reply_text(
-            "🚫 操作已取消。",
-            reply_markup=get_main_menu()
-        )
-        return
-
-    # --- 状态机处理 ---
-    if state == BotState.IMPORT_MCP_CONFIG:
-        from xgent_app.mcp_commands import handle_mcp_import_payload
-        await handle_mcp_import_payload(update, text, globals(), source_label="文本")
-        return
-
-    if state == BotState.IMPORT_PROVIDER_CONFIG:
-        status_msg = await update.message.reply_text("📥 正在校验并导入提供商配置...")
-        try:
-            providers, defaults = parse_provider_config_import(text.encode('utf-8'))
-            import_mode = UserDataManager.get('provider_import_mode')
-            if import_mode not in {'merge', 'replace'}:
-                raise ValueError('请先选择合并导入或覆盖导入')
-            result = await apply_provider_config_import(providers, defaults, import_mode)
-            UserDataManager.set('state', BotState.IDLE)
-            UserDataManager.set('provider_import_mode', None)
-            restored = '、'.join(result['restored_defaults']) or '无'
-            skipped = (
-                f"\n⚠️ 未恢复：{'、'.join(result['skipped_defaults'])}（提供商或模型不存在）"
-                if result['skipped_defaults'] else ''
-            )
-            dangling = (
-                f"\n🧹 已清空失效选择：{'、'.join(result['cleared_dangling'])}（原模型已不在新配置中，请重新选择）"
-                if result.get('cleared_dangling') else ''
-            )
-            await GlobalRecorder.record_system_op(
-                "通过文本导入提供商配置",
-                {
-                    'count': result['count'],
-                    'added': result['added'],
-                    'overwritten': result['overwritten'],
-                    'removed': result['removed'],
-                    'mode': result['mode']
-                }
-            )
-            mode_label = '覆盖导入' if result['mode'] == 'replace' else '合并导入'
-            removed_line = f"删除旧提供商：{result['removed']} 个\n" if result['mode'] == 'replace' else ''
-            await status_msg.edit_text(
-                f"✅ 提供商配置导入完成。\n"
-                f"方式：{mode_label}\n"
-                f"新增：{result['added']} 个\n"
-                f"更新同名：{result['overwritten']} 个\n"
-                f"{removed_line}"
-                f"默认项：{safe_text(restored)}{safe_text(skipped)}{safe_text(dangling)}",
-                reply_markup=get_providers_menu(),
-                parse_mode=constants.ParseMode.HTML
-            )
-
-            # 记录导入成功到上下文，让 AI 知道用户已完成导入
-            await GlobalRecorder.record_system_message(
-                f"✅ 已成功通过文本导入 {result['count']} 个提供商配置（方式：{mode_label}，新增 {result['added']} 个，更新 {result['overwritten']} 个）。",
-                update.effective_chat.id
-            )
-        except ValueError as e:
-            await status_msg.edit_text(
-                f"❌ 导入失败：{safe_text(await GlobalRecorder.record_error(e, update.effective_chat.id, source='message_handler'))}\n\n请重新发送完整 JSON，或发送 cancel 取消。",
-                parse_mode=constants.ParseMode.HTML
-            )
-        except Exception as e:
-            logger.exception("Provider config text import failed")
-            await status_msg.edit_text(
-                f"❌ 导入失败：{safe_text(await GlobalRecorder.record_error(e, update.effective_chat.id, source='message_handler'))}",
-                parse_mode=constants.ParseMode.HTML
-            )
-        return
-
-    if state == BotState.SET_SEARCH_KEY:
-        api_key = text.strip()
-        if not api_key:
-            await update.message.reply_text("⚠️ API Key 不能为空。请重新发送，或发送 cancel 取消。")
-            return
-        try:
-            await asyncio.to_thread(persist_search_api_key, api_key)
-        except Exception as e:
-            logger.exception("保存搜索 API Key 失败")
-            await update.message.reply_text(
-                f"❌ 保存失败：<code>{safe_text(await GlobalRecorder.record_error(e, update.effective_chat.id, source='message_handler'))}</code>",
-                parse_mode=constants.ParseMode.HTML
-            )
+        if await _handle_state_text_input(globals(), update, context, state, text):
             return
 
-        UserDataManager.set('state', BotState.IDLE)
-        await GlobalRecorder.record_system_op(
-            "保存搜索 API Key",
-            {"masked": mask_search_api_key(api_key)},
-            update.effective_chat.id
-        )
-        status_msg = await update.message.reply_text(
-            f"✅ 已保存 <code>{safe_text(mask_search_api_key(api_key))}</code>，正在验证...",
-            parse_mode=constants.ParseMode.HTML
-        )
-        # 立即验证一次，避免 Key 填错但用户以为已生效。
-        try:
-            result = await run_search("hello world\nmax: 1", BotConfig.TAVILY_API_KEY)
-        except Exception as e:
-            logger.exception("搜索 Key 验证失败")
-            result = {"success": False, "output": await GlobalRecorder.record_error(e, update.effective_chat.id, source='message_handler')}
-        if result.get('success'):
-            await status_msg.edit_text(
-                "✅ 搜索 API Key 已保存并验证通过。\n"
-                "Agent 现在可以使用 search-x 联网搜索、fetch-x 抓取网页正文了。",
-                reply_markup=get_search_settings_menu()
-            )
-        else:
-            await status_msg.edit_text(
-                "⚠️ Key 已保存，但验证未通过：\n"
-                f"<code>{safe_text(str(result.get('output') or '')[:600])}</code>\n\n"
-                "请检查 Key 是否正确，或稍后用“测试搜索”重试。",
-                reply_markup=get_search_settings_menu(),
-                parse_mode=constants.ParseMode.HTML
-            )
-        return
-
-    if state == BotState.SET_WEB_PASSWORD:
-        try:
-            await persist_web_password(text.strip())
-        except ValueError as e:
-            await update.message.reply_text(f"⚠️ {e}。请重新发送，或发送 cancel 取消。")
-            return
-        UserDataManager.set('state', BotState.IDLE)
-        await GlobalRecorder.record_system_op("设置 Web 访问密码")
-        # 密码变化由托管进程重启 Web 并撤销旧会话；CLI 只写库，由服务进程的
-        # 对账任务几秒内应用。以前这里无条件 restart_web_chat(
-        # context.application)，而 CLI 的 application 是 None——于是 CLI 去 bind
-        # 服务进程占着的端口，拿一个 EADDRINUSE 被日志吞掉，用户那边看到的就是
-        # "密码怎么改都不生效"。
-        note = await apply_web_config_change(context.application)
-        await update.message.reply_text(
-            build_web_text() + (f"\n\n{note}" if note else ""),
-            reply_markup=get_web_menu(),
-            parse_mode=constants.ParseMode.HTML
-        )
-        return
-
-    if state == BotState.SET_WEB_PORT:
-        try:
-            port = parse_web_port(text)
-        except ValueError:
-            await update.message.reply_text(
-                f"⚠️ 请输入 {MIN_WEB_PORT}-{MAX_WEB_PORT} 之间的端口号。"
-            )
-            return
-        UserDataManager.set('web_port', port)
-        UserDataManager.set('state', BotState.IDLE)
-        await UserDataManager.save_config('web_port', port)
-        await GlobalRecorder.record_system_op(f"设置 Web 端口: {port}")
-        note = await apply_web_config_change(context.application)
-        await update.message.reply_text(
-            build_web_text() + (f"\n\n{note}" if note else ""),
-            reply_markup=get_web_menu(),
-            parse_mode=constants.ParseMode.HTML
-        )
-        return
-
-    if state == BotState.SET_WEB_PUBLIC_URL:
-        try:
-            url = normalize_web_public_url(text)
-        except ValueError:
-            await update.message.reply_text(
-                "⚠️ 地址必须以 https:// 开头。\n"
-                "Telegram 的内嵌网页按钮只接受 HTTPS 地址。"
-            )
-            return
-        UserDataManager.set('web_public_url', url)
-        UserDataManager.set('state', BotState.IDLE)
-        await UserDataManager.save_config('web_public_url', url)
-        await GlobalRecorder.record_system_op("设置 Web 公开地址", {"url": url})
-        await update.message.reply_text(
-            build_web_text(),
-            reply_markup=get_web_menu(),
-            parse_mode=constants.ParseMode.HTML
-        )
-        return
-
-    if state == BotState.SET_PROMPT:
-        current_buffer = UserDataManager.get('prompt_buffer', "")
-        current_buffer = current_buffer + "\n" + text if current_buffer else text
-        UserDataManager.set('prompt_buffer', current_buffer)
-        kb = InlineKeyboardMarkup([
-            [InlineKeyboardButton("✅ 完成输入", callback_data="act_confirm_normal_prompt")]
-        ])
-        await update.message.reply_text(
-            f"📥 收到！(当前累计 {len(current_buffer)} 字)\n继续发送或点完成。",
-            reply_markup=kb
-        )
-        return
-    
-    if state == BotState.SET_GLOBAL_PROMPT:
-        current_buffer = UserDataManager.get('prompt_buffer', "")
-        current_buffer = current_buffer + "\n" + text if current_buffer else text
-        UserDataManager.set('prompt_buffer', current_buffer)
-        kb = InlineKeyboardMarkup([
-            [InlineKeyboardButton("✅ 完成输入", callback_data="act_confirm_global_prompt")]
-        ])
-        await update.message.reply_text(
-            f"📥 收到！(当前累计 {len(current_buffer)} 字)\n继续发送或点完成。",
-            reply_markup=kb
-        )
-        return
-
-    if state == BotState.SET_ANY_PROMPT:
-        prompt_key = get_editing_prompt_key(state)
-        current_buffer = UserDataManager.get('prompt_buffer', "")
-        separator = "\n---\n" if prompt_key == 'unauthorized_reply_messages' else "\n"
-        current_buffer = current_buffer + separator + text if current_buffer else text
-        UserDataManager.set('prompt_buffer', current_buffer)
-        kb = InlineKeyboardMarkup([
-            [InlineKeyboardButton("✅ 完成输入", callback_data=f"act_confirm_prompt:{prompt_key}")]
-        ])
-        if prompt_key == 'unauthorized_reply_messages':
-            reply_text = (
-                f"📥 收到！当前累计 {len(current_buffer)} 字。\n"
-                "未授权回复语录可以一次发送一条并多次发送；也可以一次发送多条，"
-                "条目之间用独立一行三个横杠 --- 分隔。最后点完成。"
-            )
-        else:
-            reply_text = f"📥 收到！(当前累计 {len(current_buffer)} 字)\n继续发送或点完成。"
-        await update.message.reply_text(reply_text, reply_markup=kb)
-        return
-
-    if state == BotState.SET_COMMAND_BLACKLIST:
-        current_buffer = UserDataManager.get('command_blacklist_buffer', "")
-        current_buffer = current_buffer + "\n" + text if current_buffer else text
-        UserDataManager.set('command_blacklist_buffer', current_buffer)
-        parsed_count = len(AgentCommandBlacklist.parse_user_input(current_buffer))
-        kb = InlineKeyboardMarkup([
-            [InlineKeyboardButton("✅ 完成添加", callback_data="act_confirm_command_blacklist")],
-            [InlineKeyboardButton("🔙 返回", callback_data="menu_command_blacklist")]
-        ])
-        await update.message.reply_text(
-            f"📥 收到！当前累计 {parsed_count} 条可用黑名单。\n"
-            "可以继续发送；批量内容每条一行，或用独立一行三个横杠 --- 分隔。最后点完成。",
-            reply_markup=kb
-        )
-        return
-
-    if state == BotState.SET_MEMORY:
-        current_buffer = UserDataManager.get('memory_buffer', "")
-        current_buffer = current_buffer + "\n" + text if current_buffer else text
-        UserDataManager.set('memory_buffer', current_buffer)
-        kb = InlineKeyboardMarkup([
-            [InlineKeyboardButton("✅ 完成并保存", callback_data="act_confirm_memory")],
-            [InlineKeyboardButton("🔙 返回", callback_data="menu_memory")]
-        ])
-        await update.message.reply_text(
-            f"📥 收到！当前累计 {len(current_buffer)} 字。\n"
-            "可继续发送下一段，会自动拼接为一条；全部发完后点完成并保存。",
-            reply_markup=kb
-        )
-        return
-
-    if state == BotState.SET_AI_TIMEOUT:
-        try:
-            timeout_val = parse_timeout_seconds(text, minimum=1)
-        except ValueError:
-            await update.message.reply_text("⚠️ 请输入秒数，例如 45、180、300s。")
-            return
-        UserDataManager.set('stream_timeout', timeout_val)
-        UserDataManager.set('state', BotState.IDLE)
-        await UserDataManager.save_config('stream_timeout', timeout_val)
-        PortalManager.clear_all()
-        await GlobalRecorder.record_system_op(f"设置 AI 回复超时: {_fmt_timeout(timeout_val)}")
-        await update.message.reply_text(
-            f"✅ AI回复超时已设为 {_fmt_timeout(timeout_val)}。",
-            reply_markup=get_timeout_settings_menu()
-        )
-        return
-
-    if state == BotState.SET_COMMAND_TIMEOUT:
-        try:
-            timeout_val = parse_timeout_seconds(
-                text,
-                minimum=MIN_AGENT_COMMAND_TIMEOUT
-            )
-        except ValueError:
-            await update.message.reply_text(
-                f"⚠️ 请输入不小于 {MIN_AGENT_COMMAND_TIMEOUT} 的秒数，"
-                "例如 90、300、600s。"
-            )
-            return
-        UserDataManager.set('agent_command_timeout', timeout_val)
-        UserDataManager.set('state', BotState.IDLE)
-        await UserDataManager.save_config('agent_command_timeout', timeout_val)
-        await GlobalRecorder.record_system_op(f"设置命令等待窗口: {_fmt_command_timeout(timeout_val)}")
-        await update.message.reply_text(
-            f"✅ 命令等待窗口已设为 {_fmt_command_timeout(timeout_val)}。",
-            reply_markup=get_timeout_settings_menu()
-        )
-        return
-
-    if state == BotState.SET_AUTO_RETRY_MAX_ATTEMPTS:
-        try:
-            attempts = parse_auto_retry_max_attempts(text)
-        except ValueError as exc:
-            await update.message.reply_text(f"⚠️ {exc}，例如 3、5次。")
-            return
-        UserDataManager.set('auto_retry_max_attempts', attempts)
-        UserDataManager.set('state', BotState.IDLE)
-        await UserDataManager.save_config('auto_retry_max_attempts', attempts)
-        await GlobalRecorder.record_system_op(f"设置报错自动重试次数: {attempts} 次")
-        await update.message.reply_text(
-            build_auto_retry_settings_text(),
-            reply_markup=get_auto_retry_settings_menu(),
-            parse_mode=constants.ParseMode.HTML,
-        )
-        return
-
-    if state == BotState.SET_AUTO_RETRY_KEYWORDS:
-        keywords = normalize_auto_retry_keywords(text, default="")
-        UserDataManager.set('auto_retry_keywords', keywords)
-        UserDataManager.set('state', BotState.IDLE)
-        await UserDataManager.save_config('auto_retry_keywords', keywords)
-        await GlobalRecorder.record_system_op(f"设置报错自动重试关键词: {keywords or '（空）'}")
-        await update.message.reply_text(
-            build_auto_retry_settings_text(),
-            reply_markup=get_auto_retry_settings_menu(),
-            parse_mode=constants.ParseMode.HTML,
-        )
-        return
-
-    if state == BotState.SET_AGENT_MAX_ITERATIONS:
-        try:
-            iterations = parse_agent_max_iterations(text)
-        except ValueError:
-            await update.message.reply_text(
-                f"⚠️ 请输入不小于 {MIN_AGENT_MAX_ITERATIONS} 的轮数，"
-                "例如 8、15、25轮。"
-            )
-            return
-        UserDataManager.set('agent_max_iterations', iterations)
-        UserDataManager.set('state', BotState.IDLE)
-        await UserDataManager.save_config('agent_max_iterations', iterations)
-        await GlobalRecorder.record_system_op(f"设置 Agent 最大轮数: {_fmt_agent_max_iterations(iterations)}")
-        await update.message.reply_text(
-            f"✅ Agent最大轮数已设为 {_fmt_agent_max_iterations(iterations)}。",
-            reply_markup=get_timeout_settings_menu()
-        )
-        return
-
-    if state == BotState.SET_IDLE_MESSAGE_INTERVAL:
-        try:
-            interval = parse_idle_message_interval(text)
-        except ValueError:
-            await update.message.reply_text(
-                "⚠️ 请输入有效的时间，例如 90m、2h、3天、7200s；发送 0、∞ 或 关闭 可停用。"
-            )
-            return
-        UserDataManager.set('idle_message_interval', interval)
-        UserDataManager.set('state', BotState.IDLE)
-        await UserDataManager.save_config('idle_message_interval', interval)
-        await GlobalRecorder.record_system_op(f"设置空闲提醒间隔: {_fmt_idle_message_interval(interval)}")
-        await update.message.reply_text(
-            f"✅ 空闲提醒间隔已设为 {_fmt_idle_message_interval(interval)}。",
-            reply_markup=get_timeout_settings_menu()
-        )
-        return
-    
-    if state == BotState.SET_GLOBAL_DEPTH:
-        if text.isdigit() and int(text) >= 1:
-            depth = int(text)
-            UserDataManager.set('global_depth', depth)
-            UserDataManager.set('state', BotState.IDLE)
-            await UserDataManager.save_config('global_depth', depth)
-            await GlobalRecorder.record_system_op(f"设置记忆深度: {depth}")
-            await update.message.reply_text(
-                f"✅ 记忆深度已设为 {depth} 条。",
-                reply_markup=get_timeout_settings_menu()
-            )
-        else:
-            await update.message.reply_text("⚠️ 请输入大于 0 的数字。")
-        return
-
-    if state == BotState.SET_SMART_MATCH:
-        if text.isdigit() and int(text) >= 0:
-            pct = int(text)
-            UserDataManager.set('smart_match_threshold', pct)
-            UserDataManager.set('state', BotState.IDLE)
-            await UserDataManager.save_config('smart_match_threshold', pct)
-            await GlobalRecorder.record_system_op(f"设置智能匹配阈值: {pct}%")
-            await update.message.reply_text(
-                f"✅ 智能匹配阈值已设为 {pct}%。",
-                reply_markup=get_timeout_settings_menu()
-            )
-        else:
-            await update.message.reply_text("⚠️ 请输入不小于 0 的数字。")
-        return
-
-    if state in (BotState.SET_PRICE_MODEL, BotState.SET_MERGE_MAP):
-        if await handle_price_table_state(update, context, text):
-            return
-
-    if state == BotState.ADD_PROV_NAME:
-        providers = UserDataManager.get('providers', {})
-        if text in providers:
-            await update.message.reply_text("⚠️ 该名称已存在，请更换。")
-            return
-        if len(text) > 20:
-            await update.message.reply_text("⚠️ 名字太长了。最多20个字符。")
-            return
-        UserDataManager.set('temp_prov_name', text)
-        
-        # 如果已经有预设 URL（快速添加模式），跳过 URL 输入
-        preset_url = UserDataManager.get('temp_prov_url')
-        api_format = UserDataManager.get('temp_prov_format', 'openai')
-        if preset_url:
-            UserDataManager.set('state', BotState.ADD_PROV_KEY)
-            await update.message.reply_text(
-                f"🔑 <b>请输入 API Key</b>\n\n"
-                f"提供商名称: <b>{safe_text(text)}</b>\n"
-                f"接口模式: <b>{safe_text(get_provider_mode_label(api_format, preset_url))}</b>\n"
-                f"Base URL: <code>{safe_text(preset_url)}</code>\n"
-                f"请求形式: <code>{safe_text(get_provider_request_hint(api_format, preset_url))}</code>\n\n"
-                f"{safe_text(get_provider_key_hint(api_format, preset_url))}",
-                parse_mode=constants.ParseMode.HTML
-            )
-        else:
-            UserDataManager.set('state', BotState.ADD_PROV_URL)
-            await update.message.reply_text(
-                "🔗 <b>请输入兼容接口的 Base URL</b>\n\n"
-                "这一项用于 <b>OpenAI 兼容</b> 提供商。\n"
-                "常见示例：\n"
-                "• 深求: <code>https://api.deepseek.com/v1</code>\n"
-                "• 魔塔社区: <code>https://api-inference.modelscope.cn/v1</code>\n"
-                "• 月之暗面: <code>https://api.moonshot.cn/v1</code>\n"
-                "• 其他兼容接口: <code>https://example.com/v1</code>\n\n"
-                "⚠️ <b>填 URL 输到 /v1 就行</b>，不需要加模型名\n"
-                "实际请求路径例如：\n"
-                "<code>https://api.openai.com/v1/chat/completions</code>\n"
-                "<i>↑ /chat/completions 部分由 系统自动拼接</i>",
-                parse_mode=constants.ParseMode.HTML
-            )
-        return
-    
-    if state == BotState.ADD_PROV_URL:
-        try:
-            text, url_warning = validate_provider_base_url(text)
-        except ValueError as exc:
-            await update.message.reply_text(f"⚠️ {exc}")
-            return
-        if url_warning:
-            await update.message.reply_text(url_warning)
-        UserDataManager.set('temp_prov_url', text)
-        UserDataManager.set('state', BotState.ADD_PROV_KEY)
-        api_format = UserDataManager.get('temp_prov_format', 'openai_compatible')
-        await update.message.reply_text(
-            f"🔑 <b>请输入 API Key</b>\n\n"
-            f"接口模式: <b>{safe_text(get_provider_mode_label(api_format, text))}</b>\n"
-            f"Base URL: <code>{safe_text(text)}</code>\n"
-            f"请求形式: <code>{safe_text(get_provider_request_hint(api_format, text))}</code>\n\n"
-            f"{safe_text(get_provider_key_hint(api_format, text))}\n\n"
-            f"💡 支持填写多个 Key，用英文逗号 <code>,</code> 隔开即可轮询调用，空格会被自动忽略。",
-            parse_mode=constants.ParseMode.HTML
-        )
-        return
-    
-    if state == BotState.ADD_PROV_KEY:
-        name = UserDataManager.get('temp_prov_name')
-        url = UserDataManager.get('temp_prov_url')
-        api_format = UserDataManager.get('temp_prov_format', 'openai')
-        # 支持多个 Key（英文逗号分隔）；只移除复制粘贴混入的空白，不改写连字符。
-        text = ','.join(parse_api_keys(text))
-        providers = UserDataManager.get('providers', {})
-        providers[name] = {'base_url': url, 'api_key': text, 'models': [], 'api_format': api_format}
-        db = await BotMemoryDB.get_instance()
-        await db.save_provider(name, url, text, [], api_format=api_format)
-        await UserDataManager.reload_providers()
-        UserDataManager.set('state', BotState.IDLE)
-        UserDataManager.set('temp_prov_format', None)
-        await GlobalRecorder.record_system_op(f"添加Provider: {name}", {"base_url": url, "format": api_format})
-        
-        format_label = get_provider_mode_label(api_format, url)
-        await update.message.reply_text(
-            f"🎉 提供商 <b>{safe_text(name)}</b> 已保存。\n"
-            f"🔗 {safe_text(url)}\n"
-            f"📌 模式: {safe_text(format_label)}",
-            reply_markup=get_providers_menu(),
-            parse_mode=constants.ParseMode.HTML
-        )
-        return
-    
-    if state == BotState.EDIT_PROV_NAME:
-        old_name = UserDataManager.get('editing_provider')
-        new_name = text.strip()
-        providers = UserDataManager.get('providers', {}) or {}
-        if not old_name or old_name not in providers:
-            UserDataManager.set('state', BotState.IDLE)
-            UserDataManager.set('editing_provider', None)
-            await update.message.reply_text("⚠️ 原提供商不存在，请重新打开提供商菜单。", reply_markup=get_providers_menu())
-            return
-        if not new_name or len(new_name) > 20 or any(ord(ch) < 32 for ch in new_name):
-            await update.message.reply_text("⚠️ 名称不能为空、最多 20 个字符，且不能包含控制字符。请重新发送。")
-            return
-        if new_name != old_name and new_name in providers:
-            await update.message.reply_text("⚠️ 该名称已存在，请换一个名称。")
-            return
-        if new_name == old_name:
-            UserDataManager.set('state', BotState.IDLE)
-            UserDataManager.set('editing_provider', new_name)
-            await update.message.reply_text("✅ 名称未改变。", reply_markup=get_provider_detail_menu(new_name))
-            return
-
-        db = await BotMemoryDB.get_instance()
-        try:
-            await db.rename_provider(old_name, new_name)
-        except ValueError as e:
-            await update.message.reply_text(f"⚠️ {safe_text(await GlobalRecorder.record_error(e, update.effective_chat.id, source='message_handler'))}", parse_mode=constants.ParseMode.HTML)
-            return
-        PortalManager.remove_portal(old_name)
-        if UserDataManager.get('active_provider_key') == old_name:
-            UserDataManager.set('active_provider_key', new_name)
-        if UserDataManager.get('default_media_provider_key') == old_name:
-            UserDataManager.set('default_media_provider_key', new_name)
-        await UserDataManager.reload_providers()
-        UserDataManager.set('editing_provider', new_name)
-        UserDataManager.set('state', BotState.IDLE)
-        await GlobalRecorder.record_system_op(
-            f"重命名Provider: {old_name} -> {new_name}",
-            {'old_name': old_name, 'new_name': new_name}
-        )
-        await update.message.reply_text(
-            f"✅ 提供商已重命名为 <b>{safe_text(new_name)}</b>。",
-            reply_markup=get_provider_detail_menu(new_name),
-            parse_mode=constants.ParseMode.HTML
-        )
-        return
-
-    if state == BotState.EDIT_PROV_KEY:
-        p = UserDataManager.get('editing_provider')
-        # 支持多个 Key（英文逗号分隔）；只移除复制粘贴混入的空白，不改写连字符。
-        text = ','.join(parse_api_keys(text))
-        providers = UserDataManager.get('providers', {})
-        if p and p in providers:
-            providers[p]['api_key'] = text
-            prov = providers[p]
-            db = await BotMemoryDB.get_instance()
-            await db.save_provider(
-                p,
-                prov['base_url'],
-                text,
-                prov.get('models', []),
-                api_format=prov.get('api_format', 'openai')
-            )
-            await GlobalRecorder.record_system_op(f"更新Provider API Key: {p}")
-            # 清理旧 Key 的客户端缓存并重置轮询计数器
-            PortalManager.remove_portal(p)
-        UserDataManager.set('state', BotState.IDLE)
-        await update.message.reply_text(
-            "✅ 新的 Key 已更新。",
-            reply_markup=get_provider_detail_menu(p)
-        )
-        return
-    
-    if state == BotState.EDIT_PROV_URL:
-        p = UserDataManager.get('editing_provider')
-        providers = UserDataManager.get('providers', {})
-        try:
-            text, url_warning = validate_provider_base_url(text)
-        except ValueError as exc:
-            await update.message.reply_text(f"⚠️ {exc}")
-            return
-        if url_warning:
-            await update.message.reply_text(url_warning)
-        if p and p in providers:
-            providers[p]['base_url'] = text
-            prov = providers[p]
-            db = await BotMemoryDB.get_instance()
-            await db.save_provider(
-                p,
-                text,
-                prov['api_key'],
-                prov.get('models', []),
-                api_format=prov.get('api_format', 'openai')
-            )
-            await GlobalRecorder.record_system_op(f"更新Provider URL: {p}", {"new_url": text})
-        UserDataManager.set('state', BotState.IDLE)
-        await update.message.reply_text(
-            "✅ 新的 URL 已更新。",
-            reply_markup=get_provider_detail_menu(p)
-        )
-        return
-    
-    if state == BotState.ADD_MODEL_MANUAL:
-        p = UserDataManager.get('editing_provider')
-        providers = UserDataManager.get('providers', {})
-        if p and p in providers:
-            model_names = parse_manual_model_names(text)
-            if not model_names:
-                await update.message.reply_text(
-                    "⚠️ 没读到模型代号。可以输入一个模型，或用英文逗号 <code>,</code> 批量分隔。",
-                    parse_mode=constants.ParseMode.HTML
-                )
-                return
-
-            if 'models' not in providers[p]:
-                providers[p]['models'] = []
-            existing_models = providers[p]['models']
-            added_models: List[str] = []
-            skipped_models: List[str] = []
-            for model_name in model_names:
-                if model_name in existing_models:
-                    skipped_models.append(model_name)
-                    continue
-                existing_models.append(model_name)
-                added_models.append(model_name)
-
-            if added_models:
-                db = await BotMemoryDB.get_instance()
-                await db.update_provider_models(p, existing_models)
-                await GlobalRecorder.record_system_op(
-                    f"手动添加模型: {', '.join(added_models)}",
-                    {
-                        "provider": p,
-                        "count": len(added_models),
-                        "skipped_existing": skipped_models
-                    }
-                )
-            UserDataManager.set('state', BotState.IDLE)
-            kb = build_saved_models_keyboard(p)
-            if added_models:
-                added_preview = "、".join(safe_text(name) for name in added_models[:8])
-                if len(added_models) > 8:
-                    added_preview += f" 等 {len(added_models)} 个"
-                reply_text = f"✅ 已记住 {len(added_models)} 个模型: {added_preview}"
-                if skipped_models:
-                    reply_text += f"\nℹ️ 已跳过 {len(skipped_models)} 个重复模型。"
-            else:
-                reply_text = "ℹ️ 这些模型以前都保存过了。"
-            reply_text += format_fetch_status_note(p, compact=True)
-            await update.message.reply_text(
-                reply_text,
-                reply_markup=kb,
-                parse_mode=constants.ParseMode.HTML
-            )
-        return
-    
-    if state == BotState.SEARCH_SAVED:
-        UserDataManager.set('temp_saved_filter', text)
-        UserDataManager.set('temp_page', 1)
-        UserDataManager.set('state', BotState.IDLE)
-        pname = UserDataManager.get('temp_viewing_prov')
-        providers = UserDataManager.get('providers', {})
-        if not pname or pname not in providers:
-            await update.message.reply_text(
-                "⚠️ 已保存模型列表已失效，请重新选择提供商。",
-                reply_markup=get_providers_menu()
-            )
-            return
-        title, kb = build_saved_models_view(pname)
-        await update.message.reply_text(
-            title,
-            reply_markup=kb,
-            parse_mode=constants.ParseMode.HTML
-        )
-        return
-
-    if state == BotState.SEARCH_FETCHED:
-        UserDataManager.set('temp_filter', text)
-        UserDataManager.set('temp_page', 1)
-        UserDataManager.set('state', BotState.IDLE)
-        pname = UserDataManager.get('temp_viewing_prov')
-        models = UserDataManager.get('fetched_cache', [])
-        title, kb = build_fetched_models_view(pname)
-        await update.message.reply_text(title, reply_markup=kb)
-        return
-    
     # --- 正常对话处理 ---
     context_prefix = build_incoming_context_prefix(update.message)
     if context_prefix:
@@ -1548,341 +361,53 @@ async def handle_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE
 
 @conversation_entry()
 async def handle_normal_text_conversation(update: Update, context: ContextTypes.DEFAULT_TYPE, text: str):
-    await restore_text_stitch(update,context)
-    if has_pending_text_conversation(update) or _stitch_receiving.get(get_text_conversation_buffer_key(update)):
-        await queue_text_conversation(update, context, text)
-        return
-
-    if not should_stitch_text_message(text):
-        mid = getattr(update.message, 'message_id', None)
-        await submit_ordinary_text(text, chat_id=update.effective_chat.id,
-            request_key=f'telegram:{update.effective_chat.id}:{mid}' if current_scope().origin == 'telegram' and mid is not None else None)
-        return
-
-    await queue_text_conversation(update, context, text)
+    return await _handle_normal_text_conversation_impl(globals(), update, context, text)
 
 
 async def queue_text_conversation(update: Update, context: ContextTypes.DEFAULT_TYPE, text: str):
-    key = get_text_conversation_buffer_key(update)
-
-    with _pending_text_conversations_lock:
-        pending = _pending_text_conversations.get(key)
-        if pending is None or pending.committing:
-            pending = PendingTextConversation(update, context, text)
-            _pending_text_conversations[key] = pending
-        else:
-            pending.append(update, context, text)
-
-    await persist_text_stitch(pending)
-    await show_or_update_text_stitch_prompt(pending)
+    return await _queue_text_conversation_impl(globals(), update, context, text)
 
 
-async def restore_text_stitch(update,context):
-    if current_scope().origin!='telegram':return
-    key=get_text_conversation_buffer_key(update)
-    if key in _pending_text_conversations:return
-    from xgent_app.text_stitch import read
-    async with _stitch_restore_lock:
-        if key in _pending_text_conversations:return
-        saved=await read(await BotMemoryDB.get_instance(),key)
-        if not saved:return
-        pending=PendingTextConversation(update,context,'')
-        pending.parts=saved.get('parts',[]);pending.attachments=saved.get('attachments',[])
-        pending.source_message_ids=saved.get('source_message_ids',[])
-        pending.prompt_ids=saved.get('prompt_ids',[]);pending.stitch_id=saved['id']
-        # A restart can be resumed from a management callback. The stored input
-        # still owns a chat submission, independent of the click's purpose.
-        pending.conversation_context={**conversation_snapshot(),**saved.get('conversation_context',{}),
-            'origin':'telegram','purpose':'chat','run_id':None}
-        _pending_text_conversations[key]=pending
+async def restore_text_stitch(update, context):
+    return await _restore_text_stitch_impl(globals(), update, context)
 
 
 async def persist_text_stitch(pending):
-    if (pending.conversation_context or {}).get('origin')!='telegram':return
-    from xgent_app.text_stitch import write
-    async with pending.persist_lock:
-        key=get_text_conversation_buffer_key(pending.update)
-        if _pending_text_conversations.get(key) is not pending:return
-        if pending.committing:return
-        await write(await BotMemoryDB.get_instance(),key,pending.stitch_id,{
-            'parts':pending.parts,'attachments':pending.attachments,'source_message_ids':pending.source_message_ids,
-            'prompt_ids':pending.prompt_ids,'conversation_context':pending.conversation_context})
+    return await _persist_text_stitch_impl(globals(), pending)
 
 
 async def remove_text_stitch(pending):
-    if (pending.conversation_context or {}).get('origin')!='telegram':return
-    from xgent_app.text_stitch import remove
-    await remove(await BotMemoryDB.get_instance(),get_text_conversation_buffer_key(pending.update),pending.stitch_id)
+    return await _remove_text_stitch_impl(globals(), pending)
 
 
 async def receive_stitched_file(update, context, media, name, caption, *, expected_image=False, received_at_ns=None):
     """Persist bytes now, join the existing manual Done/Clear text buffer."""
-    await restore_text_stitch(update,context)
-    key = get_text_conversation_buffer_key(update)
-    mid = getattr(update.message, 'message_id', None)
-    part = getattr(update.message, 'xgent_attachment_part', 0)
-    identity = (mid, part)
-    with _pending_text_conversations_lock:
-        pending = _pending_text_conversations.get(key)
-        if pending is None or pending.committing:
-            pending = PendingTextConversation(update, context, '')
-            pending.parts = []
-            _pending_text_conversations[key] = pending
-        if identity in pending.receiving_ids or mid is not None and any(
-                (p['attachment'].get('source_message_id'), p['attachment'].get('source_part', 0)) == identity for p in pending.attachments):
-            return
-        pending.receiving_ids.add(identity)
-        _stitch_receiving[key] = _stitch_receiving.get(key, 0) + 1
-    payload = None
-    retained = False
-    generation = current_scope().generation
-    cancel_epoch = _stitch_cancellations.get(key, 0)
-    try:
-        db = await BotMemoryDB.get_instance()
-        for record in await db.get_attachment_records():
-            metadata = record.get('metadata') or '{}'
-            metadata = json.loads(metadata) if isinstance(metadata, str) else metadata
-            if mid is not None and any((ref.get('source_message_id'), ref.get('source_part', 0)) == identity for ref in metadata.get('attachments', [])):
-                return
-        from xgent_app.queue_store import item_metadata
-        for item in (await db.queue_snapshot(current_scope().conversation_id))['items']:
-            if mid is not None and any((ref.get('source_message_id'),ref.get('source_part',0))==identity for ref in item_metadata(item).get('attachments',[])):
-                return
-        await show_or_update_text_stitch_prompt(pending)
-        with tempfile.TemporaryDirectory(prefix='telegram-incoming-') as directory:
-            path = os.path.join(directory, 'file')
-            downloaded = await download_telegram_file(media, path)
-            if isinstance(downloaded, (bytes, bytearray)):
-                with open(path, 'wb') as handle:
-                    handle.write(downloaded)
-            payload = await asyncio.to_thread(ArtifactManager.adopt_upload, name, path, caption,
-                                             source_message_id=mid)
-            payload['attachment']['context_prefix'] = build_incoming_context_prefix(update.message)
-            payload['attachment']['source_part'] = part
-            payload['attachment']['received_at_ns'] = received_at_ns or time.time_ns()
-            if expected_image and payload['attachment']['kind'] != 'image':
-                payload['attachment'].update(kind='invalid', error='Unsupported file format: 图片未能完整解码')
-                payload['attachment'].pop('path_only',None)
-        if generation != await db.get_attachment_generation() or cancel_epoch != _stitch_cancellations.get(key, 0):
-            raise ValueError('拼接已清空或会话已改变，此文件未提交')
-        with _pending_text_conversations_lock:
-            if _pending_text_conversations.get(key) is not pending:
-                raise ValueError('本次拼接已清空，此文件未提交')
-            if mid is not None and any((p['attachment'].get('source_message_id'), p['attachment'].get('source_part', 0)) == identity for p in pending.attachments):
-                from xgent_app.file_ingress import cleanup_payloads
-                cleanup_payloads([payload], ArtifactManager.UPLOAD_DIR)
-                return
-            pending.attachments.append(payload)
-            pending.attachments.sort(key=lambda p: (p['attachment'].get('source_message_id') or 0, p['attachment'].get('source_part', 0)))
-            if type(mid) is int and mid not in pending.source_message_ids:pending.source_message_ids.append(mid)
-            retained = True
-        await persist_text_stitch(pending)
-        await show_or_update_text_stitch_prompt(pending)
-    except Exception as exc:
-        if payload is not None and not retained:
-            from xgent_app.file_ingress import cleanup_payloads
-            await asyncio.to_thread(cleanup_payloads, [payload], ArtifactManager.UPLOAD_DIR)
-        await update.message.reply_text(f'文件 {name} 未加入拼接：{exc}')
-    finally:
-        pending.receiving_ids.discard(identity)
-        _stitch_receiving[key] -= 1
-        if not _stitch_receiving[key]:
-            _stitch_receiving.pop(key, None)
-        if _pending_text_conversations.get(key) is pending:
-            if not pending.attachments and not pending.parts and not pending.receiving_ids:
-                _pending_text_conversations.pop(key, None)
-                await remove_text_stitch(pending)
-                await delete_text_stitch_prompts(pending)
-            else:await show_or_update_text_stitch_prompt(pending)
+    return await _receive_stitched_file_impl(
+        globals(), update, context, media, name, caption,
+        expected_image=expected_image, received_at_ns=received_at_ns,
+    )
 
 
 @without_ui_history
 async def show_or_update_text_stitch_prompt(pending: PendingTextConversation):
-    async with pending.prompt_lock:
-        if pending.committing:return
-        await _update_text_stitch_prompt(pending)
+    return await _show_or_update_text_stitch_prompt_impl(globals(), pending)
 
 
 async def _update_text_stitch_prompt(pending):
-    text = build_text_stitch_pending_text(pending)
-    reply_markup = get_text_stitch_pending_keyboard()
-
-    if pending.prompt_message is not None:
-        if pending.prompt_text == text:return
-        try:
-            await pending.prompt_message.edit_text(
-                text,
-                reply_markup=reply_markup,
-                parse_mode=constants.ParseMode.HTML
-            )
-            pending.prompt_text = text
-            return
-        except Exception as e:
-            if 'message is not modified' in str(e).lower():pending.prompt_text = text;return
-            logger.debug(f"更新拼接提示失败，将重新发送提示: {e}")
-
-    try:
-        pending.prompt_message = await pending.update.message.reply_text(
-            text,
-            reply_markup=reply_markup,
-            parse_mode=constants.ParseMode.HTML
-        )
-        pending.prompt_messages.append(pending.prompt_message)
-        pending.prompt_text = text
-        prompt_id=getattr(pending.prompt_message,'message_id',None)
-        if type(prompt_id) is int and prompt_id not in pending.prompt_ids:pending.prompt_ids.append(prompt_id)
-        await persist_text_stitch(pending)
-    except Exception as e:
-        logger.warning(f"发送拼接提示失败: {e}")
+    return await _update_text_stitch_prompt_impl(globals(), pending)
 
 
 @without_ui_history
 async def delete_text_stitch_prompts(pending):
-    async with pending.prompt_lock:
-        messages = list(pending.prompt_messages)
-        if pending.prompt_message is not None and pending.prompt_message not in messages:messages.append(pending.prompt_message)
-        for message in messages:
-            try:await message.delete()
-            except Exception as exc:
-                if 'not found' not in str(exc).lower():
-                    logger.warning('拼接已发送，但旧提示删除失败：%s',type(exc).__name__)
-                    with contextlib.suppress(Exception):await message.edit_reply_markup(reply_markup=None)
-        handled={getattr(message,'message_id',None) for message in messages}
-        for mid in pending.prompt_ids:
-            if mid not in handled:
-                with contextlib.suppress(Exception):await pending.context.bot.delete_message(chat_id=pending.update.effective_chat.id,message_id=mid)
-        pending.prompt_message = None
-        pending.prompt_messages.clear()
+    return await _delete_text_stitch_prompts_impl(globals(), pending)
 
 
 async def finish_text_conversation(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await restore_text_stitch(update,context)
-    key = get_text_conversation_buffer_key(update)
-    if _stitch_receiving.get(key):
-        if update.callback_query:
-            await update.callback_query.answer('附件仍在接收保存，请完成后再点发送。', show_alert=True)
-        return
-    pending = _pending_text_conversations.get(key)
-    if pending is not None and update.callback_query:
-        with contextlib.suppress(Exception):await update.callback_query.answer()
-    if pending is not None and pending.attachments:
-        if pending.committing:
-            return
-        from xgent_app.conversations import replay_conversation
-        with replay_conversation(pending.conversation_context):
-            if _pending_text_conversations.get(key) is not pending:return
-            pending.committing = True
-            submitted = False
-            try:
-                async with pending.persist_lock:pass  # Finish any earlier draft write before handing it off.
-                text = merge_text_conversation_parts(pending.parts)
-                content = '\n\n'.join([text, *[p['index_text'] for p in pending.attachments]]).strip()
-                refs = [dict(p['attachment'], order=i) for i, p in enumerate(pending.attachments)]
-                if current_scope().origin == 'telegram':
-                    queue = get_text_queue()
-                    sources = ','.join(str(mid) for mid in sorted(set(pending.source_message_ids)))
-                    metadata={'attachments':refs,'attachment_generation':current_scope().generation,'queue_file_message':True,
-                        'web_file_message':{'version':1,'text':text},'file_ingress_mode':'attachment',
-                        'attachment_received_at_ns':min(ref.get('received_at_ns',time.time_ns()) for ref in refs)}
-                    await queue.submit(content,chat_id=pending.update.effective_chat.id,
-                        request_key=f'telegram:{pending.update.effective_chat.id}:{sources}' if sources else None,metadata=metadata)
-                    submitted = True
-                    if _pending_text_conversations.get(key) is pending:_pending_text_conversations.pop(key,None)
-                    await remove_text_stitch(pending)
-                    await delete_text_stitch_prompts(pending)
-                    get_conversations().start()
-                    try:await queue.poll()
-                    except Exception:logger.exception('手动发送的拼接已保存，后台将继续处理')
-                else:
-                    async with conversation_operation(execution=True):
-                        await GlobalRecorder.record_attachment_message(content, MessageType.USER_FILE,
-                            pending.update.effective_chat.id, refs, current_scope().generation)
-                        submitted = True
-                        if _pending_text_conversations.get(key) is pending:_pending_text_conversations.pop(key,None)
-                        await delete_text_stitch_prompts(pending)
-                        await process_conversation(pending.update, pending.context, content)
-            except BaseException:
-                if submitted:raise
-                newer=_pending_text_conversations.get(key)
-                if newer is None:_pending_text_conversations[key]=pending
-                elif newer is not pending:
-                    newer.parts[:0]=pending.parts
-                    newer.attachments[:0]=pending.attachments
-                    newer.source_message_ids[:0]=pending.source_message_ids
-                    newer.prompt_messages[:0]=pending.prompt_messages
-                    newer.prompt_ids=list(dict.fromkeys([*pending.prompt_ids,*newer.prompt_ids]))
-                raise
-            finally:pending.committing = False
-        return
-    with _pending_text_conversations_lock:
-        pending = _pending_text_conversations.pop(key, None)
-
-    if pending is None:
-        if update.callback_query:
-            await update.callback_query.answer("没有正在拼接的内容", show_alert=True)
-        return
-
-    text = merge_text_conversation_parts(pending.parts)
-    if not text:
-        if update.callback_query:
-            await update.callback_query.answer("拼接内容为空", show_alert=True)
-        return
-
-    try:
-        from xgent_app.conversations import replay_conversation
-        with replay_conversation(pending.conversation_context):
-            chat_id = pending.update.effective_chat.id
-            sources = ','.join(str(mid) for mid in pending.source_message_ids)
-            queue = get_text_queue()
-            await queue.submit(text, chat_id=chat_id,
-                request_key=f'telegram:{chat_id}:{sources}' if current_scope().origin == 'telegram' and sources else None)
-    except BaseException:
-        with _pending_text_conversations_lock:
-            newer = _pending_text_conversations.get(key)
-            if newer is None:
-                _pending_text_conversations[key] = pending
-            else:
-                newer.parts[:0] = pending.parts
-                newer.source_message_ids[:0] = pending.source_message_ids
-                newer.prompt_messages[:0] = pending.prompt_messages
-                newer.prompt_ids = list(dict.fromkeys([*pending.prompt_ids,*newer.prompt_ids]))
-        raise
-    await delete_text_stitch_prompts(pending)
-    await remove_text_stitch(pending)
-    get_conversations().start()
-    try:await queue.poll()
-    except Exception:logger.exception('手动发送的文字拼接已保存，后台将继续处理')
-    logger.info(
-        f"Finished stitched text conversation: parts={len(pending.parts)}, "
-        f"chars={len(text)}, chat_id={key[0]}"
-    )
+    return await _finish_text_conversation_impl(globals(), update, context)
 
 
 async def cancel_text_conversation(update: Update, context=None):
-    await restore_text_stitch(update,context)
-    key = get_text_conversation_buffer_key(update)
-    with _pending_text_conversations_lock:
-        current = _pending_text_conversations.get(key)
-        if current is not None and current.committing:
-            return
-        pending = _pending_text_conversations.pop(key, None)
-        _stitch_cancellations[key] = _stitch_cancellations.get(key, 0) + 1
-
-    if pending is None:
-        if update.callback_query:
-            await update.callback_query.answer("没有正在拼接的内容", show_alert=True)
-        return
-
-    if pending.attachments:
-        from xgent_app.file_ingress import cleanup_payloads
-        await asyncio.to_thread(cleanup_payloads, pending.attachments, ArtifactManager.UPLOAD_DIR)
-    await remove_text_stitch(pending)
-
-    try:
-        if pending.prompt_message is not None:
-            await pending.prompt_message.edit_text("🧹 已清空本次拼接内容。",reply_markup=None)
-    except Exception as e:
-        logger.debug(f"清空拼接提示更新失败: {e}")
+    return await _cancel_text_conversation_impl(globals(), update, context)
 
 async def _reset_agent_turn_iteration(db: BotMemoryDB) -> int:
     return await db.reset_agent_iteration()
@@ -3142,190 +1667,26 @@ async def _process_conversation_inner(update: Update, context: ContextTypes.DEFA
 
 
 async def persist_ask_answer(text, chat_id, generation, native_session=None, *, cancelled=False):
-    answer = build_ask_context_message(text)
-    metadata = {'attachment_generation': generation, 'ask_answer': True}
-    if native_session is not None and native_session.mode == 'toolcall':
-        native_session.note_result({'state': 'cancelled' if cancelled else 'success', 'success': not cancelled})
-        answer['native_result'] = {'id': native_session.current, 'run_id': native_session.run_id,
-                                   'response_id': native_session.current_response_id, **native_session.current_outcome}
-        for operation in (native_session.presentation or {}).get('operations', []):
-            if operation.get('native_call_id') == native_session.current:
-                operation.update(state='stopped' if cancelled else 'success', success=not cancelled,
-                    status='cancelled' if cancelled else 'completed',
-                    elapsed_seconds=time.monotonic() - operation['started_at'])
-        native_session.current_results = [answer]
-        native_session.finish([])
-    if native_session is not None and native_session.mode == 'toolcall' or normalize_bool(UserDataManager.get('readx_persist_context', False), False):
-        from xgent_app.tool_context import freeze_tool_message
-        metadata['model_context'] = freeze_tool_message(answer, ArtifactManager.save_binary_upload)
-    await GlobalRecorder.record_user_message(text, MessageType.USER_TEXT, chat_id, metadata=metadata)
-    return answer
+    return await _persist_ask_answer_impl(
+        globals(), text, chat_id, generation, native_session=native_session, cancelled=cancelled,
+    )
 
 
 @conversation_entry(execution=True)
 async def resume_from_ask(ask_id: str) -> str:
-    """用户提交（或取消）ask 表单后恢复 Agent 循环。
-
-    返回给回调层一句可展示的短提示。**原子 pop 天然防重复提交**：
-    第二次点击拿不到 pending，返回"已处理"。
-    """
-    pending = PENDING_ASKS.get(ask_id)
-    if pending is not None and pending.conversation_id != current_scope().conversation_id:
-        return '请先切回该表单所属会话。'
-    from xgent_app.child_conversations import reject_cancelled_job_form
-    if await reject_cancelled_job_form(globals(), pending):
-        return '后台任务已取消，表单不会继续执行。'
-    if pending is not None and pending.form.unanswered(pending.draft):
-        return '请填写全部问题后再提交。'
-    pending = PENDING_ASKS.pop(ask_id)
-    if pending is None:
-        return "这个表单已经处理过或已失效。"
-
-    db = await BotMemoryDB.get_instance()
-    current_gen = await db.get_attachment_generation()
-    if pending.generation != current_gen:
-        # 期间被 /清空上下文：快照历史已作废，别拿旧上下文继续。
-        return "上下文已清空，这个表单已失效——如需继续，请让 AI 重新发起提问。"
-    await db.bind_conversation_job_run(pending)
-    from xgent_app.web_ask import sync_ask
-    await sync_ask(globals(), pending, status='submitted')
-
-    from xgent_app.conversations import restore_reply_route
-    restore_reply_route(pending.conversation_context)
-    answer_text = pending.form.assemble_answer(pending.draft)
-
-    # Preserve the model's form context without another visible answer dump.
-    answer_message = await persist_ask_answer(answer_text, pending.chat_id, pending.generation, pending.native_session)
-    queue = get_text_queue()
-    await queue.start()
-    await db.queue_resume(current_scope(), queue.instance, ask=True)
-
-    # 走 trigger 同款投递：MirrorBot（TG + 网页双通道），与哪个端点了提交无关。
-    bot = build_trigger_delivery_bot(int(pending.chat_id))
-    update = _SelfTriggerUpdate(bot, int(pending.chat_id))
-    context = _SelfTriggerContext(bot)
-    resume_state = {
-        'turn_history_snapshot': pending.turn_history_snapshot,
-        'answer_message': answer_message,
-        'queue_submit': True,
-        'native_session': pending.native_session,
-        'reply_group_id': pending.reply_group_id,
-    }
-    await process_conversation(
-        update,
-        context,
-        answer_text,
-        force_agent_mode=True,
-        reset_agent_iterations=False,
-        agent_origin=pending.origin or AgentTurnOrigin.ask(),
-        resume_state=resume_state,
-    )
-    return "已提交，正在继续处理。"
+    """用户提交（或取消）ask 表单后恢复 Agent 循环。"""
+    return await _resume_from_ask_impl(globals(), ask_id)
 
 
 @conversation_entry(execution=True)
 async def cancel_ask(ask_id: str) -> str:
     """用户取消 ask 表单：丢弃挂起表单，把"用户取消"回灌给模型让它自行收尾。"""
-    pending = PENDING_ASKS.get(ask_id)
-    if pending is not None and pending.conversation_id != current_scope().conversation_id:
-        return '请先切回该表单所属会话。'
-    from xgent_app.child_conversations import reject_cancelled_job_form
-    if await reject_cancelled_job_form(globals(), pending):
-        return '后台任务已取消，表单不会继续执行。'
-    pending = PENDING_ASKS.pop(ask_id)
-    if pending is None:
-        return "这个表单已经处理过或已失效。"
-
-    db = await BotMemoryDB.get_instance()
-    if pending.generation != await db.get_attachment_generation():
-        return "上下文已清空，这个表单已失效。"
-    await db.bind_conversation_job_run(pending)
-    from xgent_app.web_ask import sync_ask
-    await sync_ask(globals(), pending, status='cancelled')
-
-    from xgent_app.conversations import restore_reply_route
-    restore_reply_route(pending.conversation_context)
-    notice = "[用户已取消表单] 用户没有作答，请不要再等待表单结果，自行决定如何收尾或改用其它方式。"
-    queue = get_text_queue()
-    await queue.start()
-    await db.queue_resume(current_scope(), queue.instance, ask=True, cancel_ask=True)
-    answer_message = await persist_ask_answer(notice, pending.chat_id, pending.generation, pending.native_session, cancelled=True)
-    if pending.native_session is not None and pending.native_session.mode == 'toolcall':
-        for block in pending.native_session.remaining:
-            pending.native_session.claim(block)
-            pending.native_session.note_result({'state': 'cancelled', 'success': False, 'stopped': True})
-            cancelled = {'role': 'user', 'content': '[工具结果] 用户取消表单，本调用未执行。'}
-            pending.native_session.current_results = [cancelled]
-            pending.native_session.finish([])
-            pending.turn_history_snapshot.append(cancelled)
-            await GlobalRecorder.record(MessageType.AGENT_RESULT, 'system', cancelled['content'],
-                chat_id=pending.chat_id, metadata={'model_context': {'version': 1, 'messages': [cancelled], 'assets': []},
-                'message_policy': {'version': 1, 'purpose': 'model_context', 'speaker': 'tool', 'audience': [], 'model_context': True,
-                                   'origin': current_scope().origin, 'transient': False}})
-        pending.native_session.remaining = []
-    bot = build_trigger_delivery_bot(int(pending.chat_id))
-    update = _SelfTriggerUpdate(bot, int(pending.chat_id))
-    context = _SelfTriggerContext(bot)
-    resume_state = {
-        'turn_history_snapshot': pending.turn_history_snapshot,
-        'answer_message': answer_message,
-        'native_session': pending.native_session,
-        'reply_group_id': pending.reply_group_id,
-    }
-    await process_conversation(
-        update, context, notice,
-        force_agent_mode=True,
-        reset_agent_iterations=False,
-        agent_origin=pending.origin or AgentTurnOrigin.ask(),
-        resume_state=resume_state,
-    )
-    return "已取消。"
+    return await _cancel_ask_impl(globals(), ask_id)
 
 
 async def _handle_ask_text_input(update: Update, context: ContextTypes.DEFAULT_TYPE,
                                  state: str, text: str) -> None:
-    from xgent_app.ask_presentation import cleanup_input, mark_input_consumed, send_ask_input_notice
-    target = UserDataManager.get('ask_input_target') or {}
-    ask_id, qid = target.get('ask_id', ''), target.get('qid', '')
-    pending = PENDING_ASKS.get(ask_id)
-    secret = state == BotState.ASK_SECRET_INPUT
-    if secret:
-        await cleanup_input(context.bot, update.effective_chat.id, [update.message.message_id])
-    if (pending is None or pending.conversation_id != current_scope().conversation_id
-            or pending.status != 'pending' or pending.generation != current_scope().generation):
-        UserDataManager.set('state', BotState.IDLE)
-        UserDataManager.set('ask_input_target', None)
-        await send_ask_input_notice(update.message, '表单已失效，本次内容未填入。', form_id=ask_id, field_id=qid)
-        return
-    async with pending.lock:
-        question = pending.form.question(qid)
-        cancelled = text.strip().lower() == 'cancel'
-        if question is None:
-            return
-        try:
-            if not cancelled:
-                if secret:
-                    SECRET_STORE.set(pending.conversation_id, question.var, text)
-                    pending.ensure_entry(qid)['filled'] = True
-                else:
-                    entry = pending.ensure_entry(qid)
-                    entry['custom'] = text
-                    if question.qtype == 'single':
-                        entry['selected'] = []
-                pending.revision += 1
-            from xgent_app.web_ask import sync_ask
-            await sync_ask(globals(), pending, require_delivery=True)
-        except Exception:
-            notice = await send_ask_input_notice(update.message, '表单更新失败，请重试填写；原有答案已保留。', form_id=ask_id, field_id=qid)
-            pending.input_notices.setdefault(qid, []).append((context.bot, getattr(notice, 'message_id', None)))
-            return
-        UserDataManager.set('state', BotState.IDLE)
-        UserDataManager.set('ask_input_target', None)
-        mark_input_consumed(update.message)
-        if not secret:
-            await cleanup_input(context.bot, pending.chat_id, [update.message.message_id])
-        for actor, mid in pending.input_notices.pop(qid, []):
-            await cleanup_input(actor, pending.chat_id, [mid])
+    return await _handle_ask_text_input_impl(globals(), update, context, state, text)
 
 
 # --- ☆ 命令函数 ☆ ---
