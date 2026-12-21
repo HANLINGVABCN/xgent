@@ -141,3 +141,43 @@ print(json.dumps(asyncio.run(run())))
         )
         self.assertEqual(result['remaining'], 0)
         self.assertEqual(result['closed'], ['c1', 'c2'])
+
+    def test_shell_session_terminate_closes_fd_and_pipes_after_normal_exit(self):
+        result = SectionsProbeMixin().run_probe(
+            SectionsProbeMixin.SECTIONS_PREAMBLE + r'''
+import os
+from unittest.mock import patch
+
+session = ns['AgentShellSession']('s-exit', 'true')
+closed_pipes = []
+closed_fds = []
+
+class FakePipe:
+    def __init__(self, name):
+        self.name = name
+    def close(self):
+        closed_pipes.append(self.name)
+
+class ExitedProc:
+    pid = 99999
+    stdin = FakePipe('stdin')
+    stdout = FakePipe('stdout')
+    def poll(self):
+        return 0  # Process has already exited cleanly!
+
+session.process = ExitedProc()
+session.controller_fd = 4242
+
+with patch.object(os, 'close', side_effect=lambda fd: closed_fds.append(fd)):
+    session.terminate()
+
+print(json.dumps({
+    'controller_fd': session.controller_fd,
+    'closed_fds': closed_fds,
+    'closed_pipes': sorted(closed_pipes),
+}))
+'''
+        )
+        self.assertIsNone(result['controller_fd'])
+        self.assertEqual(result['closed_fds'], [4242])
+        self.assertEqual(result['closed_pipes'], ['stdin', 'stdout'])

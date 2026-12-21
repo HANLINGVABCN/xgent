@@ -18,7 +18,11 @@ function api(path, opts) {
   opts.headers = Object.assign({ 'Content-Type': 'application/json' }, opts.headers || {});
   return fetch(path, Object.assign({ credentials: 'same-origin' }, opts)).then(function (r) {
     if (!r.ok) {
-      return r.json().then(function (j) { var error=new Error(j.error || ('HTTP ' + r.status));error.status=r.status;throw error; });
+      return r.json().catch(function () { return {}; }).then(function (j) {
+        var error = new Error((j && j.error) || ('HTTP ' + r.status));
+        error.status = r.status;
+        throw error;
+      });
     }
     return r.json();
   });
@@ -142,16 +146,31 @@ $('pasteCancelBtn').onclick = closePasteSheet;
 var connState = '';
 function updateStatus() {
   var el = $('status');
-  var html = '<span class="conn-dot' + (connState ? ' ' + connState : '') + '"></span>';
+  var nodes = [];
+  var dot = document.createElement('span');
+  dot.className = 'conn-dot' + (connState ? ' ' + connState : '');
+  nodes.push(dot);
   if (el._msg) {
-    html += '<span>' + el._msg + '</span>';
+    var msgSpan = document.createElement('span');
+    msgSpan.textContent = el._msg;
+    nodes.push(msgSpan);
   } else {
     var parts = [];
     if (currentPid) parts.push('pid ' + currentPid);
     if (term) parts.push(term.cols + '×' + term.rows);
-    if (parts.length) html += '<span>' + parts.join('</span><span class="sep">·</span><span>') + '</span>';
+    parts.forEach(function (part, idx) {
+      if (idx > 0) {
+        var sep = document.createElement('span');
+        sep.className = 'sep';
+        sep.textContent = '·';
+        nodes.push(sep);
+      }
+      var partSpan = document.createElement('span');
+      partSpan.textContent = part;
+      nodes.push(partSpan);
+    });
   }
-  el.innerHTML = html;
+  el.replaceChildren.apply(el, nodes);
 }
 
 function setConnState(state) {

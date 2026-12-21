@@ -3,6 +3,19 @@ import {$,el,button,fmt,stamp,bytes,message,empty,field,select,check,table,formD
 import {heading,card,toolbar,actions,enableHorizontalScroll} from './ui.js';
 export function createViews(context) {
 const {state,pageCache,filter,render,selectFilter,searchFilter,sourceLink,filePagination,outputViewer,showError,detail,closeDetail,confirmAction,dialog,closeDialog,submit,dirtyForm,errorOr,refreshBootstrap,chatControls,localFilters,managementModule,taskSourceSearch}=context;
+function copyPathButton(path, label, errorContainer) {
+  const btn = button(label, async () => {
+    try {
+      await copyText(path);
+      btn.textContent = '已复制';
+      clearTimeout(btn._copyTimer);
+      btn._copyTimer = setTimeout(() => { btn.textContent = label; }, 1500);
+    } catch (e) {
+      showError(errorContainer, e);
+    }
+  });
+  return btn;
+}
 async function filePage(read){
   const kind=filter('kind')||'files',source=filter('source')||'all';
   const data=await read('artifacts'+query({kind,source_conversation_id:source,q:filter('q'),media_type:filter('media_type'),availability:filter('availability'),execution_status:filter('execution_status'),start_date:filter('start_date'),end_date:filter('end_date'),sort:filter('sort')||'newest',offset:filter('offset')||0}));
@@ -40,7 +53,7 @@ async function filePage(read){
         el('div',{class:'wb-file-card-main'},
           el('h3',{},el('button',{class:'link',type:'button',onclick:()=>fileDetail(file)},file.filename||'文件')),
           file.ingress_mode?el('small',{class:'media-ingress-badge','data-mode':file.ingress_mode},file.ingress_mode==='server_upload'?'↑ 上传 · 仅路径':'📎 附件'):null,
-          file.path?el('div',{class:'wb-file-path'},el('code',{},file.path),button('复制路径',()=>copyText(file.path).catch(e=>showError(page,e)))):null,
+          file.path?el('div',{class:'wb-file-path'},el('code',{},file.path),copyPathButton(file.path,'复制路径',page)):null,
           file.command?el('code',{class:'wb-file-command',title:file.command},file.command):null,
           file.error?el('small',{class:'wb-danger-text'},file.error):null),
         el('div',{class:'wb-file-card-meta'},
@@ -57,7 +70,7 @@ async function filePage(read){
         el('div',{class:'wb-output-head'},termIcon(),
           el('h3',{},el('button',{class:'link',type:'button',onclick:()=>fileDetail(file)},file.filename||'输出日志')),
           file.command?el('code',{class:'wb-output-cmd',title:file.command},file.command):null),
-        file.path?el('div',{class:'wb-output-path-row'},el('code',{title:file.path},file.path),button('复制路径',()=>copyText(file.path).catch(e=>showError(page,e)))):null,
+        file.path?el('div',{class:'wb-output-path-row'},el('code',{title:file.path},file.path),copyPathButton(file.path,'复制路径',page)):null,
         file.error?el('small',{class:'wb-danger-text'},file.error):null),
       sourceLink(file.source),
       el('div',{class:'wb-output-size'},el('span',{},bytes(file.size)),file.status?tag(file.status):null),
@@ -89,7 +102,7 @@ function pumpCovers(){
 function fileCover(file){
   const node=el('button',{type:'button',class:'wb-file-cover','aria-label':'预览 '+file.filename,onclick:()=>{
     const url=libraryMediaUrl(file);
-    if(['photo','video','audio'].includes(file.kind)&&safeLocalUrl(url))window.XGentChat.previewMedia(url,file.filename,file.kind);
+    if(['photo','video','audio'].includes(file.kind)&&safeLocalUrl(url)&&window.XGentChat?.previewMedia)window.XGentChat.previewMedia(url,file.filename,file.kind);
     else fileDetail(file);
   }},file.error?'文件不可读取':'预览加载中…');
   node._file=file;if(!file.error)coverObserver.observe(node);return node;
@@ -173,7 +186,7 @@ async function fileDetail(file) {
   const url=libraryMediaUrl(file);
   if(!detail('文件详情',box))return;const signal=state.detailRequest.signal;
   const metadata=el('dl',{class:'wb-file-facts'},...Object.entries({'类型':file.mime_type||file.kind||'未知','大小':bytes(file.size),'时间':stamp(file.timestamp),'完整路径':file.path||'路径未记录'}).map(([k,v])=>el('div',{class:'wb-detail-row'},el('dt',{},k),el('dd',{},v))));
-  if(file.path)box.append(button('复制完整路径',()=>copyText(file.path).catch(error=>showError(box,error))));
+  if(file.path)box.append(copyPathButton(file.path,'复制完整路径',box));
   box.append(sourceLink(file.source),metadata);
   if(file.versions_id)box.append(button('版本 · 查看或恢复',()=>attachmentVersions(file)));
   if(file.error){box.append(message(file.error));return;}

@@ -190,6 +190,9 @@ export function createChatBranching(ctx) {
           }
           await loadConversationLineage();
           toast('已创建对话分支');
+        } catch (error) {
+          box.querySelector('.wb-error')?.remove();
+          box.insertBefore(actionMessage(error.message || '创建分支失败，请重试', true), controls);
         } finally {
           confirm.disabled = false;
           confirm.textContent = '创建分支';
@@ -313,6 +316,9 @@ export function createChatBranching(ctx) {
           });
           closeAction();
           toast('分支文件改动已应用到来源目录');
+        } catch (error) {
+          box.querySelector('.wb-error')?.remove();
+          box.insertBefore(actionMessage(error.message || '应用分支改动失败，请重试', true), applyControls);
         } finally {
           apply.disabled = false;
         }

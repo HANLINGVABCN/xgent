@@ -659,7 +659,7 @@ async function confirmConversationAction(action,id) {
   const item=itemById(id);if(!item)return;
   let info;
   try{info=await api('/api/workbench/conversations/delete_info?id='+encodeURIComponent(id));}
-  catch(error){notify(error.message);return;}
+  catch(error){notify(error.message,{error:true});return;}
   const deleting=action==='delete', dialog=node('dialog',{class:'conv-dialog conv-action-dialog','aria-label':deleting?'删除对话':'重置上下文'});
   const feedback=node('p',{role:'alert'});
   const cancel=button('取消',()=>dialog.close());

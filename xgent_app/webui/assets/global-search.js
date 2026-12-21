@@ -28,9 +28,14 @@ async function wb(path, options) {
 const roles = {title: '对话名称', user: '用户消息', assistant: 'AI 回复', tool: '工具结果', system: '系统消息'};
 function highlighted(text, match) {
   const span = el('span');
-  if (!match) { span.textContent = text; return span; }
-  const parts = String(text).split(match);
-  parts.forEach((part, index) => { if (index) span.append(el('mark', {}, match)); span.append(document.createTextNode(part)); });
+  const raw = String(text ?? '');
+  const needle = String(match ?? '');
+  if (!needle) { span.textContent = raw; return span; }
+  const pattern = new RegExp('(' + needle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + ')', 'gi');
+  raw.split(pattern).forEach((part, index) => {
+    if (!part) return;
+    span.append(index % 2 === 1 ? el('mark', {}, part) : document.createTextNode(part));
+  });
   return span;
 }
 async function openResult(item) {

@@ -390,19 +390,27 @@ class AgentShellSession:
 
             controller_fd, terminal_fd = pty.openpty()
             self.controller_fd = controller_fd
-            self.process = subprocess.Popen(
-                self.command,
-                shell=True,
-                executable='/bin/bash',
-                stdin=terminal_fd,
-                stdout=terminal_fd,
-                stderr=terminal_fd,
-                cwd=self.work_dir,
-                env=env,
-                close_fds=True,
-                start_new_session=True,
-            )
-            os.close(terminal_fd)
+            try:
+                self.process = subprocess.Popen(
+                    self.command,
+                    shell=True,
+                    executable='/bin/bash',
+                    stdin=terminal_fd,
+                    stdout=terminal_fd,
+                    stderr=terminal_fd,
+                    cwd=self.work_dir,
+                    env=env,
+                    close_fds=True,
+                    start_new_session=True,
+                )
+            except BaseException:
+                self.controller_fd = None
+                with contextlib.suppress(OSError):
+                    os.close(controller_fd)
+                raise
+            finally:
+                with contextlib.suppress(OSError):
+                    os.close(terminal_fd)
             self.reader_thread = threading.Thread(target=self._read_pty_loop, daemon=True)
         else:
             self.process = subprocess.Popen(
@@ -576,35 +584,41 @@ class AgentShellSession:
             self.reader_thread.join(timeout=timeout)
 
     def terminate(self):
-        if not self.process:
-            return
-        if self.process.poll() is not None:
-            return
         try:
-            if self.pty_enabled:
-                import signal
-
-                os.killpg(os.getpgid(self.process.pid), signal.SIGTERM)
-            else:
-                self.process.terminate()
-            try:
-                self.process.wait(timeout=3)
-            except subprocess.TimeoutExpired:
+            if self.process and self.process.poll() is None:
                 if self.pty_enabled:
                     import signal
 
-                    os.killpg(os.getpgid(self.process.pid), signal.SIGKILL)
+                    os.killpg(os.getpgid(self.process.pid), signal.SIGTERM)
                 else:
-                    self.process.kill()
+                    self.process.terminate()
+                try:
+                    self.process.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    if self.pty_enabled:
+                        import signal
+
+                        os.killpg(os.getpgid(self.process.pid), signal.SIGKILL)
+                    else:
+                        self.process.kill()
+                    with contextlib.suppress(Exception):
+                        self.process.wait(timeout=1)
+        except ProcessLookupError:
+            pass
         except Exception as e:
             logger.warning(f"关闭 shell 会话失败 {self.session_id}: {e}")
         finally:
-            if self.controller_fd is not None:
-                try:
-                    os.close(self.controller_fd)
-                except OSError:
-                    pass
+            with self.input_lock:
+                fd = self.controller_fd
                 self.controller_fd = None
+            if fd is not None:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+            if self.process is not None:
+                for pipe in (self.process.stdin, self.process.stdout):
+                    if pipe is not None:
+                        with contextlib.suppress(Exception):
+                            pipe.close()
 
 
 class AgentShellSessionManager:
@@ -1046,6 +1060,8 @@ class AgentShellSessionManager:
         except Exception as e:
             with cls._lock:
                 cls._sessions.pop(session_id, None)
+            with contextlib.suppress(Exception):
+                session.terminate()
             logger.error(f"启动 shell 会话失败: {e}")
             return {'success': False, 'output': f'启动 shell 会话失败: {str(e)[:200]}', 'return_code': -1}
 
