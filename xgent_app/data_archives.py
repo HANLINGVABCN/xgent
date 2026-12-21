@@ -220,9 +220,9 @@ def read_archive_manifest(filename):
     try:
         if fmt == "tar.zst":
             stream = ZstdReader(filename)
-            archive = tarfile.open(fileobj=stream, mode="r|")
+            archive = tarfile.open(fileobj=stream, mode="r:")
         else:
-            archive = tarfile.open(filename, "r|gz" if fmt == "tar.gz" else "r|xz")
+            archive = tarfile.open(filename, "r:gz" if fmt == "tar.gz" else "r:xz")
         seen = 0
         for info in archive:
             seen += 1
