@@ -175,7 +175,10 @@ async def _post_json(
                 await asyncio.sleep(_RETRY_BACKOFF_SECONDS)
                 continue
             response.raise_for_status()
-            return response.json()
+            data = response.json()
+            if not isinstance(data, dict):
+                raise ValueError("Tavily 响应格式异常（非 JSON 对象）")
+            return data
         except httpx.TimeoutException:
             raise
         except httpx.TransportError:
@@ -189,7 +192,7 @@ async def _post_json(
 def _describe_http_error(exc: httpx.HTTPStatusError) -> str:
     code = exc.response.status_code
     if code == 401:
-        return "搜索失败：TAVILY_API_KEY 无效或已过期，请检查 .env 配置。"
+        return "搜索失败：TAVILY_API_KEY 无效或已过期，请检查网页/Telegram 搜索设置或 .env 配置。"
     if code == 429:
         return "搜索失败：已达到 Tavily 免费额度上限，请稍后再试或升级套餐。"
     if code == 432:

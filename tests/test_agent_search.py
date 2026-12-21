@@ -164,6 +164,20 @@ class RunSearchTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result["success"])
         self.assertEqual([], result["results"])
 
+    async def test_non_object_json_response_is_contained(self):
+        fake_response = httpx.Response(
+            200,
+            json=["unexpected-list"],
+            request=httpx.Request("POST", "https://api.tavily.com/search"),
+        )
+        fake_client = AsyncMock()
+        fake_client.post = AsyncMock(return_value=fake_response)
+        with patch("xgent_app.agent_search._get_search_client", return_value=fake_client):
+            result = await run_search("q", "key")
+
+        self.assertFalse(result["success"])
+        self.assertIn("非 JSON 对象", result["output"])
+
 
 class RunFetchTests(unittest.IsolatedAsyncioTestCase):
     async def test_missing_key_returns_hint(self):

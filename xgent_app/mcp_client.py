@@ -498,7 +498,8 @@ class StdioMcpTransport(BaseMcpTransport):
                     break
                 buf.extend(chunk)
                 if len(buf) > _MAX_STDIO_LINE_BYTES and b"\n" not in buf:
-                    self._fail_pending(McpError("MCP stdout 单行响应超过 32 MiB 上限。"))
+                    self._closed_reason = "MCP stdout 单行响应超过 32 MiB 上限。"
+                    self._fail_pending(McpError(self._closed_reason))
                     buf.clear()
                     break
                 while b"\n" in buf:
@@ -1059,6 +1060,7 @@ class LegacySseMcpTransport(BaseMcpTransport):
         body: Dict[str, Any] = {"jsonrpc": "2.0", "id": req_id, "method": method}
         if params is not None:
             body["params"] = params
+        deadline = time.monotonic() + float(timeout)
         try:
             inline = await _await_with_stop(
                 self._post_message(body, timeout=timeout),
@@ -1068,7 +1070,8 @@ class LegacySseMcpTransport(BaseMcpTransport):
             if inline is not None and inline.get("id") == req_id:
                 self._pending.pop(req_id, None)
                 return _extract_rpc_result(inline)
-            response = await _await_with_stop(fut, timeout=timeout, stop_event=stop_event)
+            remaining = max(0.05, deadline - time.monotonic())
+            response = await _await_with_stop(fut, timeout=remaining, stop_event=stop_event)
         except McpCancelledError:
             self._pending.pop(req_id, None)
             with contextlib.suppress(Exception):

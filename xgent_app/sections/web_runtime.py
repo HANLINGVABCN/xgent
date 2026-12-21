@@ -245,7 +245,7 @@ async def _web_write_setting(key: str, value: Any) -> Dict[str, Any]:
         timeout = normalize_stream_timeout(value)
         UserDataManager.set(key, timeout)
         await UserDataManager.save_config(key, timeout)
-        PortalManager._portals.clear()
+        PortalManager.clear_all()
     elif key == 'agent_command_timeout':
         timeout = normalize_command_timeout(value)
         UserDataManager.set(key, timeout)

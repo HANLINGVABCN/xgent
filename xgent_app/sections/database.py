@@ -2721,6 +2721,17 @@ class PortalManager:
         _api_key_counters.pop(provider_name, None)
 
     @classmethod
+    def clear_all(cls) -> None:
+        """清空所有缓存的 OpenAI SDK 客户端并调度后台关闭，避免更改配置时泄漏连接池。"""
+        entries = list(cls._portals.values())
+        cls._portals.clear()
+        _api_key_counters.clear()
+        for entry in entries:
+            client = entry.get('client')
+            if client is not None:
+                cls._schedule_close(client)
+
+    @classmethod
     async def close_all(cls) -> None:
         """关闭所有缓存的 OpenAI SDK 客户端，供应用生命周期统一调用。"""
         entries = list(cls._portals.values())

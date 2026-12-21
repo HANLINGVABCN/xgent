@@ -1134,7 +1134,7 @@ async def handle_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE
         UserDataManager.set('stream_timeout', timeout_val)
         UserDataManager.set('state', BotState.IDLE)
         await UserDataManager.save_config('stream_timeout', timeout_val)
-        PortalManager._portals.clear()
+        PortalManager.clear_all()
         await GlobalRecorder.record_system_op(f"设置 AI 回复超时: {_fmt_timeout(timeout_val)}")
         await update.message.reply_text(
             f"✅ AI回复超时已设为 {_fmt_timeout(timeout_val)}。",

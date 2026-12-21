@@ -889,22 +889,33 @@ def extract_token_usage(raw_usage: Any) -> Optional[Dict[str, int]]:
 
     reasoning_tokens = _int_or_none(_nested_value_from_obj(raw_usage, ['completion_tokens_details', 'reasoning_tokens']))
     if reasoning_tokens is None:
+        reasoning_tokens = _int_or_none(_nested_value_from_obj(raw_usage, ['output_tokens_details', 'reasoning_tokens']))
+    if reasoning_tokens is None:
         reasoning_tokens = _int_or_none(_nested_value_from_obj(raw_usage, ['output_token_details', 'reasoning_tokens']))
     if reasoning_tokens is None:
         reasoning_tokens = _int_or_none(_value_from_obj(raw_usage, 'thoughtsTokenCount'))
+    if reasoning_tokens is None:
+        reasoning_tokens = _int_or_none(_value_from_obj(raw_usage, 'reasoning_tokens'))
 
     cached_tokens = _int_or_none(_nested_value_from_obj(raw_usage, ['prompt_tokens_details', 'cached_tokens']))
+    if cached_tokens is None:
+        cached_tokens = _int_or_none(_nested_value_from_obj(raw_usage, ['input_tokens_details', 'cached_tokens']))
     if cached_tokens is None:
         cached_tokens = _int_or_none(_nested_value_from_obj(raw_usage, ['input_token_details', 'cached_tokens']))
     if cached_tokens is None:
         cached_tokens = _int_or_none(_value_from_obj(raw_usage, 'cached_tokens'))
+    if cached_tokens is None:
+        cached_tokens = _int_or_none(_value_from_obj(raw_usage, 'prompt_cache_hit_tokens'))
     anthropic_cache_read = _int_or_none(_value_from_obj(raw_usage, 'cache_read_input_tokens'))
     if cached_tokens is None:
         cached_tokens = anthropic_cache_read
     if cached_tokens is None:
         cached_tokens = _int_or_none(_value_from_obj(raw_usage, 'cachedContentTokenCount'))
 
-    cache_creation_tokens = _int_or_none(_value_from_obj(raw_usage, 'cache_creation_input_tokens'))
+    anthropic_cache_creation = _int_or_none(_value_from_obj(raw_usage, 'cache_creation_input_tokens'))
+    cache_creation_tokens = anthropic_cache_creation
+    if cache_creation_tokens is None:
+        cache_creation_tokens = _int_or_none(_value_from_obj(raw_usage, 'cache_creation_tokens'))
 
     total_tokens = _int_or_none(_value_from_obj(raw_usage, 'total_tokens'))
     if total_tokens is None:
@@ -935,9 +946,9 @@ def extract_token_usage(raw_usage: Any) -> Optional[Dict[str, int]]:
         usage['total_tokens'] = total_tokens
 
     if 'total_tokens' not in usage and input_tokens is not None and output_tokens is not None:
-        if cache_creation_tokens is not None or anthropic_cache_read is not None:
+        if anthropic_cache_creation is not None or anthropic_cache_read is not None:
             usage['total_tokens'] = (
-                input_tokens + (cache_creation_tokens or 0) + (anthropic_cache_read or 0) + output_tokens
+                input_tokens + (anthropic_cache_creation or 0) + (anthropic_cache_read or 0) + output_tokens
             )
         else:
             usage['total_tokens'] = input_tokens + output_tokens

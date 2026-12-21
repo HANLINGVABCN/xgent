@@ -1095,8 +1095,8 @@ async def _handle_runtime_params_callback(update: Update, context: ContextTypes.
         timeout_val = int(data.rsplit("_", 1)[1])
         UserDataManager.set('stream_timeout', timeout_val)
         await UserDataManager.save_config('stream_timeout', timeout_val)
-        # 清除 Portal 缓存，使新超时生效
-        PortalManager._portals.clear()
+        # 清除 Portal 缓存并调度关闭旧连接池，使新超时生效
+        PortalManager.clear_all()
         await GlobalRecorder.record_system_op(f"设置 AI 回复超时: {_fmt_timeout(timeout_val)}")
         await query.message.edit_text(
             f"✅ AI回复超时已设为 <b>{_fmt_timeout(timeout_val)}</b>。",

@@ -79,3 +79,65 @@ print(json.dumps({'lru_ok': lru_ok, 'bounded_ok': bounded_ok}))
                 self.assertIn('Killed', str(ctx.exception))
 
         asyncio.run(go())
+
+    def test_extract_token_usage_supports_responses_api_and_deepseek_keys(self):
+        result = SectionsProbeMixin().run_probe(
+            SectionsProbeMixin.SECTIONS_PREAMBLE + r'''
+extract = ns['extract_token_usage']
+responses_api = extract({
+    'input_tokens': 1200,
+    'output_tokens': 450,
+    'input_tokens_details': {'cached_tokens': 900},
+    'output_tokens_details': {'reasoning_tokens': 250},
+    'total_tokens': 1650,
+})
+deepseek = extract({
+    'prompt_tokens': 2000,
+    'completion_tokens': 300,
+    'prompt_cache_hit_tokens': 1500,
+    'reasoning_tokens': 120,
+})
+anthropic = extract({
+    'input_tokens': 100,
+    'output_tokens': 50,
+    'cache_read_input_tokens': 800,
+    'cache_creation_input_tokens': 200,
+})
+print(json.dumps({'responses_api': responses_api, 'deepseek': deepseek, 'anthropic': anthropic}))
+'''
+        )
+        self.assertEqual(result['responses_api']['cached_tokens'], 900)
+        self.assertEqual(result['responses_api']['reasoning_tokens'], 250)
+        self.assertEqual(result['deepseek']['cached_tokens'], 1500)
+        self.assertEqual(result['deepseek']['reasoning_tokens'], 120)
+        self.assertEqual(result['deepseek']['total_tokens'], 2300)
+        self.assertEqual(result['anthropic']['cached_tokens'], 800)
+        self.assertEqual(result['anthropic']['cache_creation_tokens'], 200)
+        self.assertEqual(result['anthropic']['total_tokens'], 1150)
+
+    def test_portal_manager_clear_all_closes_evicted_clients(self):
+        result = SectionsProbeMixin().run_probe(
+            SectionsProbeMixin.SECTIONS_PREAMBLE + r'''
+import asyncio
+pm = ns['PortalManager']
+pm._portals.clear()
+closed = []
+
+class FakeClient:
+    def __init__(self, name):
+        self.name = name
+    async def close(self):
+        closed.append(self.name)
+
+async def run():
+    pm._portals['p1|k1'] = {'client': FakeClient('c1'), 'hash': 'h1'}
+    pm._portals['p2|k2'] = {'client': FakeClient('c2'), 'hash': 'h2'}
+    pm.clear_all()
+    await asyncio.sleep(0.05)
+    return {'remaining': len(pm._portals), 'closed': sorted(closed)}
+
+print(json.dumps(asyncio.run(run())))
+'''
+        )
+        self.assertEqual(result['remaining'], 0)
+        self.assertEqual(result['closed'], ['c1', 'c2'])

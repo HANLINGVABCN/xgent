@@ -113,14 +113,32 @@ export function createViews(context) {
         if(values.api_key.trim())connection.api_key=values.api_key.trim();
         if(!connection.base_url.trim())throw new Error('请先填写接口地址。');
         const d=await wb('providers/fetch',{data:{name:provider?.name,connection}});
-        const choices=el('div',{class:'wb-candidate-list'});const selected=new Set(form.elements.models.value.split('\n').map(s=>s.trim()));
+        const choices=el('div',{class:'wb-candidate-list'});const selected=new Set(form.elements.models.value.split('\n').map(s=>s.trim()).filter(Boolean));
+        const candidateSet=new Set(d.models);
         d.models.forEach(model=>choices.append(check(model,model,selected.has(model))));
+        const heading=el('h3',{},`${d.models.length} 个候选模型`);
+        const updateSummary=()=>{
+          const total=choices.querySelectorAll('input').length;
+          const visible=choices.querySelectorAll('label:not([hidden])').length;
+          const checkedCount=choices.querySelectorAll('input:checked').length;
+          heading.textContent=visible<total?`${visible} / ${total} 个候选模型（已选 ${checkedCount}）`:`${total} 个候选模型（已选 ${checkedCount}）`;
+        };
+        choices.onchange=updateSummary;
         const search=el('input',{type:'search',placeholder:'筛选候选模型','aria-label':'筛选候选模型'});
-        search.oninput=()=>choices.querySelectorAll('label').forEach(l=>l.hidden=!l.textContent.toLowerCase().includes(search.value.toLowerCase()));
-        candidates.append(el('h3',{},`${d.models.length} 个候选模型`),el('p',{class:'wb-note'},'使用当前表单的连接信息拉取。应用到列表后，保存配置生效。'),search,choices,
-          actions(button('全选可见',()=>choices.querySelectorAll('label:not([hidden]) input').forEach(i=>i.checked=true)),button('应用到列表',()=>{
-            form.elements.models.value=[...choices.querySelectorAll('input:checked')].map(i=>i.name).join('\n');state.dirty=true;inlineState(candidates,'已应用到编辑列表，保存配置后生效。');
-          })));
+        search.oninput=()=>{choices.querySelectorAll('label').forEach(l=>l.hidden=!l.textContent.toLowerCase().includes(search.value.toLowerCase()));updateSummary();};
+        updateSummary();
+        candidates.append(heading,el('p',{class:'wb-note'},'使用当前表单的连接信息拉取。应用到列表会保留未在候选列表中的手动填写模型，保存配置生效。'),search,choices,
+          actions(
+            button('全选可见',()=>{choices.querySelectorAll('label:not([hidden]) input').forEach(i=>i.checked=true);updateSummary();}),
+            button('取消可见',()=>{choices.querySelectorAll('label:not([hidden]) input').forEach(i=>i.checked=false);updateSummary();}),
+            button('应用到列表',()=>{
+              const existing=form.elements.models.value.split('\n').map(s=>s.trim()).filter(Boolean);
+              const manualOnly=existing.filter(m=>!candidateSet.has(m));
+              const checked=[...choices.querySelectorAll('input:checked')].map(i=>i.name);
+              form.elements.models.value=[...new Set([...manualOnly,...checked])].join('\n');state.dirty=true;
+              inlineState(candidates,manualOnly.length?`已应用 ${checked.length} 个候选模型（并保留 ${manualOnly.length} 个手动模型），保存配置后生效。`:`已应用 ${checked.length} 个模型到编辑列表，保存配置后生效。`);
+            })
+          ));
       }catch(e){showError(candidates,e);}finally{fetchBtn.disabled=false;fetchBtn.textContent='拉取候选模型';}});
     form.append(fetchBtn,candidates);
     form.append(el('p',{class:'wb-note'},'删除当前正在使用的模型会清除对应默认选择，需要重新指定。'),actions(button('取消',closeDialog),el('button',{class:'wb-btn primary',type:'submit'},'保存配置')));
