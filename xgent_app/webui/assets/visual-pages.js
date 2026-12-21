@@ -4,10 +4,45 @@ const csp="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inl
 const esc=value=>String(value).replace(/[&<>"']/g,char=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[char]));
 const base='<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="Content-Security-Policy" content="'+esc(csp)+'"><style>html,body{margin:0;min-height:0;box-sizing:border-box}body{font-family:system-ui,sans-serif}html[data-xgent-graphic],html[data-xgent-graphic] body{width:100%!important;height:100%!important;min-height:0!important;margin:0!important;padding:0!important;overflow:hidden!important}html[data-xgent-graphic] body>svg{display:block;width:100%!important;height:100%!important;max-width:none!important;max-height:none!important}html[data-xgent-embedded] svg[data-xgent-canvas]{display:block;width:100%!important;height:auto!important;max-width:100%!important}</style>';
 const compactStyle='<style>html[data-xgent-card],html[data-xgent-card] body{height:auto!important;min-height:0!important;max-height:none!important;overflow:hidden!important;scrollbar-gutter:auto!important}</style>';
-const icon=path=>'<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="'+path+'"/></svg>';
+const icon=path=>'<svg class="icon" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="'+path+'"/></svg>';
 const codeIcon=icon('M8 6 2 12l6 6m8-12 6 6-6 6');
+const previewIcon='<svg class="icon" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 12s3.5-6.5 9.5-6.5S21.5 12 21.5 12s-3.5 6.5-9.5 6.5S2.5 12 2.5 12Z"/><circle cx="12" cy="12" r="2.7"/></svg>';
+const copyIcon='<svg class="icon" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9.2" y="9.2" width="11.3" height="11.3" rx="2.8"/><path d="M5.6 14.8H5a2.5 2.5 0 0 1-2.5-2.5V5a2.5 2.5 0 0 1 2.5-2.5h7.3A2.5 2.5 0 0 1 14.8 5v.6"/></svg>';
+const checkIcon=icon('m5 12.6 4.6 4.6L19 6.6');
+const wrapIcon=icon('M4 6h16M4 12h13a3 3 0 0 1 0 6H11m2-3-3 3 3 3M4 18h3');
+const downloadIcon=icon('M12 4.8v14.4M6 13.2l6 6 6-6');
 const expandIcon=icon('M5 19 19 5M5 13v6h6M13 5h6v6');
 const collapseIcon=icon('m5 19 6-6M5 13h6v6m8-14-6 6M13 5v6h6');
+const resetIcon=icon('M3 10a9 9 0 1 1 2 8M3 4v6h6');
+
+function highlightMarkup(source){
+  const src=String(source||'');
+  if(src.length>30000)return esc(src);
+  const re=/(<!--[\s\S]*?-->)|(<\/?[A-Za-z][A-Za-z0-9:-]*)(\s[^>]*?)?(\/?>)/g;
+  let out='',last=0,m;
+  while((m=re.exec(src))!==null){
+    out+=esc(src.slice(last,m.index));
+    if(m[1]){
+      out+='<span class="vp-hl-cmt">'+esc(m[1])+'</span>';
+    }else{
+      out+='<span class="vp-hl-tag">'+esc(m[2])+'</span>';
+      if(m[3]){
+        const attrs=m[3];
+        const attrRe=/([A-Za-z_:][A-Za-z0-9_.:-]*)(\s*=\s*)("[^"]*"|'[^']*'|[^\s"'=<>`]+)/g;
+        let aOut='',aLast=0,am;
+        while((am=attrRe.exec(attrs))!==null){
+          aOut+=esc(attrs.slice(aLast,am.index));
+          aOut+='<span class="vp-hl-attr">'+esc(am[1])+'</span>'+esc(am[2])+'<span class="vp-hl-str">'+esc(am[3])+'</span>';
+          aLast=am.index+am[0].length;
+        }
+        out+=aOut+esc(attrs.slice(aLast));
+      }
+      out+='<span class="vp-hl-tag">'+esc(m[4])+'</span>';
+    }
+    last=m.index+m[0].length;
+  }
+  return out+esc(src.slice(last));
+}
 function requested(recordId,index=0){const params=new URLSearchParams(location.hash.split('?')[1]||'');return params.get('visual')===String(recordId)&&params.get('visual_full')==='1'&&Number(params.get('visual_index')||0)===index;}
 
 // Runs in the opaque-origin frame. Draft updates keep existing SVG nodes and
@@ -165,27 +200,62 @@ export function syncVisualPage(entry,descriptor,recordId,mount=entry.body){
   const pending=mount.querySelector('.visual-page-loading');
   const card=pending||document.createElement('section');card.className='visual-page visual-page-loading';card.setAttribute('aria-busy','true');
   const bar=document.createElement('header'),title=document.createElement('strong'),controls=document.createElement('div');
-  const identity=document.createElement('span');identity.className='visual-page-identity';identity.append(title);bar.append(identity,controls);
-  const expand=document.createElement('button');expand.type='button';expand.className='visual-page-icon';expand.innerHTML=expandIcon;expand.title='展开页面';expand.setAttribute('aria-label','展开页面');expand.setAttribute('aria-expanded','false');
-  const sourceToggle=document.createElement('button');sourceToggle.type='button';sourceToggle.className='visual-page-icon';sourceToggle.innerHTML=codeIcon;sourceToggle.title='源码';sourceToggle.setAttribute('aria-label','源码');sourceToggle.setAttribute('aria-pressed','false');
-  const copy=document.createElement('button');copy.type='button';copy.textContent='复制';copy.hidden=true;
-  const download=document.createElement('a');download.textContent='下载';download.download='';download.hidden=true;
-  const resetSize=document.createElement('button');resetSize.type='button';resetSize.className='visual-page-icon';resetSize.innerHTML=icon('M3 10a9 9 0 1 1 2 8M3 4v6h6');resetSize.title='恢复自动大小';resetSize.setAttribute('aria-label','恢复自动大小');resetSize.hidden=true;
-  const retry=document.createElement('button');retry.type='button';retry.textContent='重新加载';retry.hidden=true;controls.append(sourceToggle,copy,download,retry,resetSize,expand);
+  controls.className='visual-page-actions';
+  const identity=document.createElement('span');identity.className='visual-page-identity';
+  const kindBadge=document.createElement('span');kindBadge.className='visual-page-kind';kindBadge.hidden=true;
+  identity.append(kindBadge,title);bar.append(identity,controls);
+  const zoomGroup=document.createElement('span');zoomGroup.className='visual-zoom-group';zoomGroup.hidden=true;
+  const zoomOut=document.createElement('button');zoomOut.type='button';zoomOut.className='vp-btn vp-zoom-btn';zoomOut.textContent='−';zoomOut.title='缩小';zoomOut.setAttribute('aria-label','缩小');
+  const zoomReset=document.createElement('button');zoomReset.type='button';zoomReset.className='vp-btn vp-zoom-reset';zoomReset.textContent='100%';zoomReset.title='重置缩放';zoomReset.setAttribute('aria-label','重置缩放');
+  const zoomIn=document.createElement('button');zoomIn.type='button';zoomIn.className='vp-btn vp-zoom-btn';zoomIn.textContent='+';zoomIn.title='放大';zoomIn.setAttribute('aria-label','放大');
+  zoomGroup.append(zoomOut,zoomReset,zoomIn);
+  const wrapBtn=document.createElement('button');wrapBtn.type='button';wrapBtn.className='vp-btn vp-wrap';wrapBtn.innerHTML=wrapIcon+'<span>换行</span>';wrapBtn.title='切换自动换行';wrapBtn.setAttribute('aria-label','自动换行');wrapBtn.hidden=true;
+  const download=document.createElement('a');download.className='vp-btn vp-download';download.innerHTML=downloadIcon+'<span>下载</span>';download.title='下载源码';download.setAttribute('aria-label','下载');download.download='';download.hidden=true;
+  const copy=document.createElement('button');copy.type='button';copy.className='vp-btn vp-copy';copy.innerHTML=copyIcon+'<span>复制</span>';copy.title='复制源码';copy.setAttribute('aria-label','复制');
+  const sourceToggle=document.createElement('button');sourceToggle.type='button';sourceToggle.className='vp-btn vp-source';sourceToggle.innerHTML=codeIcon+'<span>源码</span>';sourceToggle.title='源码';sourceToggle.setAttribute('aria-label','源码');sourceToggle.setAttribute('aria-pressed','false');
+  const resetSize=document.createElement('button');resetSize.type='button';resetSize.className='vp-btn visual-page-icon vp-reset';resetSize.innerHTML=resetIcon;resetSize.title='恢复自动大小';resetSize.setAttribute('aria-label','恢复自动大小');resetSize.hidden=true;
+  const retry=document.createElement('button');retry.type='button';retry.className='vp-btn';retry.textContent='重新加载';retry.hidden=true;
+  const expand=document.createElement('button');expand.type='button';expand.className='vp-btn vp-expand';expand.innerHTML=expandIcon+'<span>展开</span>';expand.title='展开页面';expand.setAttribute('aria-label','展开页面');expand.setAttribute('aria-expanded','false');
+  controls.append(zoomGroup,wrapBtn,download,copy,sourceToggle,retry,resetSize,expand);
   const status=document.createElement('span');status.className='visual-page-phase';identity.append(status);
   const viewport=pending?.querySelector('.visual-page-viewport')||document.createElement('div');viewport.className='visual-page-viewport';
   viewport.style.height='160px';
   const skeleton=viewport.querySelector('.visual-page-skeleton')||document.createElement('div');skeleton.className='visual-page-skeleton';skeleton.setAttribute('aria-hidden','true');
   if(!skeleton.children.length)skeleton.innerHTML='<span></span><span></span><span></span>';
   const sourceView=document.createElement('pre');sourceView.className='visual-page-source';sourceView.dataset.enhanced='1';sourceView.hidden=true;const code=document.createElement('code'),sourceText=document.createTextNode('');code.append(sourceText);sourceView.append(code);
+  const panLayer=document.createElement('div');panLayer.className='visual-svg-pan-layer';panLayer.hidden=true;panLayer.title='滚轮缩放，拖拽平移，双击重置 100%';
   let frame=document.createElement('iframe');frame.className='visual-page-frame';frame.setAttribute('sandbox','allow-scripts');frame.referrerPolicy='no-referrer';
   const resize=document.createElement('div');resize.className='visual-page-resize';resize.setAttribute('role','separator');resize.setAttribute('aria-orientation','vertical');resize.tabIndex=0;resize.title='按住右侧边缘拖拽等比例调整大小，双击恢复自动大小';resize.setAttribute('aria-label','拖拽等比例调整页面大小');
-  viewport.replaceChildren(frame,skeleton,sourceView);card.replaceChildren(bar,viewport,resize);if(!pending)mount.replaceChildren(card);
+  viewport.replaceChildren(frame,panLayer,skeleton,sourceView);card.replaceChildren(bar,viewport,resize);if(!pending)mount.replaceChildren(card);
   let controller,token='',revision=0,expanded=false,previousFocus,sourceMode=false;
   let current,owner=recordId,source=null,complete=false,draftReady=false,draftStarted=false,timer,blobUrl,destroyed=false,renderedSource=null,downloadKey;
-  let sourcePaint=0,sourceScroll=0,sourceAtEnd=true,autoScrollTop=null,printedSource='',sentDraft=null,draftInFlight=false;
+  let sourcePaint=0,sourceScroll=0,sourceAtEnd=true,autoScrollTop=null,printedSource='',highlightedSource=null,sentDraft=null,draftInFlight=false,copyTimer=null;
   let graphic=null,declaredGraphic=null,viewportPage=false,stageMinHeight=0,contentWidth=null,contentHeight=160,compactPage=false,layoutWidth=560,layoutHeight=200,layoutQueued=false,lastLayout='',measured=false,resetMeasure=false;
   let manualSize=null,sizeKey='',drag=null;
+  let svgZoom=1,svgPanX=0,svgPanY=0,panDrag=null;
+  const isZoomableSvg=()=>current?.format==='svg';
+  function applySvgZoom(){
+    const active=expanded&&!sourceMode&&isZoomableSvg();
+    zoomGroup.hidden=!active;
+    panLayer.hidden=!active;
+    zoomReset.textContent=Math.round(svgZoom*100)+'%';
+    for(const child of viewport.querySelectorAll('iframe')){
+      child.style.setProperty('--visual-zoom',active?String(svgZoom):'1');
+      child.style.setProperty('--visual-pan-x',active?svgPanX+'px':'0px');
+      child.style.setProperty('--visual-pan-y',active?svgPanY+'px':'0px');
+    }
+  }
+  function resetSvgZoom(){svgZoom=1;svgPanX=0;svgPanY=0;applySvgZoom();}
+  function setSvgZoom(next){svgZoom=Math.max(.3,Math.min(4,Math.round(next*100)/100));applySvgZoom();}
+  zoomIn.onclick=()=>setSvgZoom(svgZoom+.25);
+  zoomOut.onclick=()=>setSvgZoom(svgZoom-.25);
+  zoomReset.onclick=resetSvgZoom;
+  panLayer.addEventListener('wheel',event=>{if(!expanded||sourceMode||!isZoomableSvg())return;event.preventDefault();setSvgZoom(svgZoom+(event.deltaY<0?.15:-.15));},{passive:false});
+  panLayer.addEventListener('pointerdown',event=>{if(event.button!==0||!expanded||sourceMode||!isZoomableSvg())return;event.preventDefault();panDrag={id:event.pointerId,x:event.clientX-svgPanX,y:event.clientY-svgPanY};panLayer.classList.add('dragging');panLayer.setPointerCapture(event.pointerId);});
+  panLayer.addEventListener('pointermove',event=>{if(!panDrag||event.pointerId!==panDrag.id)return;svgPanX=event.clientX-panDrag.x;svgPanY=event.clientY-panDrag.y;applySvgZoom();});
+  const endPan=event=>{if(!panDrag||event.pointerId!==panDrag.id)return;panDrag=null;panLayer.classList.remove('dragging');if(panLayer.hasPointerCapture(event.pointerId))panLayer.releasePointerCapture(event.pointerId);};
+  panLayer.addEventListener('pointerup',endPan);panLayer.addEventListener('pointercancel',endPan);panLayer.addEventListener('lostpointercapture',endPan);
+  panLayer.addEventListener('dblclick',resetSvgZoom);
   const area=card.closest('#log'),host=card.closest('.body')||mount;
   function readSizes(){try{const value=JSON.parse(localStorage.getItem('xgent-visual-sizes')||'{}');return value&&typeof value==='object'&&!Array.isArray(value)?value:{};}catch{return {};}}
   function syncSizeKey(){
@@ -260,18 +330,23 @@ export function syncVisualPage(entry,descriptor,recordId,mount=entry.body){
     }
     card.classList.toggle('visual-graphic',!!graphic);
     card.classList.toggle('visual-viewport-page',viewportPage);
-    resetSize.hidden=!manualSize;resize.hidden=sourceMode||expanded;
+    resetSize.hidden=!manualSize||expanded||sourceMode;resize.hidden=sourceMode||expanded;
+    let effectiveCardWidth=availableWidth;
     if(!expanded){
-      const toolbarMinimum=82+(manualSize?31:0)+(retry.hidden?0:75);
+      const toolbarMinimum=140+(manualSize?31:0)+(retry.hidden?0:75);
       const cardWidth=sourceMode?Math.min(availableWidth,680):Math.min(availableWidth-sideSpace,Math.max(toolbarMinimum,displayWidth+2));
+      effectiveCardWidth=cardWidth;
       card.style.width=cardWidth+'px';
       viewport.style.width=(sourceMode?cardWidth-2:displayWidth)+'px';
       viewport.style.height=(sourceMode?Math.min(maxHeight,Math.max(240,displayHeight)):displayHeight)+'px';
-    }else{card.style.width='';viewport.style.width='100%';viewport.style.height='';}
+    }else{card.style.width='';viewport.style.width='100%';viewport.style.height='';effectiveCardWidth=card.clientWidth||innerWidth;}
+    const compactThreshold=expanded?(isZoomableSvg()?580:430):(sourceMode?460:350);
+    card.classList.toggle('visual-page-compact-bar',effectiveCardWidth<compactThreshold);
     const key=[layoutWidth,layoutHeight,scale,!!graphic,graphic?.embedded,compactPage].join(':');
     for(const child of viewport.querySelectorAll('iframe')){
       child.style.width=layoutWidth+'px';child.style.height=layoutHeight+'px';child.style.setProperty('--visual-scale',String(scale));
     }
+    applySvgZoom();
     if(key!==lastLayout||resetMeasure){lastLayout=key;frame.contentWindow?.postMessage({type:'xgent-visual-layout',token,graphic:!!graphic&&!graphic.embedded,embedded:!!graphic?.embedded,compact:compactPage,reset:resetMeasure},'*');resetMeasure=false;}
   }
   const layoutObserver=new ResizeObserver(scheduleLayout);layoutObserver.observe(host);if(area)layoutObserver.observe(area);
@@ -305,8 +380,21 @@ export function syncVisualPage(entry,descriptor,recordId,mount=entry.body){
   },{passive:true});
   function sourceSelected(){const selection=getSelection();return selection&&!selection.isCollapsed&&(sourceView.contains(selection.anchorNode)||sourceView.contains(selection.focusNode));}
   function paintSource(){
-    sourcePaint=0;if(destroyed||!sourceMode||source===null||printedSource===source)return;
-    const append=source.startsWith(printedSource),selected=sourceSelected();
+    sourcePaint=0;if(destroyed||!sourceMode||source===null)return;
+    const selected=sourceSelected();
+    if(complete){
+      if(highlightedSource===source)return;
+      if(selected)return;
+      code.innerHTML=highlightMarkup(source);
+      printedSource=source;highlightedSource=source;
+      return;
+    }
+    if(printedSource===source&&highlightedSource===null)return;
+    if(highlightedSource!==null){
+      if(selected)return;
+      highlightedSource=null;sourceText.data='';code.replaceChildren(sourceText);printedSource='';
+    }
+    const append=source.startsWith(printedSource);
     // Append to the same text node so a range in existing code stays selected.
     // A rare rewrite waits until the reader finishes selecting the old source.
     if(!append&&selected)return;
@@ -318,10 +406,23 @@ export function syncVisualPage(entry,descriptor,recordId,mount=entry.body){
     });
   }
   function scheduleSource(){if(sourceMode&&!sourcePaint)sourcePaint=requestAnimationFrame(paintSource);}
+  function syncActionButtons(){
+    wrapBtn.hidden=!sourceMode;
+    download.hidden=!(sourceMode||expanded);
+    sourceToggle.innerHTML=sourceMode?(previewIcon+'<span>预览</span>'):(codeIcon+'<span>源码</span>');
+    sourceToggle.title=sourceMode?'返回预览':'查看源码';
+    sourceToggle.setAttribute('aria-label',sourceMode?'预览':'源码');
+    sourceToggle.setAttribute('aria-pressed',String(sourceMode));
+    expand.innerHTML=expanded?(collapseIcon+'<span>关闭</span>'):(expandIcon+'<span>展开</span>');
+    expand.title=expanded?'关闭页面':'展开页面';
+    expand.setAttribute('aria-label',expanded?'关闭页面':'展开页面');
+    expand.setAttribute('aria-expanded',String(expanded));
+    applySvgZoom();
+  }
   function setSourceMode(value){
     sourceMode=value;sourceView.hidden=!value;viewport.querySelectorAll('iframe').forEach(node=>node.hidden=value);card.classList.toggle('visual-source-mode',value);
     resize.hidden=value||expanded;
-    copy.hidden=download.hidden=!value;sourceToggle.title=value?'预览':'源码';sourceToggle.setAttribute('aria-label',sourceToggle.title);sourceToggle.setAttribute('aria-pressed',String(value));
+    syncActionButtons();
     scheduleLayout();
     if(value){clearTimeout(timer);timer=null;cancelAnimationFrame(sourcePaint);sourcePaint=0;paintSource();}
     else{cancelAnimationFrame(sourcePaint);cancelAnimationFrame(sourceScroll);sourcePaint=sourceScroll=0;if(complete)renderComplete();else renderDraft();}
@@ -329,7 +430,9 @@ export function syncVisualPage(entry,descriptor,recordId,mount=entry.body){
   function setExpanded(value){
     expanded=value;card.classList.toggle('visual-page-expanded',value);card.setAttribute('role',value?'dialog':'region');
     resize.hidden=value||sourceMode;
-    card.setAttribute('aria-modal',String(value));expand.innerHTML=value?collapseIcon:expandIcon;expand.title=value?'关闭页面':'展开页面';expand.setAttribute('aria-label',expand.title);expand.setAttribute('aria-expanded',String(value));
+    card.setAttribute('aria-modal',String(value));
+    if(!value)resetSvgZoom();
+    syncActionButtons();
     if(value){previousFocus=document.activeElement;expand.focus({preventScroll:true});}
     else{previousFocus?.focus({preventScroll:true});if(requested(owner,current.index||0)){const url=new URL(location.href),params=new URLSearchParams(url.hash.split('?')[1]||'');params.delete('visual_full');url.hash='/chat?'+params;history.replaceState(null,'',url);}}
     scheduleLayout();
@@ -393,12 +496,15 @@ export function syncVisualPage(entry,descriptor,recordId,mount=entry.body){
     get frame(){return frame;},
     update(page,id){
       current=page;if(id!=null)owner=id;syncSizeKey();title.textContent=page.title||'渲染页面';card.setAttribute('aria-label',title.textContent);
+      const fmt=String(page.format||'').toLowerCase();
+      kindBadge.textContent=fmt==='svg'?'SVG':'HTML';kindBadge.hidden=false;
       if(typeof page.source==='string'){controller?.abort();revision++;accept(page);}
       else if(source===null)load();else updateDownload();
+      syncActionButtons();
       if(requested(owner,page.index||0))setExpanded(true);
     },
     expand:()=>setExpanded(true),
-    destroy:()=>{destroyed=true;clearTimeout(timer);cancelAnimationFrame(sourcePaint);cancelAnimationFrame(sourceScroll);layoutObserver.disconnect();window.removeEventListener('resize',scheduleLayout);document.removeEventListener('selectionchange',scheduleSource);controller?.abort();if(blobUrl)URL.revokeObjectURL(blobUrl);instances.delete(instance);card.remove();},
+    destroy:()=>{destroyed=true;clearTimeout(timer);clearTimeout(copyTimer);cancelAnimationFrame(sourcePaint);cancelAnimationFrame(sourceScroll);layoutObserver.disconnect();window.removeEventListener('resize',scheduleLayout);document.removeEventListener('selectionchange',scheduleSource);controller?.abort();if(blobUrl)URL.revokeObjectURL(blobUrl);instances.delete(instance);card.remove();},
     receive(data){
       if(data.token!==token)return;
       if(data.type==='xgent-visual-draft-ready'){draftReady=true;lastLayout='';scheduleLayout();flushDraft();}
@@ -426,7 +532,17 @@ export function syncVisualPage(entry,descriptor,recordId,mount=entry.body){
   entry.visualPage=instance;instances.add(instance);
   expand.onclick=()=>setExpanded(!expanded);retry.onclick=()=>{renderedSource=null;if(current.url)load();else if(complete)renderComplete();else{draftStarted=false;renderDraft();}};
   sourceToggle.onclick=()=>setSourceMode(!sourceMode);
-  copy.onclick=async()=>{try{await navigator.clipboard.writeText(source||'');copy.textContent='已复制';setTimeout(()=>copy.textContent='复制',1600);}catch{copy.textContent='复制失败';}};
+  wrapBtn.onclick=()=>{const wrapped=sourceView.classList.toggle('wrapped');wrapBtn.classList.toggle('done',wrapped);wrapBtn.setAttribute('aria-pressed',String(wrapped));};
+  copy.onclick=async()=>{
+    try{
+      await navigator.clipboard.writeText(source||'');
+      copy.innerHTML=checkIcon+'<span>已复制</span>';copy.classList.add('done');
+      clearTimeout(copyTimer);copyTimer=setTimeout(()=>{copy.innerHTML=copyIcon+'<span>复制</span>';copy.classList.remove('done');},1400);
+    }catch{
+      copy.innerHTML=copyIcon+'<span>失败</span>';
+      clearTimeout(copyTimer);copyTimer=setTimeout(()=>{copy.innerHTML=copyIcon+'<span>复制</span>';},1400);
+    }
+  };
   document.addEventListener('selectionchange',scheduleSource);
   instance.update(descriptor,recordId);
 }

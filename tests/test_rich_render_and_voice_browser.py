@@ -193,12 +193,13 @@ def test_katex_mermaid_and_voice_input_in_chromium(full_output_server):
         assert katex_info["userKatex"] == 0
         assert "$x^2$" in katex_info["userText"]
 
-        # Verify Mermaid lazy-loaded inside unified .visual-page card with visible labeled buttons & always-available Copy.
+        # Verify Mermaid lazy-loaded inside the exact unified .visual-page shell shared with HTML/SVG.
         page.wait_for_function('typeof window.mermaid === "object"')
         first_wrap = page.locator("#rich-test-ai .visual-page.mermaid-wrap").nth(0)
         second_wrap = page.locator("#rich-test-ai .visual-page.mermaid-wrap").nth(1)
         first_wrap.locator(".mermaid-stage svg").wait_for(state="visible", timeout=15000)
         assert first_wrap.locator(":scope > .code-header").count() == 0
+        assert first_wrap.locator(":scope > header .visual-page-kind").inner_text() == "Mermaid"
         assert first_wrap.locator(":scope > header strong").inner_text() == "流程图"
         assert first_wrap.locator(".btn-mermaid-mode").inner_text().strip() == "源码"
         assert first_wrap.locator(".btn-copy").is_visible()
@@ -206,7 +207,7 @@ def test_katex_mermaid_and_voice_input_in_chromium(full_output_server):
         assert first_wrap.locator(".btn-mermaid-zoom").is_visible()
         assert first_wrap.locator(".btn-mermaid-zoom").inner_text().strip() == "展开"
         assert first_wrap.locator(".btn-wrap").is_hidden()
-        assert first_wrap.locator(".btn-mermaid-dl").is_hidden()
+        assert first_wrap.locator(".vp-download").is_hidden()
         svg_box = first_wrap.locator(".mermaid-stage svg").bounding_box()
         assert svg_box and svg_box["width"] > 20 and svg_box["height"] > 20
         assert first_wrap.locator("pre.visual-page-source").is_hidden()
@@ -225,16 +226,16 @@ def test_katex_mermaid_and_voice_input_in_chromium(full_output_server):
         assert first_wrap.locator(".btn-mermaid-reset").is_hidden()
         assert abs(first_wrap.bounding_box()["width"] - initial_width) < 3
 
-        # Toggle diagram <-> highlighted source code cleanly (with wrap & download controls).
+        # Toggle diagram <-> highlighted source code cleanly (with wrap & download link).
         first_wrap.locator(".btn-mermaid-mode").click()
         assert first_wrap.locator(".btn-mermaid-mode").get_attribute("aria-pressed") == "true"
         assert first_wrap.locator(".btn-mermaid-mode").inner_text().strip() == "预览"
         assert first_wrap.locator("pre.visual-page-source").is_visible()
-        assert first_wrap.locator("pre.visual-page-source .mmd-kwd").count() >= 1
-        assert first_wrap.locator("pre.visual-page-source .mmd-op").count() >= 1
+        assert first_wrap.locator("pre.visual-page-source .vp-hl-kwd").count() >= 1
+        assert first_wrap.locator("pre.visual-page-source .vp-hl-op").count() >= 1
         assert first_wrap.locator(".btn-copy").is_visible()
         assert first_wrap.locator(".btn-wrap").is_visible()
-        assert first_wrap.locator(".btn-mermaid-dl").is_visible()
+        assert first_wrap.locator(".vp-download").is_visible()
         assert first_wrap.locator(".mermaid-stage").is_hidden()
         first_wrap.locator(".btn-wrap").click()
         assert first_wrap.locator("pre.visual-page-source.wrapped").count() == 1
@@ -246,22 +247,25 @@ def test_katex_mermaid_and_voice_input_in_chromium(full_output_server):
         assert first_wrap.locator(".btn-copy").is_visible()
         assert first_wrap.locator(".btn-wrap").is_hidden()
 
-        # Open fullscreen zoom modal, verify title & zoom in, then close via Escape.
+        # Expand in-place with the exact same .visual-page-expanded fullscreen shell + zoom controls & Esc close.
         first_wrap.locator(".btn-mermaid-zoom").click()
-        modal = page.locator("#mermaid-preview-dialog")
-        assert modal.is_visible()
-        assert modal.locator(".mermaid-modal-title").inner_text() == "流程图"
-        assert modal.locator(".mermaid-modal-canvas svg").count() == 1
-        modal.locator('[data-act="in"]').click()
-        assert modal.locator(".mermaid-modal-zoom").inner_text() == "125%"
+        assert first_wrap.evaluate("el => el.classList.contains('visual-page-expanded')") is True
+        assert first_wrap.locator(".visual-zoom-group").is_visible()
+        assert first_wrap.locator(".vp-download").is_visible()
+        assert first_wrap.locator(".btn-mermaid-zoom").inner_text().strip() == "关闭"
+        first_wrap.locator(".btn-mermaid-zoom-in").click()
+        assert first_wrap.locator(".vp-zoom-reset").inner_text() == "125%"
+        first_wrap.locator(".vp-zoom-reset").click()
+        assert first_wrap.locator(".vp-zoom-reset").inner_text() == "100%"
         page.keyboard.press("Escape")
-        assert modal.is_hidden()
+        assert first_wrap.evaluate("el => el.classList.contains('visual-page-expanded')") is False
+        assert first_wrap.locator(".visual-zoom-group").is_hidden()
 
         # Invalid Mermaid block stays as highlighted visual-page source with phase note, no stray error SVG on body.
         second_wrap.locator(".visual-page-phase").wait_for(state="visible", timeout=10000)
         assert "已显示源码" in second_wrap.locator(".visual-page-phase").inner_text()
         assert second_wrap.locator("pre.visual-page-source").is_visible()
-        assert second_wrap.locator("pre.visual-page-source .mmd-kwd").count() >= 1
+        assert second_wrap.locator("pre.visual-page-source .vp-hl-kwd").count() >= 1
         assert second_wrap.locator(".btn-copy").is_visible()
         assert second_wrap.locator(".btn-wrap").is_visible()
         assert page.evaluate(
@@ -308,3 +312,68 @@ def test_katex_mermaid_and_voice_input_in_chromium(full_output_server):
         # Confirm zero HTTP >=400 vendor/asset/font requests (and 100% offline, no CDN calls).
         assert failed_asset_urls == [], f"Unexpected asset HTTP errors: {failed_asset_urls}"
         browser.close()
+
+
+def test_svg_card_shares_unified_shell_source_highlight_wrap_and_expanded_zoom(full_output_server):
+    from xgent_app.web_display import build_web_display
+
+    server = full_output_server[0]
+    async def history(limit):
+        return []
+    server.config.read_history = history
+    playwright = pytest.importorskip("playwright.sync_api")
+    with playwright.sync_playwright() as p:
+        browser, context, base = browser_session(server, p)
+        page = context.new_page()
+        page.set_viewport_size({"width": 1280, "height": 900})
+        page.goto(base + "/#/chat?conversation=global_memory")
+        page.wait_for_function('!document.getElementById("btn-send").disabled')
+
+        svg_src = '<svg viewBox="0 0 320 200"><rect width="320" height="200" rx="16" fill="#4f46e5"/><circle cx="160" cy="100" r="56" fill="#fff"/></svg>'
+        raw = "```xgent-svg 系统架构徽标\n" + svg_src + "\n```"
+        server.outbox.put({
+            "type": "edit",
+            "message_id": 777,
+            "msg_type": "ai_reply",
+            "text": raw,
+            "web_display": build_web_display(raw, hide_unclosed=True, reply_message_id=777),
+        })
+
+        card = page.locator('[data-visual-index="0"] .visual-page')
+        page.wait_for_function('document.querySelector(\'[data-visual-index="0"] .visual-page\')?.getAttribute("aria-busy")==="false"')
+
+        # Unified header chrome matches Mermaid cards 1:1 (badge, title, Copy/Source/Expand).
+        assert card.locator(".visual-page-kind").inner_text() == "SVG"
+        assert card.locator(":scope > header strong").inner_text() == "系统架构徽标"
+        assert card.locator(".vp-copy").is_visible()
+        assert card.locator(".vp-source").is_visible()
+        assert card.locator(".vp-expand").is_visible()
+        assert card.locator(".vp-wrap").is_hidden()
+
+        # Source mode highlights SVG markup while keeping exact textContent + word-wrap toggle.
+        card.get_by_role("button", name="源码", exact=True).click()
+        assert card.locator("pre.visual-page-source").is_visible()
+        assert card.locator("pre.visual-page-source .vp-hl-tag").count() >= 2
+        assert card.locator("pre.visual-page-source .vp-hl-attr").count() >= 2
+        assert card.locator("pre.visual-page-source code").text_content().strip() == svg_src
+        assert card.locator(".vp-wrap").is_visible()
+        card.locator(".vp-wrap").click()
+        assert card.locator("pre.visual-page-source.wrapped").count() == 1
+        card.get_by_role("button", name="预览", exact=True).click()
+
+        # Expanded SVG shows unified zoom controls and supports zoom in / reset / Esc close.
+        card.get_by_role("button", name="展开页面", exact=True).click()
+        assert card.evaluate("el => el.classList.contains('visual-page-expanded')") is True
+        assert card.locator(".visual-zoom-group").is_visible()
+        assert card.locator(".visual-svg-pan-layer").is_visible()
+        assert card.locator(".vp-download").is_visible()
+        card.get_by_role("button", name="放大", exact=True).click()
+        assert card.locator(".vp-zoom-reset").inner_text() == "125%"
+        assert card.locator(".visual-page-frame").evaluate("el => el.style.getPropertyValue('--visual-zoom')") == "1.25"
+        card.locator(".vp-zoom-reset").click()
+        assert card.locator(".vp-zoom-reset").inner_text() == "100%"
+        page.keyboard.press("Escape")
+        assert card.evaluate("el => el.classList.contains('visual-page-expanded')") is False
+        assert card.locator(".visual-zoom-group").is_hidden()
+        browser.close()
+

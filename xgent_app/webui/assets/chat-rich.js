@@ -1,5 +1,5 @@
-/* Local KaTeX math rendering and on-demand Mermaid diagram cards unified with visual-page UI. */
-import {svgIcon, escapeHtml, splitMathSegments} from './chat-view.js';
+/* Local KaTeX math rendering and Mermaid cards sharing the exact .visual-page shell with HTML/SVG. */
+import {escapeHtml, splitMathSegments} from './chat-view.js';
 
 const MATH_SKIP_SELECTOR = 'pre, code, script, style, textarea, svg, math, .code-block-wrap, blockquote.pb, .token-hud, .visual-output-slot, .katex, .xg-math-src, .mermaid-stage, .literal-diagnostic';
 const MERMAID_CACHE_MAX = 80;
@@ -7,13 +7,18 @@ const mermaidCache = new Map();
 let mermaidLoader = null;
 let mermaidSeq = 0;
 let mermaidThemeApplied = '';
-let previewDialog = null;
 
-// Match visual-pages.js icon geometry while keeping concise labels readable at a glance.
-const cardIcon = (path) =>
+// Identical icon geometry to visual-pages.js so HTML, SVG, and Mermaid headers match pixel-for-pixel.
+const vpIcon = (path) =>
   '<svg class="icon" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="' + path + '"/></svg>';
-const CARD_EXPAND_ICON = cardIcon('M5 19 19 5M5 13v6h6M13 5h6v6');
-const CARD_RESET_ICON = cardIcon('M3 10a9 9 0 1 1 2 8M3 4v6h6');
+const CODE_ICON = vpIcon('M8 6 2 12l6 6m8-12 6 6-6 6');
+const PREVIEW_ICON = '<svg class="icon" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 12s3.5-6.5 9.5-6.5S21.5 12 21.5 12s-3.5 6.5-9.5 6.5S2.5 12 2.5 12Z"/><circle cx="12" cy="12" r="2.7"/></svg>';
+const COPY_ICON = '<svg class="icon" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9.2" y="9.2" width="11.3" height="11.3" rx="2.8"/><path d="M5.6 14.8H5a2.5 2.5 0 0 1-2.5-2.5V5a2.5 2.5 0 0 1 2.5-2.5h7.3A2.5 2.5 0 0 1 14.8 5v.6"/></svg>';
+const WRAP_ICON = vpIcon('M4 6h16M4 12h13a3 3 0 0 1 0 6H11m2-3-3 3 3 3M4 18h3');
+const DOWNLOAD_ICON = vpIcon('M12 4.8v14.4M6 13.2l6 6 6-6');
+const EXPAND_ICON = vpIcon('M5 19 19 5M5 13v6h6M13 5h6v6');
+const COLLAPSE_ICON = vpIcon('m5 19 6-6M5 13h6v6m8-14-6 6M13 5v6h6');
+const RESET_ICON = vpIcon('M3 10a9 9 0 1 1 2 8M3 4v6h6');
 
 const MERMAID_HL_RE = new RegExp(
   '(%%[^\\n]*)' +
@@ -32,7 +37,7 @@ function highlightMermaidCode(code) {
   MERMAID_HL_RE.lastIndex = 0;
   while ((m = MERMAID_HL_RE.exec(src)) !== null) {
     out += escapeHtml(src.slice(last, m.index));
-    const cls = m[1] ? 'mmd-cmt' : m[2] ? 'mmd-str' : m[3] ? 'mmd-op' : m[4] ? 'mmd-kwd' : 'mmd-num';
+    const cls = m[1] ? 'vp-hl-cmt' : m[2] ? 'vp-hl-str' : m[3] ? 'vp-hl-op' : m[4] ? 'vp-hl-kwd' : 'vp-hl-num';
     out += '<span class="' + cls + '">' + escapeHtml(m[0]) + '</span>';
     last = m.index + m[0].length;
   }
@@ -207,40 +212,121 @@ function cleanupStrayMermaidErrors(id) {
   if (stray && stray.parentNode === document.body) stray.remove();
 }
 
-function downloadBlob(text, mime, filename) {
-  const blob = new Blob([text], { type: mime });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename;
-  a.click();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
+function measureSvgNaturalWidth(svgEl) {
+  if (!svgEl) return 0;
+  const vb = (svgEl.getAttribute('viewBox') || '').trim().split(/[\s,]+/).map(Number);
+  if (vb.length === 4 && Number.isFinite(vb[2]) && vb[2] > 0) return vb[2];
+  const w = parseFloat(svgEl.getAttribute('width') || '');
+  if (Number.isFinite(w) && w > 0) return w;
+  const rect = svgEl.getBoundingClientRect();
+  return rect && rect.width > 0 ? rect.width : 0;
 }
 
 export function createChatRich(ctx) {
   const toast = ctx.toast || function () {};
-  const copyText = ctx.copyText;
-  const flashCopied = ctx.flashCopied || function () {};
+
+  function updateDownloadLink(wrap) {
+    const dlLink = wrap.querySelector('.vp-download');
+    if (!dlLink) return;
+    const sourceMode = wrap.dataset.mermaidView === 'code';
+    const expanded = wrap.classList.contains('visual-page-expanded');
+    const content = sourceMode ? String(wrap._codeText || '') : String(wrap._mermaidSvg || '');
+    const mime = sourceMode ? 'text/plain;charset=utf-8' : 'image/svg+xml;charset=utf-8';
+    const filename = sourceMode ? 'diagram.mmd' : 'diagram.svg';
+    const key = filename + ':' + content.length + ':' + (content.slice(0, 32));
+    dlLink.download = filename;
+    dlLink.title = sourceMode ? '下载 Mermaid 源码' : '下载 SVG 图像';
+    dlLink.hidden = !(sourceMode || (expanded && wrap.dataset.mermaidReady === '1'));
+    if (wrap._dlKey !== key) {
+      if (wrap._dlUrl) { URL.revokeObjectURL(wrap._dlUrl); wrap._dlUrl = null; }
+      wrap._dlKey = key;
+      if (content) {
+        wrap._dlUrl = URL.createObjectURL(new Blob([content], { type: mime }));
+        dlLink.href = wrap._dlUrl;
+      } else {
+        dlLink.removeAttribute('href');
+      }
+    }
+  }
+
+  function applyCardTransform(wrap) {
+    const canvas = wrap.querySelector('.mermaid-canvas');
+    const zoomReset = wrap.querySelector('.vp-zoom-reset');
+    const zoomGroup = wrap.querySelector('.visual-zoom-group');
+    const expanded = wrap.classList.contains('visual-page-expanded');
+    const showDiagram = wrap.dataset.mermaidView !== 'code' && wrap.dataset.mermaidReady === '1';
+    const zoom = wrap._mmdZoom || 1;
+    const tx = wrap._mmdPanX || 0;
+    const ty = wrap._mmdPanY || 0;
+    if (zoomGroup) zoomGroup.hidden = !(expanded && showDiagram);
+    if (zoomReset) zoomReset.textContent = Math.round(zoom * 100) + '%';
+    if (canvas) {
+      canvas.style.transform = expanded && showDiagram
+        ? 'translate(' + tx + 'px,' + ty + 'px) scale(' + zoom + ')'
+        : '';
+    }
+  }
+
+  function resetZoom(wrap) {
+    wrap._mmdZoom = 1;
+    wrap._mmdPanX = 0;
+    wrap._mmdPanY = 0;
+    applyCardTransform(wrap);
+  }
+
+  function setZoom(wrap, next) {
+    wrap._mmdZoom = Math.max(0.3, Math.min(4, Math.round(next * 100) / 100));
+    applyCardTransform(wrap);
+  }
+
+  function syncCardLayout(wrap) {
+    const expanded = wrap.classList.contains('visual-page-expanded');
+    const sourceMode = wrap.dataset.mermaidView === 'code';
+    const host = wrap.parentElement;
+    const available = Math.max(240, (host && host.clientWidth) ? host.clientWidth : (innerWidth - 40));
+    let effectiveWidth = available;
+    if (!expanded) {
+      if (sourceMode) {
+        effectiveWidth = Math.min(available, 680);
+        wrap.style.width = effectiveWidth + 'px';
+      } else if (wrap._mermaidWidth != null) {
+        effectiveWidth = Math.round(Math.max(240, Math.min(available, wrap._mermaidWidth)));
+        wrap.style.width = effectiveWidth + 'px';
+      } else if (wrap._naturalWidth > 0) {
+        // Fit compact diagrams neatly (similar to HTML/SVG cards) while letting wide flowcharts expand up to 100%.
+        effectiveWidth = Math.min(available, Math.max(Math.min(available, 450), Math.ceil(wrap._naturalWidth + 48)));
+        wrap.style.width = effectiveWidth + 'px';
+      } else {
+        effectiveWidth = Math.min(available, 450);
+        wrap.style.width = effectiveWidth + 'px';
+      }
+    } else {
+      wrap.style.width = '';
+      effectiveWidth = wrap.clientWidth || innerWidth;
+    }
+    const compactThreshold = expanded ? 580 : (sourceMode ? 460 : 350);
+    wrap.classList.toggle('visual-page-compact-bar', effectiveWidth < compactThreshold);
+  }
 
   function applyManualWidth(wrap, widthPx) {
     const resetBtn = wrap.querySelector('.btn-mermaid-reset');
     if (widthPx == null) {
       wrap._mermaidWidth = null;
-      wrap.style.width = '';
       if (resetBtn) resetBtn.hidden = true;
+      syncCardLayout(wrap);
       return;
     }
     const host = wrap.parentElement;
-    const maxW = Math.max(280, (host && host.clientWidth) ? host.clientWidth : 900);
-    const clamped = Math.round(Math.max(260, Math.min(maxW, widthPx)));
-    wrap._mermaidWidth = clamped;
-    wrap.style.width = clamped + 'px';
+    const maxW = Math.max(260, (host && host.clientWidth) ? host.clientWidth : 900);
+    wrap._mermaidWidth = Math.round(Math.max(240, Math.min(maxW, widthPx)));
     if (resetBtn) resetBtn.hidden = false;
+    syncCardLayout(wrap);
   }
 
   function setMermaidMode(wrap, mode) {
     const ready = wrap.dataset.mermaidReady === '1';
     const showDiagram = mode !== 'code' && ready;
+    const expanded = wrap.classList.contains('visual-page-expanded');
     wrap.dataset.mermaidView = showDiagram ? 'diagram' : 'code';
     wrap.classList.toggle('visual-source-mode', !showDiagram);
 
@@ -248,134 +334,55 @@ export function createChatRich(ctx) {
     const pre = wrap.querySelector('pre.mermaid-source');
     const modeBtn = wrap.querySelector('.btn-mermaid-mode');
     const wrapBtn = wrap.querySelector('.btn-wrap');
-    const dlBtn = wrap.querySelector('.btn-mermaid-dl');
-    const zoomBtn = wrap.querySelector('.btn-mermaid-zoom');
+    const expandBtn = wrap.querySelector('.btn-mermaid-zoom');
     const resizeHandle = wrap.querySelector('.visual-page-resize');
     const resetBtn = wrap.querySelector('.btn-mermaid-reset');
 
     if (stage) stage.hidden = !showDiagram;
     if (pre) pre.hidden = showDiagram;
     if (wrapBtn) wrapBtn.hidden = showDiagram;
-    if (dlBtn) dlBtn.hidden = showDiagram;
-    if (zoomBtn) zoomBtn.hidden = !ready;
-    if (resizeHandle) resizeHandle.hidden = !showDiagram;
-    if (resetBtn) resetBtn.hidden = !showDiagram || wrap._mermaidWidth == null;
-    if (!showDiagram) {
-      wrap.style.width = '';
-    } else if (wrap._mermaidWidth != null) {
-      applyManualWidth(wrap, wrap._mermaidWidth);
-    }
+    if (expandBtn) expandBtn.hidden = !ready;
+    if (resizeHandle) resizeHandle.hidden = !showDiagram || expanded;
+    if (resetBtn) resetBtn.hidden = !showDiagram || expanded || wrap._mermaidWidth == null;
     if (modeBtn) {
       modeBtn.hidden = !ready;
       modeBtn.innerHTML = showDiagram
-        ? svgIcon('code') + '<span>源码</span>'
-        : svgIcon('diagram') + '<span>预览</span>';
-      modeBtn.title = showDiagram ? '查看 Mermaid 源码' : '返回图表预览';
+        ? CODE_ICON + '<span>源码</span>'
+        : PREVIEW_ICON + '<span>预览</span>';
+      modeBtn.title = showDiagram ? '查看源码' : '返回预览';
       modeBtn.setAttribute('aria-label', showDiagram ? '源码' : '预览');
       modeBtn.setAttribute('aria-pressed', String(!showDiagram));
     }
+    updateDownloadLink(wrap);
+    applyCardTransform(wrap);
+    syncCardLayout(wrap);
   }
 
-  function openMermaidModal(wrap) {
-    const svgHtml = wrap._mermaidSvg;
-    if (!svgHtml) {
+  function setExpanded(wrap, value) {
+    if (value && wrap.dataset.mermaidReady !== '1') {
       toast('图表尚未渲染完成');
       return;
     }
-    const diagramTitle = wrap._mermaidTitle || 'Mermaid 图表';
-    if (previewDialog && previewDialog.open) previewDialog.close();
-    if (!previewDialog) {
-      previewDialog = document.createElement('dialog');
-      previewDialog.id = 'mermaid-preview-dialog';
-      previewDialog.className = 'mermaid-modal';
-      previewDialog.setAttribute('aria-label', '图表预览');
-      previewDialog.innerHTML =
-        '<div class="mermaid-modal-bar">' +
-          '<strong class="mermaid-modal-title">Mermaid 图表</strong>' +
-          '<div class="mermaid-modal-tools">' +
-            '<button type="button" class="mermaid-modal-btn" data-act="out" title="缩小" aria-label="缩小">−</button>' +
-            '<span class="mermaid-modal-zoom" aria-live="polite">100%</span>' +
-            '<button type="button" class="mermaid-modal-btn" data-act="in" title="放大" aria-label="放大">+</button>' +
-            '<button type="button" class="mermaid-modal-btn" data-act="reset" title="重置视图" aria-label="重置视图">1:1</button>' +
-            '<button type="button" class="mermaid-modal-btn" data-act="copy" title="复制 SVG" aria-label="复制 SVG">' + svgIcon('copy') + '<span>复制 SVG</span></button>' +
-            '<button type="button" class="mermaid-modal-btn" data-act="dl" title="下载 SVG" aria-label="下载 SVG">' + svgIcon('down') + '<span>下载 SVG</span></button>' +
-            '<button type="button" class="mermaid-modal-btn mermaid-modal-close" data-act="close" title="关闭 (Esc)" aria-label="关闭">' + svgIcon('close') + '</button>' +
-          '</div>' +
-        '</div>' +
-        '<div class="mermaid-modal-viewport"><div class="mermaid-modal-canvas"></div></div>';
-      document.body.appendChild(previewDialog);
-
-      let zoom = 1, tx = 0, ty = 0, drag = null;
-      const viewport = previewDialog.querySelector('.mermaid-modal-viewport');
-      const canvas = previewDialog.querySelector('.mermaid-modal-canvas');
-      const zoomLabel = previewDialog.querySelector('.mermaid-modal-zoom');
-
-      function applyTransform() {
-        canvas.style.transform = 'translate(' + tx + 'px,' + ty + 'px) scale(' + zoom + ')';
-        zoomLabel.textContent = Math.round(zoom * 100) + '%';
-      }
-      previewDialog._resetView = function () { zoom = 1; tx = 0; ty = 0; applyTransform(); };
-
-      previewDialog.querySelector('.mermaid-modal-tools').addEventListener('click', (e) => {
-        const btn = e.target.closest('.mermaid-modal-btn');
-        if (!btn) return;
-        const act = btn.dataset.act;
-        if (act === 'in') { zoom = Math.min(4, Math.round((zoom + 0.25) * 100) / 100); applyTransform(); }
-        else if (act === 'out') { zoom = Math.max(0.3, Math.round((zoom - 0.25) * 100) / 100); applyTransform(); }
-        else if (act === 'reset') { previewDialog._resetView(); }
-        else if (act === 'copy') {
-          const raw = previewDialog._svg || '';
-          if (raw && copyText) {
-            copyText(raw).then(() => flashCopied(btn, true)).catch(() => toast('复制失败', true));
-          }
-        } else if (act === 'dl') {
-          const raw = previewDialog._svg || '';
-          if (!raw) return;
-          downloadBlob(raw, 'image/svg+xml;charset=utf-8', 'diagram.svg');
-        } else if (act === 'close') {
-          previewDialog.close();
-        }
-      });
-
-      viewport.addEventListener('wheel', (e) => {
-        e.preventDefault();
-        const delta = e.deltaY < 0 ? 0.15 : -0.15;
-        zoom = Math.max(0.3, Math.min(4, Math.round((zoom + delta) * 100) / 100));
-        applyTransform();
-      }, { passive: false });
-
-      viewport.addEventListener('pointerdown', (e) => {
-        if (e.button !== 0) return;
-        drag = { id: e.pointerId, x: e.clientX - tx, y: e.clientY - ty };
-        viewport.classList.add('dragging');
-        viewport.setPointerCapture(e.pointerId);
-      });
-      viewport.addEventListener('pointermove', (e) => {
-        if (!drag || e.pointerId !== drag.id) return;
-        tx = e.clientX - drag.x;
-        ty = e.clientY - drag.y;
-        applyTransform();
-      });
-      const endDrag = (e) => {
-        if (!drag || e.pointerId !== drag.id) return;
-        drag = null;
-        viewport.classList.remove('dragging');
-        if (viewport.hasPointerCapture(e.pointerId)) viewport.releasePointerCapture(e.pointerId);
-      };
-      viewport.addEventListener('pointerup', endDrag);
-      viewport.addEventListener('pointercancel', endDrag);
-      previewDialog.addEventListener('click', (e) => {
-        if (e.target === previewDialog) previewDialog.close();
-      });
+    const next = !!value;
+    wrap.classList.toggle('visual-page-expanded', next);
+    wrap.setAttribute('role', next ? 'dialog' : 'region');
+    wrap.setAttribute('aria-modal', String(next));
+    const expandBtn = wrap.querySelector('.btn-mermaid-zoom');
+    if (expandBtn) {
+      expandBtn.innerHTML = next ? (COLLAPSE_ICON + '<span>关闭</span>') : (EXPAND_ICON + '<span>展开</span>');
+      expandBtn.title = next ? '关闭页面' : '展开页面';
+      expandBtn.setAttribute('aria-label', next ? '关闭页面' : '展开页面');
+      expandBtn.setAttribute('aria-expanded', String(next));
     }
-
-    previewDialog._svg = svgHtml;
-    const titleEl = previewDialog.querySelector('.mermaid-modal-title');
-    if (titleEl) titleEl.textContent = diagramTitle;
-    const canvas = previewDialog.querySelector('.mermaid-modal-canvas');
-    canvas.innerHTML = svgHtml;
-    previewDialog._resetView();
-    previewDialog.showModal();
+    if (!next) resetZoom(wrap);
+    setMermaidMode(wrap, wrap.dataset.mermaidView === 'code' ? 'code' : 'diagram');
+    if (next) {
+      wrap._prevFocus = document.activeElement;
+      expandBtn?.focus({ preventScroll: true });
+    } else {
+      wrap._prevFocus?.focus?.({ preventScroll: true });
+      wrap._prevFocus = null;
+    }
   }
 
   async function renderMermaidWrap(wrap, force) {
@@ -387,20 +394,27 @@ export function createChatRich(ctx) {
     if (!force && wrap.dataset.mermaidKey === cacheKey && wrap.dataset.mermaidReady === '1') return;
 
     const seq = (wrap._mermaidSeq = (wrap._mermaidSeq || 0) + 1);
-    const stage = wrap.querySelector('.mermaid-stage');
+    const canvas = wrap.querySelector('.mermaid-canvas');
     const phase = wrap.querySelector('.visual-page-phase');
 
-    const cached = mermaidCache.get(cacheKey);
-    if (cached) {
-      wrap._mermaidSvg = cached;
+    const applySvg = (svg) => {
+      wrap._mermaidSvg = svg;
       wrap.dataset.mermaidKey = cacheKey;
       wrap.dataset.mermaidReady = '1';
       wrap.classList.remove('visual-page-loading', 'visual-page-error');
       wrap.classList.add('visual-page-ready');
       wrap.setAttribute('aria-busy', 'false');
-      if (stage) stage.innerHTML = cached;
+      if (canvas) {
+        canvas.innerHTML = svg;
+        wrap._naturalWidth = measureSvgNaturalWidth(canvas.querySelector('svg'));
+      }
       if (phase) { phase.hidden = true; phase.textContent = ''; }
       setMermaidMode(wrap, wrap.dataset.mermaidView === 'code' ? 'code' : 'diagram');
+    };
+
+    const cached = mermaidCache.get(cacheKey);
+    if (cached) {
+      applySvg(cached);
       return;
     }
 
@@ -445,15 +459,7 @@ export function createChatRich(ctx) {
         if (!svg) throw new Error('空 SVG 输出');
 
         rememberMermaidSvg(cacheKey, svg);
-        wrap._mermaidSvg = svg;
-        wrap.dataset.mermaidKey = cacheKey;
-        wrap.dataset.mermaidReady = '1';
-        wrap.classList.remove('visual-page-loading', 'visual-page-error');
-        wrap.classList.add('visual-page-ready');
-        wrap.setAttribute('aria-busy', 'false');
-        if (stage) stage.innerHTML = svg;
-        if (phase) { phase.hidden = true; phase.textContent = ''; }
-        setMermaidMode(wrap, wrap.dataset.mermaidView === 'code' ? 'code' : 'diagram');
+        applySvg(svg);
       } finally {
         if (uid) cleanupStrayMermaidErrors(uid);
       }
@@ -474,7 +480,7 @@ export function createChatRich(ctx) {
   function installResizeHandle(wrap, handle) {
     let drag = null;
     handle.addEventListener('pointerdown', (e) => {
-      if (e.button !== 0 || wrap.dataset.mermaidView === 'code') return;
+      if (e.button !== 0 || wrap.dataset.mermaidView === 'code' || wrap.classList.contains('visual-page-expanded')) return;
       e.preventDefault();
       drag = { id: e.pointerId, startX: e.clientX, startW: wrap.getBoundingClientRect().width };
       wrap.classList.add('visual-page-resizing');
@@ -507,6 +513,42 @@ export function createChatRich(ctx) {
     });
   }
 
+  function installStageInteractions(wrap, stage) {
+    let drag = null;
+    stage.addEventListener('dblclick', () => {
+      if (wrap.classList.contains('visual-page-expanded')) resetZoom(wrap);
+      else setExpanded(wrap, true);
+    });
+    stage.addEventListener('wheel', (e) => {
+      if (!wrap.classList.contains('visual-page-expanded')) return;
+      e.preventDefault();
+      const cur = wrap._mmdZoom || 1;
+      setZoom(wrap, cur + (e.deltaY < 0 ? 0.15 : -0.15));
+    }, { passive: false });
+    stage.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0 || !wrap.classList.contains('visual-page-expanded')) return;
+      e.preventDefault();
+      drag = { id: e.pointerId, x: e.clientX - (wrap._mmdPanX || 0), y: e.clientY - (wrap._mmdPanY || 0) };
+      stage.classList.add('dragging');
+      stage.setPointerCapture(e.pointerId);
+    });
+    stage.addEventListener('pointermove', (e) => {
+      if (!drag || e.pointerId !== drag.id) return;
+      wrap._mmdPanX = e.clientX - drag.x;
+      wrap._mmdPanY = e.clientY - drag.y;
+      applyCardTransform(wrap);
+    });
+    const endDrag = (e) => {
+      if (!drag || e.pointerId !== drag.id) return;
+      drag = null;
+      stage.classList.remove('dragging');
+      if (stage.hasPointerCapture(e.pointerId)) stage.releasePointerCapture(e.pointerId);
+    };
+    stage.addEventListener('pointerup', endDrag);
+    stage.addEventListener('pointercancel', endDrag);
+    stage.addEventListener('lostpointercapture', endDrag);
+  }
+
   function enhanceMermaidBlock(wrap, role) {
     if (!wrap || wrap.dataset.mermaidInit === '1') return;
     if (role === 'user' || role === 'token') return;
@@ -515,80 +557,108 @@ export function createChatRich(ctx) {
     wrap.classList.add('visual-page', 'visual-page-loading', 'mermaid-wrap');
     wrap.setAttribute('role', 'region');
     wrap.setAttribute('aria-busy', 'true');
+    wrap._mmdZoom = 1;
+    wrap._mmdPanX = 0;
+    wrap._mmdPanY = 0;
 
     const rawCode = String(wrap._codeText || '');
     const titleText = detectMermaidTitle(rawCode);
     wrap._mermaidTitle = titleText;
     wrap.setAttribute('aria-label', titleText);
 
-    // Replace dark code-header with unified visual-page card header + clear labeled actions.
     const oldHeader = wrap.querySelector(':scope > .code-header');
     if (oldHeader) oldHeader.remove();
 
     const header = document.createElement('header');
     const identity = document.createElement('span');
     identity.className = 'visual-page-identity';
+    const kindBadge = document.createElement('span');
+    kindBadge.className = 'visual-page-kind';
+    kindBadge.textContent = 'Mermaid';
     const title = document.createElement('strong');
     title.textContent = titleText;
     const phase = document.createElement('span');
     phase.className = 'visual-page-phase';
     phase.setAttribute('role', 'status');
     phase.textContent = '渲染中…';
-    identity.append(title, phase);
+    identity.append(kindBadge, title, phase);
 
     const controls = document.createElement('div');
-    controls.className = 'mermaid-controls';
+    controls.className = 'visual-page-actions';
+
+    const zoomGroup = document.createElement('span');
+    zoomGroup.className = 'visual-zoom-group';
+    zoomGroup.hidden = true;
+    const zoomOut = document.createElement('button');
+    zoomOut.type = 'button';
+    zoomOut.className = 'code-btn vp-btn vp-zoom-btn btn-mermaid-zoom-out';
+    zoomOut.textContent = '−';
+    zoomOut.title = '缩小';
+    zoomOut.setAttribute('aria-label', '缩小');
+    const zoomReset = document.createElement('button');
+    zoomReset.type = 'button';
+    zoomReset.className = 'code-btn vp-btn vp-zoom-reset btn-mermaid-zoom-reset';
+    zoomReset.textContent = '100%';
+    zoomReset.title = '重置缩放';
+    zoomReset.setAttribute('aria-label', '重置缩放');
+    const zoomIn = document.createElement('button');
+    zoomIn.type = 'button';
+    zoomIn.className = 'code-btn vp-btn vp-zoom-btn btn-mermaid-zoom-in';
+    zoomIn.textContent = '+';
+    zoomIn.title = '放大';
+    zoomIn.setAttribute('aria-label', '放大');
+    zoomGroup.append(zoomOut, zoomReset, zoomIn);
 
     const wrapBtn = document.createElement('button');
     wrapBtn.type = 'button';
-    wrapBtn.className = 'code-btn btn-wrap';
-    wrapBtn.innerHTML = svgIcon('wrap') + '<span>换行</span>';
+    wrapBtn.className = 'code-btn vp-btn vp-wrap btn-wrap';
+    wrapBtn.innerHTML = WRAP_ICON + '<span>换行</span>';
     wrapBtn.title = '切换自动换行';
-    wrapBtn.setAttribute('aria-label', '切换自动换行');
+    wrapBtn.setAttribute('aria-label', '自动换行');
     wrapBtn.hidden = true;
 
-    const dlBtn = document.createElement('button');
-    dlBtn.type = 'button';
-    dlBtn.className = 'code-btn btn-mermaid-dl';
-    dlBtn.innerHTML = svgIcon('down') + '<span>下载</span>';
-    dlBtn.title = '下载 Mermaid 源码';
-    dlBtn.setAttribute('aria-label', '下载源码');
-    dlBtn.hidden = true;
+    const dlLink = document.createElement('a');
+    dlLink.className = 'vp-btn vp-download';
+    dlLink.innerHTML = DOWNLOAD_ICON + '<span>下载</span>';
+    dlLink.title = '下载';
+    dlLink.setAttribute('aria-label', '下载');
+    dlLink.download = 'diagram.mmd';
+    dlLink.hidden = true;
+
+    const copyBtn = document.createElement('button');
+    copyBtn.type = 'button';
+    copyBtn.className = 'code-btn vp-btn vp-copy btn-copy';
+    copyBtn.innerHTML = COPY_ICON + '<span>复制</span>';
+    copyBtn.title = '复制源码';
+    copyBtn.setAttribute('aria-label', '复制');
 
     const modeBtn = document.createElement('button');
     modeBtn.type = 'button';
-    modeBtn.className = 'code-btn btn-mermaid-mode';
-    modeBtn.innerHTML = svgIcon('code') + '<span>源码</span>';
-    modeBtn.title = '查看 Mermaid 源码';
+    modeBtn.className = 'code-btn vp-btn vp-source btn-mermaid-mode';
+    modeBtn.innerHTML = CODE_ICON + '<span>源码</span>';
+    modeBtn.title = '查看源码';
     modeBtn.setAttribute('aria-label', '源码');
     modeBtn.setAttribute('aria-pressed', 'false');
     modeBtn.hidden = true;
 
-    // Copy stays visible in both diagram and source modes so copying is always one click away.
-    const copyBtn = document.createElement('button');
-    copyBtn.type = 'button';
-    copyBtn.className = 'code-btn btn-copy';
-    copyBtn.innerHTML = svgIcon('copy') + '<span>复制</span>';
-    copyBtn.title = '复制 Mermaid 源码';
-    copyBtn.setAttribute('aria-label', '复制源码');
-
     const resetBtn = document.createElement('button');
     resetBtn.type = 'button';
-    resetBtn.className = 'code-btn visual-page-icon btn-mermaid-reset';
-    resetBtn.innerHTML = CARD_RESET_ICON;
-    resetBtn.title = '恢复自动宽度';
-    resetBtn.setAttribute('aria-label', '恢复自动宽度');
+    resetBtn.className = 'code-btn vp-btn visual-page-icon vp-reset btn-mermaid-reset';
+    resetBtn.innerHTML = RESET_ICON;
+    resetBtn.title = '恢复自动大小';
+    resetBtn.setAttribute('aria-label', '恢复自动大小');
     resetBtn.hidden = true;
 
-    const zoomBtn = document.createElement('button');
-    zoomBtn.type = 'button';
-    zoomBtn.className = 'code-btn btn-mermaid-zoom';
-    zoomBtn.innerHTML = CARD_EXPAND_ICON + '<span>展开</span>';
-    zoomBtn.title = '展开大图预览';
-    zoomBtn.setAttribute('aria-label', '展开预览');
-    zoomBtn.hidden = true;
+    const expandBtn = document.createElement('button');
+    expandBtn.type = 'button';
+    expandBtn.className = 'code-btn vp-btn vp-expand btn-mermaid-zoom';
+    expandBtn.innerHTML = EXPAND_ICON + '<span>展开</span>';
+    expandBtn.title = '展开页面';
+    expandBtn.setAttribute('aria-label', '展开页面');
+    expandBtn.setAttribute('aria-expanded', 'false');
+    expandBtn.hidden = true;
 
-    controls.append(wrapBtn, dlBtn, modeBtn, copyBtn, resetBtn, zoomBtn);
+    controls.append(zoomGroup, wrapBtn, dlLink, copyBtn, modeBtn, resetBtn, expandBtn);
     header.append(identity, controls);
 
     const viewport = document.createElement('div');
@@ -597,8 +667,11 @@ export function createChatRich(ctx) {
     const stage = document.createElement('div');
     stage.className = 'mermaid-stage';
     stage.hidden = true;
-    stage.title = '双击展开大图';
-    stage.addEventListener('dblclick', () => openMermaidModal(wrap));
+    stage.title = '双击展开大图（展开后可滚轮缩放、拖拽平移）';
+    const canvas = document.createElement('div');
+    canvas.className = 'mermaid-canvas';
+    stage.appendChild(canvas);
+    installStageInteractions(wrap, stage);
 
     let pre = wrap.querySelector(':scope > pre');
     if (!pre) {
@@ -607,7 +680,7 @@ export function createChatRich(ctx) {
     }
     pre.classList.add('visual-page-source', 'mermaid-source');
     const codeEl = document.createElement('code');
-    if (rawCode.length > 20000) codeEl.textContent = rawCode;
+    if (rawCode.length > 30000) codeEl.textContent = rawCode;
     else codeEl.innerHTML = highlightMermaidCode(rawCode);
     pre.replaceChildren(codeEl);
 
@@ -616,8 +689,8 @@ export function createChatRich(ctx) {
     resizeHandle.setAttribute('role', 'separator');
     resizeHandle.setAttribute('aria-orientation', 'vertical');
     resizeHandle.tabIndex = 0;
-    resizeHandle.title = '按住右侧边缘拖拽调整图表宽度，双击恢复自动宽度';
-    resizeHandle.setAttribute('aria-label', '拖拽调整图表宽度');
+    resizeHandle.title = '按住右侧边缘拖拽调整图表宽度，双击恢复自动大小';
+    resizeHandle.setAttribute('aria-label', '拖拽等比例调整页面大小');
     resizeHandle.hidden = true;
     installResizeHandle(wrap, resizeHandle);
 
@@ -626,7 +699,10 @@ export function createChatRich(ctx) {
 
     // makeBubble / repaintBubble 会在 enhanceBubbleContent 之后同步将子树挂入 #log，
     // 用微任务延迟启动可保证渲染启动时节点已在活 DOM 中。
-    queueMicrotask(() => renderMermaidWrap(wrap, false));
+    queueMicrotask(() => {
+      syncCardLayout(wrap);
+      renderMermaidWrap(wrap, false);
+    });
   }
 
   function handleRichClick(btn, wrap) {
@@ -637,16 +713,23 @@ export function createChatRich(ctx) {
       return true;
     }
     if (btn.classList.contains('btn-mermaid-zoom')) {
-      openMermaidModal(wrap);
+      setExpanded(wrap, !wrap.classList.contains('visual-page-expanded'));
+      return true;
+    }
+    if (btn.classList.contains('btn-mermaid-zoom-in')) {
+      setZoom(wrap, (wrap._mmdZoom || 1) + 0.25);
+      return true;
+    }
+    if (btn.classList.contains('btn-mermaid-zoom-out')) {
+      setZoom(wrap, (wrap._mmdZoom || 1) - 0.25);
+      return true;
+    }
+    if (btn.classList.contains('btn-mermaid-zoom-reset')) {
+      resetZoom(wrap);
       return true;
     }
     if (btn.classList.contains('btn-mermaid-reset')) {
       applyManualWidth(wrap, null);
-      return true;
-    }
-    if (btn.classList.contains('btn-mermaid-dl')) {
-      const raw = String(wrap._codeText || '');
-      if (raw) downloadBlob(raw, 'text/plain;charset=utf-8', 'diagram.mmd');
       return true;
     }
     return false;
@@ -659,14 +742,18 @@ export function createChatRich(ctx) {
   }
 
   window.addEventListener('xgent-theme-applied', rerenderAllMermaidForTheme);
+  window.addEventListener('resize', () => {
+    document.querySelectorAll('.mermaid-wrap').forEach((wrap) => syncCardLayout(wrap));
+  });
 
   return {
     enhanceMath: enhanceMath,
     enhanceMermaidBlock: enhanceMermaidBlock,
     handleRichClick: handleRichClick,
-    openMermaidModal: openMermaidModal,
-    isModalOpen: function () { return !!(previewDialog && previewDialog.open); },
-    closeModal: function () { if (previewDialog && previewDialog.open) previewDialog.close(); },
+    isModalOpen: function () { return !!document.querySelector('.visual-page-expanded.mermaid-wrap'); },
+    closeModal: function () {
+      document.querySelectorAll('.visual-page-expanded.mermaid-wrap').forEach((wrap) => setExpanded(wrap, false));
+    },
   };
 }
 
