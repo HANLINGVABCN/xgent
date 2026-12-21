@@ -431,7 +431,9 @@ import {createChatBranching} from './chat-branching.js';
   function isNearBottom() { return log.scrollHeight - log.scrollTop - log.clientHeight < 90; }
   function hideScrollBtn() { scrollBtn.classList.remove("show"); }
   function showScrollBtn() { scrollBtn.classList.add("show"); }
-  function updateEmptyState() { emptyState.classList.toggle("hidden", msgCount !== 0); }
+  function updateEmptyState() {
+    emptyState.classList.toggle("hidden", !!log.querySelector(".msg-row:not(.presentation-hidden)"));
+  }
 
   function flashCopied(btn, label) {
     var old = btn.innerHTML;
@@ -1268,6 +1270,7 @@ import {createChatBranching} from './chat-branching.js';
     const hidden=!!frame.hidden||!!entry.messagePolicy&&
       (entry.messagePolicy.version!==1||!entry.messagePolicy.audience?.includes('web'));
     entry.row.classList.toggle('presentation-hidden',hidden);entry.row.classList.toggle('msg-row',!hidden);
+    updateEmptyState();
     if(frame.timestamp!=null){
       var ts=entry.row.querySelector('.ts');
       if(ts){ts.textContent=nowTime(frame.timestamp);ts.title=new Date(Number(frame.timestamp)*1000).toLocaleString();}
@@ -1325,6 +1328,7 @@ import {createChatBranching} from './chat-branching.js';
       (entry.messagePolicy.version!==1||!entry.messagePolicy.audience?.includes('web'));
     entry.row.classList.toggle('presentation-hidden',hidden);
     if(hidden)entry.row.classList.remove('msg-row');else entry.row.classList.add('msg-row');
+    updateEmptyState();
     if(message.file_message&&entry.uploadProgress){entry.uploadProgress.remove();entry.uploadProgress=null;}
     entry.durable=!message.ui_message_id;
     if(entry.durable&&entry.localMessage)forgetLocalMessage(entry.localMessage);

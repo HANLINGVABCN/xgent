@@ -39,15 +39,27 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     
     await UserDataManager.init()
+    from xgent_app.interaction import identity
+    from xgent_app.ui_history import telegram_shell_ui
+    tg_shell = identity()[0] == 'telegram'
     # 记录用户命令
     if update.message and update.message.text:
-        await GlobalRecorder.record_user_message(update.message.text, MessageType.COMMAND, update.effective_chat.id)
+        cmd_meta = None
+        if tg_shell:
+            from xgent_app.message_policy import new_policy
+            cmd_meta = {'message_policy': new_policy(
+                'command', 'user', origin='telegram', hint={'audience': ('telegram',)},
+            ).to_dict()}
+        await GlobalRecorder.record_user_message(
+            update.message.text, MessageType.COMMAND, update.effective_chat.id, metadata=cmd_meta,
+        )
     
     # 记录系统操作
     await GlobalRecorder.record_system_op("启动机器人", {"command": "/start"})
     
     message = update.message or update.callback_query.message
-    await show_start_card(message)
+    with telegram_shell_ui(tg_shell):
+        await show_start_card(message)
 
 
 async def cmd_topics(update, context):
@@ -1186,13 +1198,15 @@ async def edit_conversation_card(update, context, text, markup, *, message=None)
     global _telegram_unselected_nonce
     from xgent_app.telegram_presentation import telegram_label
     from xgent_app.interaction import selection_key
-    if selection_key() == 'telegram_conversation_id':
+    from xgent_app.ui_history import telegram_shell_ui
+    telegram_only = selection_key() == 'telegram_conversation_id'
+    if telegram_only:
         if current_scope(required=False) is None:
             markup = bind_unselected_telegram_markup(markup)
         else:
             _telegram_unselected_nonce = None
     message = message or getattr(getattr(update, 'callback_query', None), 'message', None)
-    with telegram_label('self'):
+    with telegram_label('self'), telegram_shell_ui(telegram_only):
         if message is not None:
             try:
                 await message.edit_text(text, reply_markup=markup, parse_mode=constants.ParseMode.HTML)

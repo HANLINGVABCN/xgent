@@ -16,7 +16,7 @@ import time
 from urllib.parse import urlsplit, parse_qsl
 from zoneinfo import ZoneInfo
 from .web_history import build_history_message
-from .ui_history import ui_record, hide_audit_record
+from .ui_history import ui_record, hide_audit_record, is_hidden_telegram_shell_ui
 from .workbench_sources import owners as resource_owners, source_info, reference_anchor, output_sources
 from .data_bundles import BundleError
 from .data_operations import DataOperations
@@ -627,6 +627,8 @@ class Workbench:
                 scanned += 1
                 boundary = [row['timestamp'], row['_source'], row['_key'], generation]
                 if row['_source']:
+                    if is_hidden_telegram_shell_ui(row):
+                        continue
                     message = ui_record(row, active_generation=generation)
                     if message.pop('deleted', False):
                         tombstones.append({k: message[k] for k in ('ui_message_id','revision','ui_generation')})

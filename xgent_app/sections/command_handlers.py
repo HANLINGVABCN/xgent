@@ -338,7 +338,16 @@ async def cmd_show_info(update: Update, context: ContextTypes.DEFAULT_TYPE):
     
     # 记录用户命令
     if update.message and update.message.text:
-        await GlobalRecorder.record_user_message(update.message.text, MessageType.COMMAND, update.effective_chat.id)
+        from xgent_app.interaction import identity
+        cmd_meta = None
+        if identity()[0] == 'telegram':
+            from xgent_app.message_policy import new_policy
+            cmd_meta = {'message_policy': new_policy(
+                'command', 'user', origin='telegram', hint={'audience': ('telegram',)},
+            ).to_dict()}
+        await GlobalRecorder.record_user_message(
+            update.message.text, MessageType.COMMAND, update.effective_chat.id, metadata=cmd_meta,
+        )
         
     db = await BotMemoryDB.get_instance()
     _, cdata = await get_or_create_chat_session()

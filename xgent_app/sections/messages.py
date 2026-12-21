@@ -690,14 +690,22 @@ def _extract_rich_message_text(msg):
 def management_input_output(function):
     @wraps(function)
     async def wrapped(update, context):
-        if UserDataManager.get('state', BotState.IDLE) == BotState.IDLE:
+        state = UserDataManager.get('state', BotState.IDLE)
+        if state == BotState.IDLE:
             return await function(update, context)
+        from xgent_app.interaction import identity
+        from xgent_app.ui_history import telegram_shell_ui
+        tg_shell = (
+            identity()[0] == 'telegram'
+            and state not in {BotState.ASK_FIELD_INPUT, BotState.ASK_SECRET_INPUT, BotState.SET_UPDATE_TOKEN}
+        )
         restore = None
         if not getattr(context.bot, '_is_xgent_web_bot', False) and not getattr(context.bot, '_is_xgent_cli_bot', False):
             restore = install_tg_to_web_mirror(context.bot, get_web_outbox() or globals().get('_web_external_outbox'))
         try:
-            async with ui_operation(capture_text=True):
-                return await function(update, context)
+            with telegram_shell_ui(tg_shell):
+                async with ui_operation(capture_text=True):
+                    return await function(update, context)
         finally:
             if restore is not None:
                 restore()

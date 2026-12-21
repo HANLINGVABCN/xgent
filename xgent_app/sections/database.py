@@ -5,7 +5,10 @@ import inspect
 from contextvars import ContextVar
 from xgent_app.conversation_store import ConversationStore
 from xgent_app.conversations import current_scope, advance_generation, ConversationError, ConversationScope, bind_conversation
-from xgent_app.ui_history import UiHistoryError, UiHistorySnapshot, hide_audit_record, ui_record, EXPIRED, CHANGED
+from xgent_app.ui_history import (
+    UiHistoryError, UiHistorySnapshot, hide_audit_record,
+    is_hidden_telegram_shell_ui, ui_record, EXPIRED, CHANGED,
+)
 from xgent_app.data_lock import DataLease
 
 class BotMemoryDB(ConversationStore):
@@ -1235,6 +1238,8 @@ class BotMemoryDB(ConversationStore):
             result.append(msg)
         tombstones = []
         for row in ui_rows:
+            if is_hidden_telegram_shell_ui(row):
+                continue
             item = ui_record(row, active_generation=generation)
             if item.pop('deleted'):
                 tombstones.append({key: item[key] for key in ('ui_message_id', 'revision', 'ui_generation')})

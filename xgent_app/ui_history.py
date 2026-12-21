@@ -21,6 +21,67 @@ _TRANSIENT_ACTIONS = {'act_stop_generation', 'act_finish_text_stitch', 'act_canc
 _WORKFLOW_PREFIXES = ('act_confirm', 'act_save', 'act_search_saved', 'act_search_fetched',
                       'act_saved_', 'pick_default_', 'pick_fetch_', 'fetch_market_',
                       'page_', 'back_saved_', 'back_fetched_')
+_TELEGRAM_SHELL_COMMANDS = frozenset({
+    '/start', '/chats', '/new', '/queue', '/topics', '/topic_bind', '/stop',
+    '/config', '/providers', '/provider_config', '/models', '/chat_model', '/media_model',
+    '/prompts', '/depth', '/params', '/retry', '/thinking', '/web', '/agent',
+    '/blacklist', '/黑名单', '/mcp', '/stream', '/skills', '/status', '/show_chat_info',
+})
+_SUBSTANTIVE_TELEGRAM_CALLBACK_EXACT = frozenset({
+    'act_stop_generation', 'cmd_compress', 'act_finish_text_stitch', 'act_cancel_text_stitch',
+    'cmd_export_all', 'cmd_update', 'cmd_restart', 'confirm_clear_memory',
+    'select_update_source_normal', 'select_update_source_test',
+    'do_update_keep_custom_files', 'do_update_overwrite_custom_files', 'cancel_update',
+})
+_SUBSTANTIVE_TELEGRAM_CALLBACK_PREFIXES = (
+    'act_stop_generation:', 'present_usage:', 'present_output:',
+    'retry_compress:', 'asks:', 'askm:', 'asko:', 'askk:', 'askd:', 'askx:',
+    'webban:', 'backup_export:', 'backup_import:',
+)
+_TELEGRAM_SHELL_CONTENT_PREFIXES = (
+    '<b>XGent 已就绪</b>',
+    '<b>XGent for Telegram 已就绪</b>',
+    '🗂 尚未选择 Bot 对话',
+    '⚙️ <b>更多设置</b>',
+    '⚙️ <b>',
+    '🔌 <b>添加提供商</b>',
+    '🔌 <b>提供商',
+    '🔌 <b>MCP',
+    '🔧 <b>添加 ',
+    '🌐 <b>添加 ',
+    '🌐 <b>Web',
+    '🏢 <b>',
+    '🧰 <b>',
+    '🎯 <b>',
+    '🔗 <b>请输入',
+    '🔑 <b>请输入',
+    '✏️ <b>请输入',
+    '⏳ 正在获取模型列表',
+    '⏳ <b>待发队列',
+    '✨ <b>Skills',
+    '🧠 <b>',
+    '📝 <b>',
+    '🛡️ <b>',
+    '📦 <b>',
+    'ℹ️ <b>Bot 运行状态</b>',
+    '电报会话页面',
+)
+_TELEGRAM_CONVERSATION_CARD_MARKERS = (
+    '\n对话列表 · 第 ',
+    '\n已归档 · 第 ',
+    '\n请输入新名称',
+    '\n永久删除该会话',
+    '\n重置该会话的模型上下文',
+)
+_SUBSTANTIVE_UI_MARKERS = (
+    '上下文已重置',
+    '记忆已经清空',
+    '已覆盖 ',
+    '已更新 ',
+    '正在重启',
+    '已触发服务重启',
+    '导出完成',
+)
 _factory = None
 _resolve = lambda value: value
 _guard = lambda: ''
@@ -269,9 +330,76 @@ async def validated_button(db, ui_message_id: str, revision: int, button_id: str
     raise UiHistoryError(EXPIRED)
 
 
+def telegram_shell_presentation() -> dict:
+    """Telegram-only navigation/settings chrome: delivered on Telegram, never persisted or mirrored to Web."""
+    return {
+        'kind': 'ui_message',
+        'purpose': 'menu',
+        'speaker': 'system',
+        'audience': ('telegram',),
+        'model_context': False,
+        'origin': 'telegram',
+        'transient': True,
+    }
+
+
+@contextlib.contextmanager
+def telegram_shell_ui(enabled: bool = True):
+    if not enabled:
+        yield
+        return
+    from .presentation import message_presentation
+    with message_presentation(telegram_shell_presentation()):
+        yield
+
+
+def is_telegram_shell_callback(data: str) -> bool:
+    action = str(data or '')
+    if not action:
+        return False
+    if action in _SUBSTANTIVE_TELEGRAM_CALLBACK_EXACT:
+        return False
+    return not action.startswith(_SUBSTANTIVE_TELEGRAM_CALLBACK_PREFIXES)
+
+
+def is_hidden_telegram_shell_ui(row: dict) -> bool:
+    """Hide legacy Telegram-only navigation/conversation/settings cards from Web history without deleting rows."""
+    if not isinstance(row, dict) or row.get('source') != 'telegram':
+        return False
+    raw_payload = row.get('payload')
+    try:
+        payload = json.loads(raw_payload) if isinstance(raw_payload, str) else raw_payload
+    except (TypeError, ValueError):
+        return False
+    if not isinstance(payload, dict) or payload.get('deleted'):
+        return False
+    content = str(payload.get('content') or '')
+    if not content:
+        return False
+    if any(marker in content for marker in _SUBSTANTIVE_UI_MARKERS):
+        return False
+    if content.startswith(_TELEGRAM_SHELL_CONTENT_PREFIXES):
+        return True
+    if content.startswith('🗂 ') and any(marker in content for marker in _TELEGRAM_CONVERSATION_CARD_MARKERS):
+        return True
+    return False
+
+
 def hide_audit_record(record: dict) -> bool:
     if record.get('msg_type') == 'button_click':
         return True
+    if record.get('msg_type') == 'command':
+        from .message_policy import object_dict, read_policy
+        meta = object_dict(record.get('metadata'))
+        if 'message_policy' in meta:
+            policy = read_policy(meta['message_policy'])
+            if policy.origin == 'telegram':
+                if not policy.allows('web'):
+                    return True
+                cmd = str(record.get('content') or '').strip().split(maxsplit=1)[0].split('@', 1)[0].lower()
+                if cmd in _TELEGRAM_SHELL_COMMANDS:
+                    return True
+        return False
     if record.get('msg_type') != 'system_op':
         return False
     metadata = record.get('metadata') or {}

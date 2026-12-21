@@ -236,7 +236,9 @@ def telegram_entry(handler):
                     state = await manager.state()
                 action = str(getattr(query, 'data', '') or '')
                 if action.startswith('q:'):
-                    return await handle_queue_callback(update, context, action)
+                    from xgent_app.ui_history import telegram_shell_ui
+                    with telegram_shell_ui(True):
+                        return await handle_queue_callback(update, context, action)
                 for _ in range(8):
                     resolved = CallbackDataStore._store.get(action, action)
                     if resolved == action:
@@ -260,7 +262,9 @@ def telegram_entry(handler):
                 if state.get('telegram_conversation_id') is None:
                     command = text.split(maxsplit=1)[0].split('@')[0].lower() if text else ''
                     if command in {'/topics','/topic_bind'}:
-                        await (cmd_topics if command=='/topics' else cmd_topic_bind)(update,context)
+                        from xgent_app.ui_history import telegram_shell_ui
+                        with telegram_shell_ui(True):
+                            await (cmd_topics if command=='/topics' else cmd_topic_bind)(update,context)
                         return
                     if query is not None:
                         if not chooser:
@@ -302,7 +306,7 @@ def telegram_entry(handler):
     return wrapped
 
 
-def mirror_to_web(handler):
+def mirror_to_web(handler, *, telegram_only: bool = False):
     """装饰器：让 TG 端命令/按钮 handler 的输出同步镜像到 web。
 
     process_conversation 内部已装 install_tg_to_web_mirror，但命令和按钮回调不走
@@ -310,11 +314,16 @@ def mirror_to_web(handler):
     handler 入口装镜像，finally restore，让 handler 里的
     send_message / edit_text / edit_reply_markup 等也推网页 SSE 帧。
 
+    当 ``telegram_only=True`` 且调用来自原生 Telegram（``identity()[0] == 'telegram'``）时，
+    输出保留在 Telegram 本端显示与编辑，不再写入对话 ``ui_messages`` 或推送到网页聊天区。
+
     Web 未运行时仍保存菜单状态，之后开启网页可恢复。重入安全由镜像计数保证。
     """
     @conversation_entry(guard=authorize_before_conversation)
     async def wrapped(update, context):
         from xgent_app.web_bridge import install_tg_to_web_mirror
+        from xgent_app.interaction import identity
+        from xgent_app.ui_history import telegram_shell_ui
         outbox = get_web_outbox() or _web_external_outbox
         real_bot = get_web_real_bot() or context.bot
         restore = install_tg_to_web_mirror(real_bot, outbox)
@@ -323,7 +332,7 @@ def mirror_to_web(handler):
                 return await handler(update, context)
             authorized = getattr(getattr(update, 'effective_user', None), 'id', None) == BotConfig.AUTHORIZED_USER_ID
             from xgent_app.telegram_presentation import telegram_label
-            with telegram_label('menu'):
+            with telegram_label('menu'), telegram_shell_ui(telegram_only and identity()[0] == 'telegram'):
                 async with ui_operation(capture_text=authorized):
                     return await handler(update, context)
         finally:

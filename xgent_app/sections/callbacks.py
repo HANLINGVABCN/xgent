@@ -1655,8 +1655,13 @@ async def handle_button_click(update: Update, context: ContextTypes.DEFAULT_TYPE
     if not await check_authorized_user_middleware(update, context):
         return
 
+    from xgent_app.interaction import identity
+    from xgent_app.ui_history import is_telegram_shell_callback, telegram_shell_ui
+    is_telegram = identity()[0] == 'telegram'
+
     if str(query.data or '').startswith('q:'):
-        return await handle_queue_callback(update, context, query.data)
+        with telegram_shell_ui(is_telegram):
+            return await handle_queue_callback(update, context, query.data)
 
     # 停止按钮必须绕过普通菜单/记忆流程，尽快唤醒正在等待的生成或工具任务。
     try:
@@ -1693,7 +1698,8 @@ async def handle_button_click(update: Update, context: ContextTypes.DEFAULT_TYPE
 
     if data.startswith('conv_') or data in {'cmd_new_chat', 'cmd_list_chats', 'cmd_rename_chat'}:
         await query.answer()
-        await handle_conversation_action(update, context, data)
+        with telegram_shell_ui(is_telegram):
+            await handle_conversation_action(update, context, data)
         return
 
     if data == 'cmd_compress':
@@ -1729,34 +1735,35 @@ async def handle_button_click(update: Update, context: ContextTypes.DEFAULT_TYPE
     # 全局模式下记录按钮点击
     await GlobalRecorder.record_button_click(data, update.effective_chat.id)
     
-    try:
-        for _handler in (
-            _handle_main_menu_callback,
-            _handle_credentials_and_search_callback,
-            _handle_memory_and_modes_callback,
-            _handle_web_chat_callback,
-            _handle_runtime_params_callback,
-            _handle_prompts_callback,
-            _handle_provider_callback,
-            _handle_chat_ops_callback,
-        ):
-            if await _handler(update, context, query, data) is not _CALLBACK_UNHANDLED:
-                break
-        else:
-            # 没有任何分支命中。最常见的原因是重启后旧按钮里的短 ID 已经从
-            # 内存映射表里消失（CallbackDataStore 是纯内存的）。以前这里
-            # 直接静默结束：转圈已经被 query.answer() 清掉了，用户看到的是
-            # 一个"点了但什么都没发生"的按钮。
-            logger.warning(f"未识别的 callback data: {data!r}")
-            await query.answer(
-                "这个按钮已失效（可能是重启前的旧消息）。请重新打开菜单。",
-                show_alert=True,
-            )
+    with telegram_shell_ui(is_telegram and is_telegram_shell_callback(data)):
+        try:
+            for _handler in (
+                _handle_main_menu_callback,
+                _handle_credentials_and_search_callback,
+                _handle_memory_and_modes_callback,
+                _handle_web_chat_callback,
+                _handle_runtime_params_callback,
+                _handle_prompts_callback,
+                _handle_provider_callback,
+                _handle_chat_ops_callback,
+            ):
+                if await _handler(update, context, query, data) is not _CALLBACK_UNHANDLED:
+                    break
+            else:
+                # 没有任何分支命中。最常见的原因是重启后旧按钮里的短 ID 已经从
+                # 内存映射表里消失（CallbackDataStore 是纯内存的）。以前这里
+                # 直接静默结束：转圈已经被 query.answer() 清掉了，用户看到的是
+                # 一个"点了但什么都没发生"的按钮。
+                logger.warning(f"未识别的 callback data: {data!r}")
+                await query.answer(
+                    "这个按钮已失效（可能是重启前的旧消息）。请重新打开菜单。",
+                    show_alert=True,
+                )
 
-    except UiHistoryError as e:
-        await query.answer(str(e), show_alert=True)
-    except Exception as e:
-        logger.error(redact_sensitive_text(f"Callback Error: {e}\n{traceback.format_exc()}"))
-        await query.message.reply_text("操作失败，请稍后重试。")
+        except UiHistoryError as e:
+            await query.answer(str(e), show_alert=True)
+        except Exception as e:
+            logger.error(redact_sensitive_text(f"Callback Error: {e}\n{traceback.format_exc()}"))
+            await query.message.reply_text("操作失败，请稍后重试。")
 
 # --- ☆ 文档消息处理 ☆ ---

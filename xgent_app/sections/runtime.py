@@ -236,8 +236,10 @@ def build_application() -> Any:
     job_queue.run_repeating(check_and_send_idle_message, interval=3600, first=60)
 
     # 注册命令。CommandHandler 必须放在兜底 MessageHandler 前面，否则命令会被普通消息处理器吃掉。
-    # mirror_to_web 让 TG 端命令/按钮的输出（菜单切换、按钮变化）同步到 web 端。
-    app.add_handler(CommandHandler("start", telegram_entry(mirror_to_web(cmd_start))))
+    # 实质会话/数据命令（压缩、导出、统计、清空、更新、重启）同步镜像到 web；
+    # Telegram 专属导航与设置面板（/start、/chats、/new、各类设置菜单）留在 Telegram 本端，不污染网页聊天记录。
+    _substantive_web_mirror_cmds = {"clear", "clear_memory", "compress", "export", "stats", "update", "restart"}
+    app.add_handler(CommandHandler("start", telegram_entry(mirror_to_web(cmd_start, telegram_only=True))))
     for cmd, handler in (
         ("chats", cmd_chats),
         ("queue", cmd_queue),
@@ -272,14 +274,17 @@ def build_application() -> Any:
         ("stats", cmd_token_stats),
         ("show_chat_info", cmd_show_info),
     ):
-        app.add_handler(CommandHandler(cmd, telegram_entry(mirror_to_web(handler))))
+        app.add_handler(CommandHandler(
+            cmd,
+            telegram_entry(mirror_to_web(handler, telegram_only=cmd not in _substantive_web_mirror_cmds)),
+        ))
 
     app.add_handler(CallbackQueryHandler(telegram_entry(mirror_to_web(handle_button_click))))
     from telegram.ext import InlineQueryHandler
     app.add_handler(InlineQueryHandler(handle_personal_inline_query))
     app.add_handler(MessageHandler(
         filters.Regex(r"^/(?:黑名单|blacklist)(?:@\w+)?(?:\s|$)"),
-        telegram_entry(mirror_to_web(cmd_blacklist_menu))
+        telegram_entry(mirror_to_web(cmd_blacklist_menu, telegram_only=True))
     ))
     app.add_handler(MessageHandler(filters.Document.ALL, telegram_entry(handle_document_message)))
     app.add_handler(MessageHandler(filters.PHOTO, telegram_entry(handle_photo_message)))
