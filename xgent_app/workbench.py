@@ -364,6 +364,8 @@ class Workbench:
         else:
             operations = {**{f'{kind}/{action}': self.document_action for kind in ('skills','memories') for action in ('create','update','rename','delete')}, **{f'conversations/{action}': self.conversation_action for action in ('create','create_child','switch','rename','archive','restore','reset_context','delete')},
                           'tasks/create': self.create_task, 'tasks/cancel': self.cancel_tasks,
+                          'tasks/pause': self.pause_task, 'tasks/resume': self.resume_task,
+                          'tasks/run-now': self.run_task_now,
                           'providers/save': self.save_provider, 'providers/delete': self.delete_provider,
                           'providers/fetch': self.fetch_models, 'providers/test': self.test_provider_model,
                           'providers/select': self.select_model,
@@ -771,6 +773,51 @@ class Workbench:
                 raise WorkbenchError('任务来源已不存在', 404)
         results = [await self.ns['SelfTriggerManager'].cancel(str(task_id)) for task_id in ids]
         return {'ok': True, 'messages': results}
+
+    async def _require_owned_task(self, task_id: str):
+        db = await self.db()
+        task = await db.get_trigger_task(task_id)
+        if task is None:
+            raise WorkbenchError('任务不存在', 404)
+        owner = await db.get_session(task['conversation_id'])
+        if owner is None or owner.get('deleting'):
+            raise WorkbenchError('任务来源已不存在', 404)
+        return task
+
+    async def pause_task(self, data):
+        task_id = str(data.get('id') or '').strip()
+        if not task_id:
+            raise WorkbenchError('缺少任务 ID')
+        await self._require_owned_task(task_id)
+        try:
+            msg = await self.ns['SelfTriggerManager'].pause(task_id)
+        except ValueError as exc:
+            raise WorkbenchError(str(exc), 409) from None
+        return {'ok': True, 'message': msg, 'task': await (await self.db()).get_trigger_task(task_id)}
+
+    async def resume_task(self, data):
+        task_id = str(data.get('id') or '').strip()
+        if not task_id:
+            raise WorkbenchError('缺少任务 ID')
+        await self._require_owned_task(task_id)
+        try:
+            msg = await self.ns['SelfTriggerManager'].resume(task_id)
+        except ValueError as exc:
+            raise WorkbenchError(str(exc), 409) from None
+        return {'ok': True, 'message': msg, 'task': await (await self.db()).get_trigger_task(task_id)}
+
+    async def run_task_now(self, data):
+        if data.get('confirm') is not True:
+            raise WorkbenchError('立即试跑任务需要确认')
+        task_id = str(data.get('id') or '').strip()
+        if not task_id:
+            raise WorkbenchError('缺少任务 ID')
+        await self._require_owned_task(task_id)
+        try:
+            msg = await self.ns['SelfTriggerManager'].run_now(task_id)
+        except ValueError as exc:
+            raise WorkbenchError(str(exc), 409) from None
+        return {'ok': True, 'message': msg}
 
     async def providers(self, data):
         db = await self.db(); db._providers_cache = None

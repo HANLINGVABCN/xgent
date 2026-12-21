@@ -2052,7 +2052,7 @@ class BotMemoryDB(ConversationStore):
         if active_only:
             cursor = await conn.execute('''
                 SELECT * FROM trigger_tasks
-                WHERE status NOT IN ('completed', 'cancelled', 'failed')
+                WHERE status NOT IN ('completed', 'cancelled', 'failed', 'paused')
                 ORDER BY created_at ASC
             ''')
         else:

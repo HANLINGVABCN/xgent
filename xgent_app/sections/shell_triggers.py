@@ -1874,6 +1874,68 @@ class SelfTriggerManager:
         return f"✅ 已取消触发任务: {task_id}"
 
     @classmethod
+    async def pause(cls, task_id: str) -> str:
+        """暂停一个活跃触发任务，保留规则以便后续恢复。"""
+        db = await BotMemoryDB.get_instance()
+        task = await db.get_trigger_task(task_id)
+        if task is None:
+            raise ValueError(f"未找到触发任务: {task_id}")
+        if task['status'] in {'completed', 'cancelled', 'failed'}:
+            raise ValueError("已结束的任务无法暂停")
+        if task['status'] == 'paused':
+            return f"⏸️ 触发任务已是暂停状态: {task_id}"
+        keep_next = task.get('next_run_at') if task.get('schedule_type') == 'once' else None
+        await db.update_trigger_task(task_id, status='paused', next_run_at=keep_next)
+        cls._remove_scheduler_job(task_id)
+        runtime_task = cls._runtime_tasks.get(task_id)
+        if runtime_task and not runtime_task.done():
+            runtime_task.cancel()
+        process = cls._processes.get(task_id)
+        if process is not None:
+            await terminate_async_process(process)
+        return f"⏸️ 已暂停触发任务: {task_id}"
+
+    @classmethod
+    async def resume(cls, task_id: str) -> str:
+        """恢复已暂停的触发任务并重新注册调度。"""
+        db = await BotMemoryDB.get_instance()
+        task = await db.get_trigger_task(task_id)
+        if task is None:
+            raise ValueError(f"未找到触发任务: {task_id}")
+        if task['status'] != 'paused':
+            raise ValueError("仅已暂停的任务可以恢复")
+        schedule_type = task.get('schedule_type')
+        if schedule_type == 'cron':
+            new_status = 'scheduled'
+            next_run_at: Optional[float] = cls._next_cron_timestamp(task)
+        elif schedule_type == 'once':
+            new_status = 'scheduled'
+            next_run_at = task.get('next_run_at') or time.time()
+        else:
+            new_status = 'pending'
+            next_run_at = None
+        await db.update_trigger_task(task_id, status=new_status, next_run_at=next_run_at, last_error=None)
+        updated = await db.get_trigger_task(task_id)
+        if updated and cls._scheduler is not None:
+            await cls._activate_task(updated, recovery=False)
+        return f"▶️ 已恢复触发任务: {task_id}"
+
+    @classmethod
+    async def run_now(cls, task_id: str) -> str:
+        """立即手动试跑一次任务，不影响原有周期或暂停状态。"""
+        db = await BotMemoryDB.get_instance()
+        task = await db.get_trigger_task(task_id)
+        if task is None:
+            raise ValueError(f"未找到触发任务: {task_id}")
+        if task['status'] == 'cancelled':
+            raise ValueError("已取消的任务不能试跑，可复制后新建")
+        existing = cls._runtime_tasks.get(task_id)
+        if existing and not existing.done():
+            raise ValueError("该任务当前正在运行中")
+        cls._launch_runtime(task_id, time.time(), 'manual_test')
+        return f"🚀 已触发立即试跑: {task_id}"
+
+    @classmethod
     async def cancel_all(cls) -> int:
         db = await BotMemoryDB.get_instance()
         tasks = await db.list_trigger_tasks(active_only=True)
@@ -2254,7 +2316,7 @@ class SelfTriggerManager:
 
     @classmethod
     async def _activate_task(cls, task: Dict[str, Any], recovery: bool):
-        if cls._stopping or task['status'] in {'completed', 'cancelled', 'failed'}:
+        if cls._stopping or task['status'] in {'completed', 'cancelled', 'failed', 'paused'}:
             return
         schedule_type = task['schedule_type']
         now = time.time()
@@ -2342,7 +2404,14 @@ class SelfTriggerManager:
         async with task_lock:
             db = await BotMemoryDB.get_instance()
             task = await db.get_trigger_task(task_id)
-            if task is None or task['status'] in {'completed', 'cancelled', 'failed'}:
+            if task is None:
+                return
+            prev_status = task['status']
+            prev_next_run_at = task.get('next_run_at')
+            if reason == 'manual_test':
+                if prev_status == 'cancelled':
+                    return
+            elif prev_status in {'completed', 'cancelled', 'failed', 'paused'}:
                 return
 
             run, created = await db.create_trigger_run(task_id, scheduled_at, reason)
@@ -2366,7 +2435,7 @@ class SelfTriggerManager:
                     error='Bot 正在关闭，后台进程已终止' if cls._stopping else '任务已取消',
                 )
                 latest = await db.get_trigger_task(task_id)
-                if latest and latest['status'] != 'cancelled':
+                if latest and latest['status'] not in {'cancelled', 'paused'}:
                     await db.update_trigger_task(task_id, status='recovering')
                 raise
             except Exception as exc:
@@ -2456,7 +2525,19 @@ class SelfTriggerManager:
             task_status = 'completed'
             next_run_at: Optional[float] = None
 
-            if latest['schedule_type'] == 'cron':
+            if (reason == 'manual_test' and prev_status == 'paused') or latest['status'] == 'paused':
+                task_status = 'paused'
+                next_run_at = prev_next_run_at if reason == 'manual_test' else latest.get('next_run_at')
+            elif (
+                reason == 'manual_test'
+                and prev_status == 'scheduled'
+                and latest['schedule_type'] == 'once'
+                and prev_next_run_at
+                and float(prev_next_run_at) > time.time()
+            ):
+                task_status = 'scheduled'
+                next_run_at = float(prev_next_run_at)
+            elif latest['schedule_type'] == 'cron':
                 task_status = 'scheduled'
                 next_run_at = cls._next_cron_timestamp(latest)
             elif latest['repeat'] and result['status'] == 'condition_matched' and not cls._stopping:

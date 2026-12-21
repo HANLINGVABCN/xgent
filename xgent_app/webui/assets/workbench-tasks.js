@@ -12,6 +12,7 @@ function taskStamp(value,zone){
 }
 function taskNext(t){
   if(!activeTask(t))return '已结束';
+  if(t.status==='paused')return '已暂停（保留计划）';
   if(t.status==='running')return '正在执行';
   if(t.status==='waiting_delivery')return '等待 Agent 接收结果';
   return t.next_run_at?taskStamp(t.next_run_at,t.timezone):'等待调度';
@@ -41,13 +42,31 @@ function cancelTasks(ids,after){
   confirmAction('取消任务',`将取消 ${ids.length} 个任务，停止后续调度并终止正在运行的命令。Telegram、网页和 CLI 共享的任务都会受影响；保留已有运行记录。`,
     ()=>wb('tasks/cancel',{data:{ids,confirm:true}}),null,after);
 }
+function runTaskNow(t,after){
+  confirmAction('立即试跑任务',`将使用服务器运行账号立即执行「${t.summary||t.id}」一次（不影响原有 Cron 周期或暂停状态）。\n命令：${t.command}`,
+    ()=>wb('tasks/run-now',{data:{id:t.id,confirm:true}}),null,after);
+}
+async function togglePauseTask(t,container,after){
+  try{
+    await wb(t.status==='paused'?'tasks/resume':'tasks/pause',{data:{id:t.id}});
+    if(after)await after();else await render();
+  }catch(e){showError(container,e);}
+}
+function localInputStamp(ts,zone){
+  if(!ts)return '';
+  try{
+    const parts=new Intl.DateTimeFormat('en-CA',{timeZone:zone||'Asia/Shanghai',year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hour12:false}).formatToParts(new Date(ts*1000));
+    const g=type=>parts.find(p=>p.type===type)?.value||'00';
+    return `${g('year')}-${g('month')}-${g('day')}T${g('hour')}:${g('minute')}`;
+  }catch{return '';}
+}
 async function taskPage(read){
   const status=filter('status')||'',q=filter('q')||'',kind=filter('trigger')||'',source=filter('source')||'';
   const data=await read('tasks'+query({status,q,kind,source_conversation_id:source,offset:filter('offset')||0}));
   const page=el('div',{class:'wb-task-page'},heading('任务中心','管理 Trigger 的计划、条件与执行结果；所有通道共享同一份任务。',
     [button('创建任务',()=>taskForm(data.timezone,data.sources),'primary')]));
   const counts=data.counts||{},stats=el('div',{class:'wb-task-stats'});
-  for(const [label,value] of [['待执行',(counts.scheduled||0)+(counts.pending||0)],['运行 / 待通知',(counts.running||0)+(counts.waiting_delivery||0)],['已完成',counts.completed||0],['失败',counts.failed||0]])
+  for(const [label,value] of [['待执行',(counts.scheduled||0)+(counts.pending||0)],['运行 / 待通知',(counts.running||0)+(counts.waiting_delivery||0)],['已暂停',counts.paused||0],['已完成',counts.completed||0],['失败',counts.failed||0]])
     stats.append(el('div',{},el('span',{},label),el('strong',{},fmt(value))));
   page.append(stats);
   const selected=new Set(),boxes=[];
@@ -57,7 +76,7 @@ async function taskPage(read){
   const updateSelection=()=>{cancel.disabled=!selected.size;all.checked=!!boxes.length&&selected.size===boxes.length;all.indeterminate=selected.size>0&&selected.size<boxes.length;selection.textContent=selected.size?`已选 ${selected.size} 项`:'仅可选择未结束的任务';};
   all.onchange=()=>{for(const [box,id] of boxes){box.checked=all.checked;all.checked?selected.add(id):selected.delete(id);}updateSelection();};
   const change=()=>{filter('offset',0);render();};
-  const statusSelect=selectFilter('status',[{value:'',label:'全部状态'},...['scheduled','pending','running','waiting_delivery','completed','failed','cancelled'].map(v=>({value:v,label:tag(v).textContent}))],'',change);
+  const statusSelect=selectFilter('status',[{value:'',label:'全部状态'},...['scheduled','pending','paused','running','waiting_delivery','completed','failed','cancelled'].map(v=>({value:v,label:tag(v).textContent}))],'',change);
   const kindSelect=selectFilter('trigger',[{value:'',label:'全部触发方式'},{value:'once',label:'单次执行'},{value:'cron',label:'Cron 定时'},{value:'condition',label:'条件触发'},{value:'immediate',label:'立即执行'}],'',change);
   const sourceSelect=selectFilter('source',[{value:'',label:'全部来源对话'},...(data.sources||[]).map(c=>({value:c.id,label:(c.name||'新对话')+' · '+c.id.slice(0,6)+(c.archived?'（已归档）':'')}))],'',change);
    sourceSelect.setAttribute('aria-label','任务来源对话');
@@ -77,7 +96,13 @@ async function taskPage(read){
       const rule=el('div',{},el('strong',{},triggerLabel(t)),el('small',{class:'wb-task-rule',title:t.schedule_expr||''},t.schedule_expr||(t.condition_expr?'命令启动后监控输出':'立即执行，无时间计划')),t.condition_expr?el('small',{class:'wb-task-rule',title:t.condition_expr},'条件：'+t.condition_expr):null,t.repeat?el('small',{},'命中后重复监控'):null);
       return [el('label',{class:'wb-task-select'},box),title,el('code',{class:'wb-task-command',title:t.command},t.command),rule,tag(t.status),el('div',{},taskTime(t),el('small',{},taskNext(t)),activeTask(t)?el('small',{},t.timezone):null),
         el('div',{},fmt(t.fire_count),t.failure_count?el('small',{class:'wb-danger-text'},`失败 ${fmt(t.failure_count)} 次`):null),
-        actions(button('详情',()=>taskDetail(t.id)),activeTask(t)?button('取消',()=>cancelTasks([t.id]),'danger'):null)];
+        actions(
+          button('详情',()=>taskDetail(t.id,data.timezone,data.sources)),
+          t.status!=='cancelled'&&t.status!=='running'?button('试跑',()=>runTaskNow(t)):null,
+          activeTask(t)?button(t.status==='paused'?'恢复':'暂停',()=>togglePauseTask(t,page)):null,
+          button('复制',()=>taskForm(data.timezone,data.sources,t)),
+          activeTask(t)?button('取消',()=>cancelTasks([t.id]),'danger'):null
+        )];
     }));
     list.classList.add('wb-task-table');
     for(const row of list.querySelectorAll('tbody tr'))[...row.children].forEach((cell,i)=>cell.dataset.label=labels[i]);
@@ -89,17 +114,24 @@ async function taskPage(read){
   page.append(el('div',{class:'wb-pagination'},el('span',{class:'wb-note'},data.total?`共 ${fmt(data.total)} 项 · 当前 ${offset+1}–${offset+data.items.length}`:'共 0 项'),actions(previous,next)));
   return page;
 }
-function taskForm(timezone,sources=[]) {
-  const zone=timezone||'Asia/Shanghai',drafts={};let currentMode;
+function taskForm(timezone,sources=[],template=null) {
+  const zone=template?.timezone||timezone||'Asia/Shanghai',drafts={};let currentMode;
   const target=window.XGentConversations?.current;
   const targetName=document.getElementById('wb-conversation-title')?.textContent||target;
   const available=sources.filter(item=>!item.archived&&!item.deleting);
-  const defaultTarget=available.find(item=>item.id===state.boot?.conversations?.current_chat_id)?.id||available[0]?.id||'';
+  const defaultTarget=available.find(item=>item.id===template?.conversation_id)?.id||available.find(item=>item.id===state.boot?.conversations?.current_chat_id)?.id||available[0]?.id||'';
+  const initialMode=template?(template.condition_expr?'when':template.schedule_type==='cron'?'cron':(template.schedule_type==='once'&&template.next_run_at)?'at':'after'):'after';
+  if(template){
+    drafts[initialMode]={
+      expression:initialMode==='when'?(template.condition_expr||''):initialMode==='cron'?(template.schedule_expr||''):initialMode==='at'?localInputStamp(template.next_run_at,zone):'30s',
+      repeat:!!template.repeat,
+    };
+  }
   const origin=target?el('p',{class:'wb-note'},'任务来源：'+targetName+' · '+target.slice(0,6)):
     select('任务来源对话','conversation_id',available.length?available.map(item=>({value:item.id,label:(item.name||'新对话')+' · '+item.id.slice(0,6)})):[{value:'',label:'还没有可用的已保存对话'}],defaultTarget);
-  const form=el('form',{},origin,!target?el('p',{class:'wb-note'},available.length?'选择接收任务结果的已保存对话。':'先发送一条消息保存对话，即可在这里为它创建任务。'):null,field('任务名称','task','','text','描述任务目的，便于查看执行记录'),
-    field('执行命令','command','','textarea','使用服务运行账号执行；不会提供沙箱隔离。'),
-    select('触发方式','mode',[{value:'after',label:'延时执行'},{value:'at',label:'指定时间'},{value:'cron',label:'Cron 定时'},{value:'when',label:'输出条件触发'}],'after'));
+  const form=el('form',{},origin,!target?el('p',{class:'wb-note'},available.length?'选择接收任务结果的已保存对话。':'先发送一条消息保存对话，即可在这里为它创建任务。'):null,field('任务名称','task',template?(template.summary||''):'','text','描述任务目的，便于查看执行记录'),
+    field('执行命令','command',template?(template.command||''):'','textarea','使用服务运行账号执行；不会提供沙箱隔离。'),
+    select('触发方式','mode',[{value:'after',label:'延时执行'},{value:'at',label:'指定时间'},{value:'cron',label:'Cron 定时'},{value:'when',label:'输出条件触发'}],initialMode));
   const schedule=el('div'),summary=el('div',{class:'wb-callout','aria-live':'polite'});
   const configuration={after:{label:'等待时间',value:'30s',hint:'支持 30s、5m、2h、1d 等格式。',presets:[['30 秒','30s'],['5 分钟','5m'],['1 小时','1h']]},
     at:{label:'执行时间',type:'datetime-local',hint:'按指定时区解释，不使用浏览器本地时区。'},
@@ -134,23 +166,31 @@ function taskForm(timezone,sources=[]) {
     await wb('tasks/create',{data:{conversation_id:target||d.conversation_id,request_id:id,task:d.task,command:d.command,timezone:d.timezone,
       [d.mode]:expression,...(d.mode==='when'?{repeat:!!d.repeat}:{})}});
     state.dirty=false;closeDialog();for(const key of ['status','q','trigger','source'])filter(key,'');filter('offset',0);await render();
-  });};dialog('创建后台任务',form);
+  });};dialog(template?'复制重建后台任务':'创建后台任务',form);
 }
 
-async function taskDetail(id){
+async function taskDetail(id,timezone=null,sources=[]){
   const box=el('div',{},message('读取任务详情…','loading'));detail('任务详情',box);
   const signal=state.detailRequest.signal;
   try{
     const data=await wb('tasks'+query({id}),{signal}),t=data.task;
+    const reloadDetail=async()=>{await render();if(!signal.aborted)await taskDetail(id,timezone||t.timezone,sources);};
     const showRun=r=>card(taskStamp(r.started_at||r.created_at,t.timezone),sourceLink(r.source),tag(r.status),taskTime({...r,timezone:t.timezone}),el('p',{class:'wb-note'},'退出码 '+(r.exit_code??'—')),
-      r.error?message(r.error):null,r.output_path?button('查看完整输出',()=>outputViewer(r.output_path,'任务输出',()=>taskDetail(id))):el('pre',{class:'wb-pre'},r.output||'暂无输出'));
-    box.replaceChildren(el('h2',{class:'wb-detail-filename'},t.summary||id),el('div',{class:'wb-task-source'},'对话来源：',sourceLink(t.source)),taskTime(t),actions(tag(t.status),button('刷新状态',()=>taskDetail(id))),
+      r.error?message(r.error):null,r.output_path?button('查看完整输出',()=>outputViewer(r.output_path,'任务输出',()=>taskDetail(id,timezone,sources))):el('pre',{class:'wb-pre'},r.output||'暂无输出'));
+    box.replaceChildren(el('h2',{class:'wb-detail-filename'},t.summary||id),el('div',{class:'wb-task-source'},'对话来源：',sourceLink(t.source)),taskTime(t),
+      actions(
+        tag(t.status),
+        button('刷新状态',()=>taskDetail(id,timezone,sources)),
+        t.status!=='cancelled'&&t.status!=='running'?button('立即试跑',()=>runTaskNow(t,reloadDetail)):null,
+        activeTask(t)?button(t.status==='paused'?'恢复任务':'暂停任务',()=>togglePauseTask(t,box,reloadDetail)):null,
+        button('复制重建',()=>taskForm(timezone||t.timezone,sources,t))
+      ),
       el('dl',{},[['任务 ID',t.id],['来源对话',sourceLink(t.source)],['触发方式',triggerLabel(t)],['计划',t.schedule_expr],['输出条件',t.condition_expr],['重复监控',t.repeat?'是':'否'],['时区',t.timezone],
         ['下次执行',taskNext(t)],['创建时间',taskStamp(t.created_at,t.timezone)],['执行 / 失败',`${fmt(t.fire_count)} / ${fmt(t.failure_count||0)}`]]
         .filter(([k,v])=>v!=null&&v!=='').map(([k,v])=>el('div',{class:'wb-detail-row'},el('dt',{},k),el('dd',{},v)))),
       el('h3',{class:'wb-section-title'},'执行命令'),el('pre',{class:'wb-pre wb-output-text'},t.command),button('复制命令',errorOr(box,async()=>{await copyText(t.command);inlineState(box,'命令已复制');})));
     if(t.last_error)box.append(message(t.last_error));
-    if(activeTask(t))box.append(button('取消任务',()=>cancelTasks([id],async()=>{await render();if(!signal.aborted)await taskDetail(id);}),'danger'));
+    if(activeTask(t))box.append(button('取消任务',()=>cancelTasks([id],reloadDetail),'danger'));
     const runs=el('div',{class:'wb-run-list'});
     box.append(el('h3',{class:'wb-section-title'},'运行记录'),runs);
     for(const r of data.runs)runs.append(showRun(r));

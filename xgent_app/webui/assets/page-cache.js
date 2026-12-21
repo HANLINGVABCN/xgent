@@ -39,10 +39,10 @@ export function affectedPages(path,key) {
   if(Array.isArray(key))return [...new Set(key.flatMap(item=>affectedPages(path,item)))];
   if(path==='/api/config')path='/api/workbench/settings';
   if(path.startsWith('/api/workbench/providers/')) {
-    return /\/(fetch|export)$/.test(path)?[]:['models','settings','usage'];
+    return /\/(fetch|test|export)$/.test(path)?[]:['models','settings','usage'];
   }
   if(path.startsWith('/api/workbench/mcp/')) {
-    return /\/(test|export)$/.test(path)?[]:['models','settings'];
+    return /\/(test|call|export)$/.test(path)?[]:['models','settings'];
   }
   if(path.startsWith('/api/workbench/prompts/'))return ['models'];
   if(path==='/api/workbench/tools/search-key')return ['models'];
