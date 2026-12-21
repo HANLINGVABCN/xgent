@@ -229,14 +229,14 @@ export function createChatRich(ctx) {
     const dlLink = wrap.querySelector('.vp-download');
     if (!dlLink) return;
     const sourceMode = wrap.dataset.mermaidView === 'code';
-    const expanded = wrap.classList.contains('visual-page-expanded');
-    const content = sourceMode ? String(wrap._codeText || '') : String(wrap._mermaidSvg || '');
-    const mime = sourceMode ? 'text/plain;charset=utf-8' : 'image/svg+xml;charset=utf-8';
-    const filename = sourceMode ? 'diagram.mmd' : 'diagram.svg';
+    const ready = wrap.dataset.mermaidReady === '1';
+    const content = (sourceMode || !ready) ? String(wrap._codeText || '') : String(wrap._mermaidSvg || '');
+    const mime = (sourceMode || !ready) ? 'text/plain;charset=utf-8' : 'image/svg+xml;charset=utf-8';
+    const filename = (sourceMode || !ready) ? 'diagram.mmd' : 'diagram.svg';
     const key = filename + ':' + content.length + ':' + (content.slice(0, 32));
     dlLink.download = filename;
-    dlLink.title = sourceMode ? '下载 Mermaid 源码' : '下载 SVG 图像';
-    dlLink.hidden = !(sourceMode || (expanded && wrap.dataset.mermaidReady === '1'));
+    dlLink.title = (sourceMode || !ready) ? '下载 Mermaid 源码' : '下载 SVG 图像';
+    dlLink.hidden = !content;
     if (wrap._dlKey !== key) {
       if (wrap._dlUrl) { URL.revokeObjectURL(wrap._dlUrl); wrap._dlUrl = null; }
       wrap._dlKey = key;
@@ -304,8 +304,8 @@ export function createChatRich(ctx) {
       wrap.style.width = '';
       effectiveWidth = wrap.clientWidth || innerWidth;
     }
-    const compactThreshold = expanded ? 580 : (sourceMode ? 460 : 350);
-    wrap.classList.toggle('visual-page-compact-bar', effectiveWidth < compactThreshold);
+    const compactThreshold = expanded ? 580 : 0;
+    wrap.classList.toggle('visual-page-compact-bar', expanded && effectiveWidth < compactThreshold);
   }
 
   function applyManualWidth(wrap, widthPx) {
@@ -572,16 +572,13 @@ export function createChatRich(ctx) {
     const header = document.createElement('header');
     const identity = document.createElement('span');
     identity.className = 'visual-page-identity';
-    const kindBadge = document.createElement('span');
-    kindBadge.className = 'visual-page-kind';
-    kindBadge.textContent = 'Mermaid';
     const title = document.createElement('strong');
     title.textContent = titleText;
     const phase = document.createElement('span');
     phase.className = 'visual-page-phase';
     phase.setAttribute('role', 'status');
     phase.textContent = '渲染中…';
-    identity.append(kindBadge, title, phase);
+    identity.append(title, phase);
 
     const controls = document.createElement('div');
     controls.className = 'visual-page-actions';
@@ -617,20 +614,19 @@ export function createChatRich(ctx) {
     wrapBtn.setAttribute('aria-label', '自动换行');
     wrapBtn.hidden = true;
 
-    const dlLink = document.createElement('a');
-    dlLink.className = 'vp-btn vp-download';
-    dlLink.innerHTML = DOWNLOAD_ICON + '<span>下载</span>';
-    dlLink.title = '下载';
-    dlLink.setAttribute('aria-label', '下载');
-    dlLink.download = 'diagram.mmd';
-    dlLink.hidden = true;
-
     const copyBtn = document.createElement('button');
     copyBtn.type = 'button';
     copyBtn.className = 'code-btn vp-btn vp-copy btn-copy';
     copyBtn.innerHTML = COPY_ICON + '<span>复制</span>';
     copyBtn.title = '复制源码';
     copyBtn.setAttribute('aria-label', '复制');
+
+    const dlLink = document.createElement('a');
+    dlLink.className = 'vp-btn vp-download';
+    dlLink.innerHTML = DOWNLOAD_ICON + '<span>下载</span>';
+    dlLink.title = '下载';
+    dlLink.setAttribute('aria-label', '下载');
+    dlLink.download = 'diagram.svg';
 
     const modeBtn = document.createElement('button');
     modeBtn.type = 'button';
@@ -658,7 +654,7 @@ export function createChatRich(ctx) {
     expandBtn.setAttribute('aria-expanded', 'false');
     expandBtn.hidden = true;
 
-    controls.append(zoomGroup, wrapBtn, dlLink, copyBtn, modeBtn, resetBtn, expandBtn);
+    controls.append(zoomGroup, wrapBtn, copyBtn, dlLink, modeBtn, resetBtn, expandBtn);
     header.append(identity, controls);
 
     const viewport = document.createElement('div');

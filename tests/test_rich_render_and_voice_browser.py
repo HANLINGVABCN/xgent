@@ -193,21 +193,20 @@ def test_katex_mermaid_and_voice_input_in_chromium(full_output_server):
         assert katex_info["userKatex"] == 0
         assert "$x^2$" in katex_info["userText"]
 
-        # Verify Mermaid lazy-loaded inside the exact unified .visual-page shell shared with HTML/SVG.
+        # Verify Mermaid lazy-loaded inside Scheme 1 unified shell: no badge, no inner code-header, download visible outside.
         page.wait_for_function('typeof window.mermaid === "object"')
         first_wrap = page.locator("#rich-test-ai .visual-page.mermaid-wrap").nth(0)
         second_wrap = page.locator("#rich-test-ai .visual-page.mermaid-wrap").nth(1)
         first_wrap.locator(".mermaid-stage svg").wait_for(state="visible", timeout=15000)
         assert first_wrap.locator(":scope > .code-header").count() == 0
-        assert first_wrap.locator(":scope > header .visual-page-kind").inner_text() == "Mermaid"
+        assert first_wrap.locator(".visual-page-kind").count() == 0
         assert first_wrap.locator(":scope > header strong").inner_text() == "流程图"
-        assert first_wrap.locator(".btn-mermaid-mode").inner_text().strip() == "源码"
-        assert first_wrap.locator(".btn-copy").is_visible()
-        assert first_wrap.locator(".btn-copy").inner_text().strip() == "复制"
-        assert first_wrap.locator(".btn-mermaid-zoom").is_visible()
-        assert first_wrap.locator(".btn-mermaid-zoom").inner_text().strip() == "展开"
+        assert first_wrap.get_by_role("button", name="源码", exact=True).is_visible()
+        assert first_wrap.get_by_role("button", name="复制", exact=True).is_visible()
+        assert first_wrap.get_by_role("link", name="下载", exact=True).is_visible()
+        assert first_wrap.locator(".vp-download").get_attribute("download") == "diagram.svg"
+        assert first_wrap.get_by_role("button", name="展开页面", exact=True).is_visible()
         assert first_wrap.locator(".btn-wrap").is_hidden()
-        assert first_wrap.locator(".vp-download").is_hidden()
         svg_box = first_wrap.locator(".mermaid-stage svg").bounding_box()
         assert svg_box and svg_box["width"] > 20 and svg_box["height"] > 20
         assert first_wrap.locator("pre.visual-page-source").is_hidden()
@@ -226,29 +225,31 @@ def test_katex_mermaid_and_voice_input_in_chromium(full_output_server):
         assert first_wrap.locator(".btn-mermaid-reset").is_hidden()
         assert abs(first_wrap.bounding_box()["width"] - initial_width) < 3
 
-        # Toggle diagram <-> highlighted source code cleanly (with wrap & download link).
-        first_wrap.locator(".btn-mermaid-mode").click()
+        # Toggle diagram <-> highlighted source code cleanly (with wrap & .mmd download link).
+        first_wrap.get_by_role("button", name="源码", exact=True).click()
         assert first_wrap.locator(".btn-mermaid-mode").get_attribute("aria-pressed") == "true"
-        assert first_wrap.locator(".btn-mermaid-mode").inner_text().strip() == "预览"
+        assert first_wrap.get_by_role("button", name="预览", exact=True).is_visible()
         assert first_wrap.locator("pre.visual-page-source").is_visible()
         assert first_wrap.locator("pre.visual-page-source .vp-hl-kwd").count() >= 1
         assert first_wrap.locator("pre.visual-page-source .vp-hl-op").count() >= 1
         assert first_wrap.locator(".btn-copy").is_visible()
         assert first_wrap.locator(".btn-wrap").is_visible()
         assert first_wrap.locator(".vp-download").is_visible()
+        assert first_wrap.locator(".vp-download").get_attribute("download") == "diagram.mmd"
         assert first_wrap.locator(".mermaid-stage").is_hidden()
         first_wrap.locator(".btn-wrap").click()
         assert first_wrap.locator("pre.visual-page-source.wrapped").count() == 1
-        first_wrap.locator(".btn-mermaid-mode").click()
+        first_wrap.get_by_role("button", name="预览", exact=True).click()
         assert first_wrap.locator(".btn-mermaid-mode").get_attribute("aria-pressed") == "false"
-        assert first_wrap.locator(".btn-mermaid-mode").inner_text().strip() == "源码"
         assert first_wrap.locator(".mermaid-stage").is_visible()
         assert first_wrap.locator("pre.visual-page-source").is_hidden()
         assert first_wrap.locator(".btn-copy").is_visible()
+        assert first_wrap.locator(".vp-download").is_visible()
+        assert first_wrap.locator(".vp-download").get_attribute("download") == "diagram.svg"
         assert first_wrap.locator(".btn-wrap").is_hidden()
 
-        # Expand in-place with the exact same .visual-page-expanded fullscreen shell + zoom controls & Esc close.
-        first_wrap.locator(".btn-mermaid-zoom").click()
+        # Expand in-place with full labeled toolbar + zoom controls & Esc close.
+        first_wrap.get_by_role("button", name="展开页面", exact=True).click()
         assert first_wrap.evaluate("el => el.classList.contains('visual-page-expanded')") is True
         assert first_wrap.locator(".visual-zoom-group").is_visible()
         assert first_wrap.locator(".vp-download").is_visible()
@@ -342,12 +343,14 @@ def test_svg_card_shares_unified_shell_source_highlight_wrap_and_expanded_zoom(f
         card = page.locator('[data-visual-index="0"] .visual-page')
         page.wait_for_function('document.querySelector(\'[data-visual-index="0"] .visual-page\')?.getAttribute("aria-busy")==="false"')
 
-        # Unified header chrome matches Mermaid cards 1:1 (badge, title, Copy/Source/Expand).
-        assert card.locator(".visual-page-kind").inner_text() == "SVG"
+        # Scheme 1 header: single clean title (no system badge), Copy / Download / Source / Expand right outside.
+        assert card.locator(".visual-page-kind").count() == 0
         assert card.locator(":scope > header strong").inner_text() == "系统架构徽标"
-        assert card.locator(".vp-copy").is_visible()
-        assert card.locator(".vp-source").is_visible()
-        assert card.locator(".vp-expand").is_visible()
+        assert card.get_by_role("button", name="复制", exact=True).is_visible()
+        assert card.get_by_role("link", name="下载", exact=True).is_visible()
+        assert card.locator(".vp-download").get_attribute("download") == "page.svg"
+        assert card.get_by_role("button", name="源码", exact=True).is_visible()
+        assert card.get_by_role("button", name="展开页面", exact=True).is_visible()
         assert card.locator(".vp-wrap").is_hidden()
 
         # Source mode highlights SVG markup while keeping exact textContent + word-wrap toggle.

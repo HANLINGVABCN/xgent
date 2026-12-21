@@ -202,21 +202,20 @@ export function syncVisualPage(entry,descriptor,recordId,mount=entry.body){
   const bar=document.createElement('header'),title=document.createElement('strong'),controls=document.createElement('div');
   controls.className='visual-page-actions';
   const identity=document.createElement('span');identity.className='visual-page-identity';
-  const kindBadge=document.createElement('span');kindBadge.className='visual-page-kind';kindBadge.hidden=true;
-  identity.append(kindBadge,title);bar.append(identity,controls);
+  identity.append(title);bar.append(identity,controls);
   const zoomGroup=document.createElement('span');zoomGroup.className='visual-zoom-group';zoomGroup.hidden=true;
   const zoomOut=document.createElement('button');zoomOut.type='button';zoomOut.className='vp-btn vp-zoom-btn';zoomOut.textContent='−';zoomOut.title='缩小';zoomOut.setAttribute('aria-label','缩小');
   const zoomReset=document.createElement('button');zoomReset.type='button';zoomReset.className='vp-btn vp-zoom-reset';zoomReset.textContent='100%';zoomReset.title='重置缩放';zoomReset.setAttribute('aria-label','重置缩放');
   const zoomIn=document.createElement('button');zoomIn.type='button';zoomIn.className='vp-btn vp-zoom-btn';zoomIn.textContent='+';zoomIn.title='放大';zoomIn.setAttribute('aria-label','放大');
   zoomGroup.append(zoomOut,zoomReset,zoomIn);
   const wrapBtn=document.createElement('button');wrapBtn.type='button';wrapBtn.className='vp-btn vp-wrap';wrapBtn.innerHTML=wrapIcon+'<span>换行</span>';wrapBtn.title='切换自动换行';wrapBtn.setAttribute('aria-label','自动换行');wrapBtn.hidden=true;
-  const download=document.createElement('a');download.className='vp-btn vp-download';download.innerHTML=downloadIcon+'<span>下载</span>';download.title='下载源码';download.setAttribute('aria-label','下载');download.download='';download.hidden=true;
   const copy=document.createElement('button');copy.type='button';copy.className='vp-btn vp-copy';copy.innerHTML=copyIcon+'<span>复制</span>';copy.title='复制源码';copy.setAttribute('aria-label','复制');
+  const download=document.createElement('a');download.className='vp-btn vp-download';download.innerHTML=downloadIcon+'<span>下载</span>';download.title='下载';download.setAttribute('aria-label','下载');download.download='';
   const sourceToggle=document.createElement('button');sourceToggle.type='button';sourceToggle.className='vp-btn vp-source';sourceToggle.innerHTML=codeIcon+'<span>源码</span>';sourceToggle.title='源码';sourceToggle.setAttribute('aria-label','源码');sourceToggle.setAttribute('aria-pressed','false');
   const resetSize=document.createElement('button');resetSize.type='button';resetSize.className='vp-btn visual-page-icon vp-reset';resetSize.innerHTML=resetIcon;resetSize.title='恢复自动大小';resetSize.setAttribute('aria-label','恢复自动大小');resetSize.hidden=true;
-  const retry=document.createElement('button');retry.type='button';retry.className='vp-btn';retry.textContent='重新加载';retry.hidden=true;
+  const retry=document.createElement('button');retry.type='button';retry.className='vp-btn vp-retry';retry.textContent='重新加载';retry.hidden=true;
   const expand=document.createElement('button');expand.type='button';expand.className='vp-btn vp-expand';expand.innerHTML=expandIcon+'<span>展开</span>';expand.title='展开页面';expand.setAttribute('aria-label','展开页面');expand.setAttribute('aria-expanded','false');
-  controls.append(zoomGroup,wrapBtn,download,copy,sourceToggle,retry,resetSize,expand);
+  controls.append(zoomGroup,wrapBtn,copy,download,sourceToggle,retry,resetSize,expand);
   const status=document.createElement('span');status.className='visual-page-phase';identity.append(status);
   const viewport=pending?.querySelector('.visual-page-viewport')||document.createElement('div');viewport.className='visual-page-viewport';
   viewport.style.height='160px';
@@ -333,15 +332,15 @@ export function syncVisualPage(entry,descriptor,recordId,mount=entry.body){
     resetSize.hidden=!manualSize||expanded||sourceMode;resize.hidden=sourceMode||expanded;
     let effectiveCardWidth=availableWidth;
     if(!expanded){
-      const toolbarMinimum=140+(manualSize?31:0)+(retry.hidden?0:75);
-      const cardWidth=sourceMode?Math.min(availableWidth,680):Math.min(availableWidth-sideSpace,Math.max(toolbarMinimum,displayWidth+2));
+      const toolbarMinimum=164+(manualSize?28:0)+(retry.hidden?0:75);
+      const cardWidth=sourceMode?Math.min(availableWidth,680):Math.min(availableWidth-sideSpace,Math.max(toolbarMinimum,displayWidth));
       effectiveCardWidth=cardWidth;
       card.style.width=cardWidth+'px';
-      viewport.style.width=(sourceMode?cardWidth-2:displayWidth)+'px';
+      viewport.style.width=(sourceMode?cardWidth:displayWidth)+'px';
       viewport.style.height=(sourceMode?Math.min(maxHeight,Math.max(240,displayHeight)):displayHeight)+'px';
     }else{card.style.width='';viewport.style.width='100%';viewport.style.height='';effectiveCardWidth=card.clientWidth||innerWidth;}
-    const compactThreshold=expanded?(isZoomableSvg()?580:430):(sourceMode?460:350);
-    card.classList.toggle('visual-page-compact-bar',effectiveCardWidth<compactThreshold);
+    const compactThreshold=expanded?(isZoomableSvg()?580:460):0;
+    card.classList.toggle('visual-page-compact-bar',expanded&&effectiveCardWidth<compactThreshold);
     const key=[layoutWidth,layoutHeight,scale,!!graphic,graphic?.embedded,compactPage].join(':');
     for(const child of viewport.querySelectorAll('iframe')){
       child.style.width=layoutWidth+'px';child.style.height=layoutHeight+'px';child.style.setProperty('--visual-scale',String(scale));
@@ -408,7 +407,7 @@ export function syncVisualPage(entry,descriptor,recordId,mount=entry.body){
   function scheduleSource(){if(sourceMode&&!sourcePaint)sourcePaint=requestAnimationFrame(paintSource);}
   function syncActionButtons(){
     wrapBtn.hidden=!sourceMode;
-    download.hidden=!(sourceMode||expanded);
+    download.hidden=!(current?.source_url||(complete&&source));
     sourceToggle.innerHTML=sourceMode?(previewIcon+'<span>预览</span>'):(codeIcon+'<span>源码</span>');
     sourceToggle.title=sourceMode?'返回预览':'查看源码';
     sourceToggle.setAttribute('aria-label',sourceMode?'预览':'源码');
@@ -445,6 +444,7 @@ export function syncVisualPage(entry,descriptor,recordId,mount=entry.body){
     else if(complete&&source){blobUrl=URL.createObjectURL(new Blob([source],{type:current.format==='svg'?'image/svg+xml':'text/html'}));download.href=blobUrl;}
     else download.removeAttribute('href');
     download.download='page.'+(current.format||'html');
+    download.hidden=!(current.source_url||(complete&&source));
   }
   function flushDraft(){
     timer=null;if(destroyed||complete||sourceMode||!draftReady||draftInFlight||sentDraft===source)return;
@@ -496,8 +496,6 @@ export function syncVisualPage(entry,descriptor,recordId,mount=entry.body){
     get frame(){return frame;},
     update(page,id){
       current=page;if(id!=null)owner=id;syncSizeKey();title.textContent=page.title||'渲染页面';card.setAttribute('aria-label',title.textContent);
-      const fmt=String(page.format||'').toLowerCase();
-      kindBadge.textContent=fmt==='svg'?'SVG':'HTML';kindBadge.hidden=false;
       if(typeof page.source==='string'){controller?.abort();revision++;accept(page);}
       else if(source===null)load();else updateDownload();
       syncActionButtons();
