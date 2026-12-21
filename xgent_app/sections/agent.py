@@ -1288,7 +1288,7 @@ class AgentExecutor:
         from xgent_app.file_scan import run as scan_files
         try:
             scanned = await scan_files({**opts, 'kind': 'grep', 'path': search_path},
-                                       get_or_create_stop_event(), cls.TIMEOUT)
+                                       get_or_create_stop_event(), cls.get_timeout())
         except ValueError as exc:
             return {'success': False, 'error': str(exc), 'output': str(exc)}
         results = scanned['results']
@@ -1415,7 +1415,7 @@ class AgentExecutor:
             return await cls.read_path_for_model(path_part, api_format=api_format)
         from xgent_app.file_scan import run as scan_files
         scanned = await scan_files({'kind': 'read', 'path': target_path, 'range': range_part},
-                                   get_or_create_stop_event(), cls.TIMEOUT)
+                                   get_or_create_stop_event(), cls.get_timeout())
         total_lines, start, end = scanned['total'], scanned['start'], scanned['end']
         sliced = scanned['lines']
         # 行号格式：6位右对齐 + tab + 内容（cat -n 风格，和 grep 输出对齐）

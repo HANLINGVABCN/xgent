@@ -847,7 +847,8 @@ def _web_submit_upload(filename: str, content: bytes, caption: str, outbox: Any,
     return receipt
 
 
-_web_file_receipts = {}
+_web_file_receipts = OrderedDict()
+_MAX_WEB_FILE_RECEIPTS = 256
 _web_file_receipts_lock = threading.RLock()
 
 
@@ -1056,6 +1057,7 @@ def _web_submit_file_batch(data, mode, outbox, *, conversation_id=None, new_conv
     with _web_file_receipts_lock:
         existing = _web_file_receipts.get(cache_key)
         if existing:
+            _web_file_receipts.move_to_end(cache_key)
             data['_temporary'].cleanup()
             if existing[0] != signature:
                 failed = Future()
@@ -1068,11 +1070,17 @@ def _web_submit_file_batch(data, mode, outbox, *, conversation_id=None, new_conv
             return existing[1]
         receipt = Future()
         _web_file_receipts[cache_key] = (signature, receipt)
+        while len(_web_file_receipts) > _MAX_WEB_FILE_RECEIPTS:
+            evict_key = next((k for k, (_, fut) in _web_file_receipts.items() if fut.done()), None)
+            if evict_key is None:
+                break
+            _web_file_receipts.pop(evict_key, None)
     loop = _web_chat_server.config.loop if _web_chat_server else None
     if loop is None:
         data['_temporary'].cleanup()
         receipt.set_result({'ok': False, 'error': '服务未就绪'})
-        _web_file_receipts.pop(cache_key, None)
+        with _web_file_receipts_lock:
+            _web_file_receipts.pop(cache_key, None)
         return receipt
     async def receive():
         try:
@@ -1090,7 +1098,8 @@ def _web_submit_file_batch(data, mode, outbox, *, conversation_id=None, new_conv
             if not receipt.done():
                 receipt.set_result({'ok': False, 'error': '当前会话未接收文件，请稍后重试'})
             if not receipt.result().get('ok'):
-                _web_file_receipts.pop(cache_key, None)
+                with _web_file_receipts_lock:
+                    _web_file_receipts.pop(cache_key, None)
     asyncio.run_coroutine_threadsafe(receive(), loop)
     return receipt
 

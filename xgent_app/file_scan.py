@@ -116,8 +116,12 @@ async def run(request, stop_event=None, timeout=900):
                                     return_when=asyncio.FIRST_COMPLETED)
         if communicate not in done:
             raise ValueError('读取已停止。' if stopped in done else '读取超时，请缩小范围。')
-        output, _ = communicate.result()
-        result = json.loads(output)
+        output, err = communicate.result()
+        try:
+            result = json.loads(output)
+        except (ValueError, TypeError) as exc:
+            detail = err.decode('utf-8', errors='replace').strip()[:200] if err else f'exit={process.returncode}'
+            raise ValueError(f'读取子进程异常退出：{detail}') from exc
         if result.get('error'):
             raise ValueError(result['error'])
         return result

@@ -16,6 +16,7 @@ class CallbackDataStore:
         if short_id in cls._store and cls._store[short_id] != data:
             short_id = f"cb_{hashlib.md5(data.encode()).hexdigest()[:12]}"
         cls._store[short_id] = data
+        cls._store.move_to_end(short_id)
         # LRU 清理
         while len(cls._store) > cls.MAX_SIZE:
             cls._store.popitem(last=False)
@@ -26,6 +27,8 @@ class CallbackDataStore:
         """获取原始数据"""
         value = short_id
         for _ in range(8):
+            if value in cls._store:
+                cls._store.move_to_end(value)
             resolved = decode_conversation_callback(cls._store.get(value, value))
             if resolved == value:
                 return resolved

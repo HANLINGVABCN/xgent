@@ -11,9 +11,9 @@ function escapeHtml(s) {
 
 // 高亮词法片段。用正则字面量 + .source 拼装，避免 new RegExp 里的双重转义。
 var HL_STR_RE = /"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|`(?:[^`\\]|\\.)*`/;
-var HL_KWD_RE = /\b(?:def|class|return|import|from|if|elif|else|for|while|try|except|finally|async|await|with|as|lambda|yield|function|const|let|var|switch|case|break|continue|default|new|throw|typeof|instanceof|interface|type|enum|public|private|static|void|int|string|bool|SELECT|FROM|WHERE|INSERT|UPDATE|DELETE|JOIN|GROUP|ORDER|BY|LIMIT|CREATE|TABLE)\b/;
+var HL_KWD_RE = /\b(?:def|class|return|import|from|if|elif|else|for|while|try|except|finally|async|await|with|as|lambda|yield|pass|raise|assert|function|const|let|var|export|switch|case|break|continue|default|new|throw|typeof|instanceof|interface|type|enum|public|private|protected|static|readonly|final|override|void|int|string|bool|true|false|null|undefined|True|False|None|func|package|defer|go|chan|struct|impl|fn|mut|pub|match|SELECT|FROM|WHERE|INSERT|UPDATE|DELETE|JOIN|GROUP|ORDER|BY|LIMIT|CREATE|TABLE)\b/;
 var HL_NUM_RE = /\b\d+(?:\.\d+)?\b/;
-var HL_HASH_LANGS = /^(?:py|python|bash|sh|shell|zsh|yaml|yml|rb|ruby|toml|ini|conf|dockerfile|makefile)$/;
+var HL_HASH_LANGS = /^(?:py|python|bash|sh|shell|zsh|fish|yaml|yml|rb|ruby|toml|ini|conf|dockerfile|makefile|powershell|ps1|perl|nix)$/;
 
 function hlRegex(commentRe) {
   return new RegExp(

@@ -902,9 +902,15 @@ import {createChatBranching} from './chat-branching.js';
       btnQt.innerHTML = svgIcon("quote");
       btnQt.addEventListener("click", function (e) {
         e.stopPropagation();
-        var snippet = body.innerText.split("\n").slice(0, 3).join("\n");
-        input.value = "> " + snippet + "\n\n" + input.value;
+        var lines = body.innerText.split("\n").map(function (line) { return line.trimEnd(); });
+        while (lines.length && !lines[0].trim()) lines.shift();
+        var quoted = lines.slice(0, 3).map(function (line) { return "> " + line; }).join("\n");
+        if (!quoted) return;
+        var prefix = quoted + "\n\n";
+        input.value = prefix + input.value;
+        updateInputHeight(true);
         input.focus();
+        input.setSelectionRange(prefix.length, prefix.length);
         syncSendState();
       });
 
@@ -1842,7 +1848,15 @@ import {createChatBranching} from './chat-branching.js';
   }
 
   window.addEventListener("offline", function () { if (liveStarted) disconnectStream(); });
-  window.addEventListener("online", function () { if (liveStarted) connectStream(); });
+  window.addEventListener("online", function () {
+    if (liveStarted && !loggedOut) { reconnectDelay = 1000; connectStream(); }
+  });
+  document.addEventListener("visibilitychange", function () {
+    if (!document.hidden && liveStarted && !loggedOut && navigator.onLine !== false && (reconnectTimer || currentConnState === "disconnected")) {
+      reconnectDelay = 1000;
+      connectStream();
+    }
+  });
 
   var historyCursor = null;
   var historyLoading = false;
