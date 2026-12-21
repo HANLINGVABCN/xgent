@@ -36,13 +36,36 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import uvicorn
 from starlette.applications import Starlette
-from starlette.requests import Request
 from starlette.responses import Response, StreamingResponse
-from starlette.routing import Route, WebSocketRoute
-from starlette.websockets import WebSocket, WebSocketDisconnect
 
 from xgent_app import web_auth
 from xgent_app import web_terminal
+from xgent_app.web_assets import (
+    ALLOWED_WORKBENCH_ASSETS,
+    COMPRESSIBLE_TYPE_PREFIXES,
+    GZIP_LEVEL,
+    GZIP_MIN_BYTES,
+    STATIC_DIR,
+    VENDOR_ASSETS,
+    VENDOR_DIR,
+    _ASSET_MEMCACHE,
+    _ASSET_MEMCACHE_LOCK,
+    _asset_raw_info,
+    _asset_version,
+    _stat_signature,
+    _version_asset_references,
+    get_or_compress_asset,
+    get_vendor_asset_entry,
+    get_workbench_asset_entry,
+    render_visual_disabled_page,
+    render_web_disabled_page,
+)
+from xgent_app.web_asgi import (
+    _ASGIStreamReader,
+    _ServerState,
+    _bind_listen_socket,
+    build_asgi_app,
+)
 from xgent_app.output_archive import OutputArchiveError, read_output_page
 from xgent_app.workbench import WorkbenchError
 from xgent_app.web_two_factor import TwoFactorError
@@ -59,116 +82,15 @@ MAX_REQUEST_BODY = 1 * 1024 * 1024
 MAX_UPLOAD_BODY_OFFICIAL = 50 * 1024 * 1024
 MAX_UPLOAD_BODY_LOCAL_API = 2 * 1024 * 1024 * 1024
 
-STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "webui")
-VENDOR_DIR = os.path.join(STATIC_DIR, "vendor")
-_ASSET_REFERENCE_RE = re.compile(
-    r"(?P<quote>['\"])(?P<path>(?:/assets/|\./)[A-Za-z0-9._-]+\.(?:js|css))(?P=quote)"
-)
-
-
-def _asset_raw_info(name: str):
-    path = os.path.join(STATIC_DIR, "assets", os.path.basename(name))
-    sig = _stat_signature(path)
-    if sig is None:
-        return None
-    cache_key = "raw:" + name
-    with _ASSET_MEMCACHE_LOCK:
-        cached = _ASSET_MEMCACHE.get(cache_key)
-    if cached and cached["sig"] == sig:
-        return cached
-    try:
-        with open(path, "rb") as handle:
-            data = handle.read()
-    except OSError:
-        return None
-    raw_hash = hashlib.sha256(data).hexdigest()[:16]
-    deps: list[str] = []
-    if name.endswith(".js"):
-        seen_deps: set[str] = set()
-        for match in _ASSET_REFERENCE_RE.finditer(data.decode("utf-8", errors="ignore")):
-            dep = match.group("path").rsplit("/", 1)[-1]
-            if dep != name and dep not in seen_deps:
-                seen_deps.add(dep)
-                deps.append(dep)
-    info = {"sig": sig, "hash": raw_hash, "deps": tuple(deps)}
-    with _ASSET_MEMCACHE_LOCK:
-        _ASSET_MEMCACHE[cache_key] = info
-    return info
-
-
-def _asset_version(name: str, _seen: set[str] | None = None) -> str:
-    info = _asset_raw_info(name)
-    if info is None:
-        return "missing"
-    deps = info["deps"]
-    if not deps:
-        return info["hash"]
-    seen = set(_seen) if _seen else set()
-    if name in seen:
-        return info["hash"]
-    seen.add(name)
-    hasher = hashlib.sha256(info["hash"].encode("ascii"))
-    for dep in deps:
-        hasher.update(b":")
-        hasher.update(dep.encode("utf-8"))
-        hasher.update(b"=")
-        hasher.update(_asset_version(dep, seen).encode("ascii"))
-    return hasher.hexdigest()[:16]
-
-
-def _version_asset_references(body: bytes) -> bytes:
-    text = body.decode("utf-8")
-
-    def replace(match: re.Match) -> str:
-        path = match.group("path")
-        name = path.rsplit("/", 1)[-1]
-        return match.group("quote") + path + "?v=" + _asset_version(name) + match.group("quote")
-
-    return _ASSET_REFERENCE_RE.sub(replace, text).encode("utf-8")
-# 允许直接访问的静态资源白名单：路径 -> (磁盘文件名, Content-Type)。
-# 只列出这几个固定文件，不做通用目录遍历——避免 /vendor/../xxx 这类路径
-# 逃逸到 webui 之外读取任意文件。这几个文件本地自带，纯 Web 模式下不再需要
-# 联网拉取 telegram.org / cdn.jsdelivr.net（这两个域名在部分网络环境下访问
-# 缓慢甚至超时，之前把它们当阻塞 <script> 直接写在 <head> 里，会让整个页面
-# 卡在资源加载上迟迟不能渲染——这就是"访问网页端慢死"的根因）。
-VENDOR_ASSETS: Dict[str, Any] = {
-    "/vendor/telegram-web-app.js": ("telegram-web-app.js", "application/javascript; charset=utf-8"),
-    "/vendor/marked.umd.js": ("marked.umd.js", "application/javascript; charset=utf-8"),
-    "/vendor/xterm.min.js": ("xterm.min.js", "application/javascript; charset=utf-8"),
-    "/vendor/xterm.min.css": ("xterm.min.css", "text/css; charset=utf-8"),
-    "/vendor/addon-fit.min.js": ("addon-fit.min.js", "application/javascript; charset=utf-8"),
-}
-
 # SSE 心跳间隔。低于常见反代的 60s 空闲超时。
 SSE_HEARTBEAT_SECONDS = 10.0
 
 # 2FA policy（auth_version）的进程内缓存 TTL。policy 只在两步验证
 # 设置变更 / 改密时变化；这些路径都会立刻刷新或失效缓存，TTL 只是兜底。
-# 没有这层缓存时，每个请求（乃至 SSE 的每一帧）都要 run_coroutine_threadsafe
-# 往事件循环排队一次 + 读一次库——对话流式输出期间这会直接把设置请求挤到超时。
 AUTH_POLICY_CACHE_SECONDS = 10.0
 
-# SSE 循环里的鉴权复检间隔。建立连接时已完整鉴权过，之后按间隔复查即可；
-# 逐帧鉴权等于每帧一次事件循环往返。
+# SSE 循环里的鉴权复检间隔。建立连接时已完整鉴权过，之后按间隔复查即可。
 SSE_AUTH_RECHECK_SECONDS = 10.0
-
-# 文本类响应 gzip 的最小体积与压缩级别。SSE / 媒体 / 已压缩二进制不参与。
-GZIP_MIN_BYTES = 1024
-GZIP_LEVEL = 6
-
-# 静态/vendor 资源的内存缓存：文件未改动时不再读盘、不再重算哈希与压缩。
-_ASSET_MEMCACHE: Dict[str, Dict[str, Any]] = {}
-_ASSET_MEMCACHE_LOCK = threading.Lock()
-
-COMPRESSIBLE_TYPE_PREFIXES = ("text/", "application/json", "application/javascript", "image/svg+xml")
-
-
-def _stat_signature(path: str) -> Optional[tuple]:
-    try:
-        stat = os.stat(path)
-    except OSError:
-        return None
-    return (stat.st_mtime_ns, stat.st_size)
 
 
 class WebOperationTimeout(TimeoutError):
@@ -266,80 +188,6 @@ class WebChatConfig:
         self.write_setting = write_setting
         self.request_stop = request_stop
         self.is_busy = is_busy
-
-
-class _ASGIStreamReader:
-    """Lazy synchronous reader backed by an ASGI request.stream() async iterator.
-
-    Reads zero bytes from the socket until a handler actually invokes .read(n),
-    preserving pre-auth Content-Length rejection and bounded-memory streaming uploads.
-    """
-
-    def __init__(self, aiter: Any, loop: asyncio.AbstractEventLoop, timeout: float = 60.0):
-        self._aiter = aiter
-        self._loop = loop
-        self._timeout = timeout
-        self._buf = bytearray()
-        self._eof = False
-
-    def read(self, size: int = -1) -> bytes:
-        if size == 0:
-            return b""
-        while not self._eof and (size < 0 or len(self._buf) < size):
-            try:
-                chunk = asyncio.run_coroutine_threadsafe(
-                    self._aiter.__anext__(), self._loop
-                ).result(timeout=self._timeout)
-            except StopAsyncIteration:
-                self._eof = True
-                break
-            except Exception:
-                self._eof = True
-                break
-            if chunk:
-                self._buf.extend(chunk)
-        if size < 0 or len(self._buf) <= size:
-            out = bytes(self._buf)
-            self._buf.clear()
-            return out
-        out = bytes(self._buf[:size])
-        del self._buf[:size]
-        return out
-
-
-class _ServerState:
-    """ASGI 服务共享状态对象，同时作为 self._httpd 保持既有测试与运维属性契约。"""
-
-    def __init__(
-        self,
-        *,
-        server_address: Tuple[str, int],
-        config: WebChatConfig,
-        session_key: bytes,
-        limiter: Any,
-        outbox: WebOutbox,
-        shutdown_event: threading.Event,
-        file_transfers: FileTransfers,
-        sock: Optional[socket.socket] = None,
-    ):
-        self.server_address = server_address
-        self.config = config
-        self.session_key = session_key
-        self.limiter = limiter
-        self.auth_policy_cache = {'lock': threading.Lock(), 'entry': None}
-        self.outbox = outbox
-        self.shutdown_event = shutdown_event
-        self.file_transfers = file_transfers
-        self._socket = sock
-
-    def shutdown(self) -> None:
-        self.shutdown_event.set()
-
-    def server_close(self) -> None:
-        if self._socket is not None:
-            with contextlib.suppress(OSError):
-                self._socket.close()
-            self._socket = None
 
 
 class _Handler:
@@ -850,82 +698,50 @@ class _Handler:
     # --- 处理器 ---
 
     def _serve_workbench_asset(self, path: str) -> None:
-        allowed = {"access-security.js", "telegram-host.js", "mini.js", "mini.css", "ask-form.js", "command-series.js", "knowledge.js", "knowledge.css", "appearance.js", "branding.js", "branding-settings.js", "branding.css", "logo.svg", "composer-controls.js", "reading.css", "chat.js", "chat.css", "conversations.js", "conversations.css", "global-search.js", "global-search.css", "workbench.js", "workbench.css", "components.js", "page-cache.js", "settings.js", "two-factor.js", "data-backups.js", "usage.js", "terminal.js", "terminal.css"}
-        allowed.update({"design-system.css", "themes.css", "theme-presets.js", "theme-settings.js", "ui.js", "input-policy.js", "visual-pages.js", "visual-pages.css", "navigation.js", "settings-archive.js", "settings-updates.js", "workspace-shell.js", "theme.js", "chat-view.js", "workbench-tasks.js", "workbench-files.js", "workbench-models.js"})
         name = path.removeprefix("/assets/")
-        allowed.add('command-output.js')
-        allowed.add('viewport.js')
-        allowed.add('history-loader.js')
-        allowed.update({'visual-viewer.js', 'visual-viewer.css', 'workbench-mcp.js', 'workbench-prompts.js', 'workbench-tools.js', 'chat-media.js', 'chat-search.js', 'chat-settings-legacy.js', 'chat-branching.js'})
-        if name not in allowed:
+        if name not in ALLOWED_WORKBENCH_ASSETS:
             self._send_json({"error": "not found"}, status=404)
             return
-        asset_path = os.path.join(STATIC_DIR, "assets", name)
-        sig = _stat_signature(asset_path)
-        if sig is None:
+        loaded = get_workbench_asset_entry(name)
+        if loaded is None:
             self._send_json({"error": "asset missing"}, status=404)
             return
-        # 处理后的字节 / ETag / gzip 副本按 (mtime_ns, size, transitive_version) 记忆化：
-        # 自身或任意被静态 import 的子 JS 变更时自动失效，避免旧父模块引用旧子模块缓存。
-        cache_key = "asset:" + name
-        ver = _asset_version(name)
-        with _ASSET_MEMCACHE_LOCK:
-            entry = _ASSET_MEMCACHE.get(cache_key)
-        if entry is None or entry["sig"] != sig or entry.get("version") != ver:
-            try:
-                with open(asset_path, "rb") as handle:
-                    body = handle.read()
-            except OSError:
-                self._send_json({"error": "asset missing"}, status=404)
-                return
-            if name.endswith(".js"):
-                body = _version_asset_references(body)
-            entry = {"sig": sig, "version": ver, "body": body,
-                     "etag": '"' + hashlib.sha256(body).hexdigest() + '"',
-                     "gzip": None}
-            with _ASSET_MEMCACHE_LOCK:
-                _ASSET_MEMCACHE[cache_key] = entry
-        content_type = ('text/javascript; charset=utf-8' if name.endswith('.js') else
-                        'image/svg+xml' if name.endswith('.svg') else 'text/css; charset=utf-8')
+        entry, content_type, ver = loaded
         query_v = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query).get("v")
         versioned = bool(query_v and query_v[0] == ver)
-        cache_control = 'public, max-age=31536000, immutable' if versioned else 'no-cache'
+        cache_control = "public, max-age=31536000, immutable" if versioned else "no-cache"
         self._send_cached_bytes(entry, content_type, cache_control)
 
     def _send_cached_bytes(self, entry: Dict[str, Any], content_type: str, cache_control: str) -> None:
         """按 ETag 协商 + 可选 gzip 发送静态字节。"""
         etag = entry["etag"]
-        if self.headers.get('If-None-Match') == etag:
+        if self.headers.get("If-None-Match") == etag:
             self._finish_response(
                 None,
                 status=304,
                 headers=[
-                    ('ETag', etag),
-                    ('Cache-Control', cache_control),
-                    ('Vary', 'Accept-Encoding'),
+                    ("ETag", etag),
+                    ("Cache-Control", cache_control),
+                    ("Vary", "Accept-Encoding"),
                 ],
             )
             return
         payload = entry["body"]
-        gzip_body = (len(payload) >= GZIP_MIN_BYTES and self._accepts_gzip()
-                     and content_type.startswith(COMPRESSIBLE_TYPE_PREFIXES))
-        compressed = None
-        if gzip_body:
-            with _ASSET_MEMCACHE_LOCK:
-                compressed = entry["gzip"]
-            if compressed is None:
-                compressed = gzip.compress(payload, GZIP_LEVEL)
-                with _ASSET_MEMCACHE_LOCK:
-                    entry["gzip"] = compressed
+        gzip_body = (
+            len(payload) >= GZIP_MIN_BYTES
+            and self._accepts_gzip()
+            and content_type.startswith(COMPRESSIBLE_TYPE_PREFIXES)
+        )
+        compressed = get_or_compress_asset(entry) if gzip_body else None
         hdrs: List[Tuple[str, str]] = [
-            ('ETag', etag),
-            ('Cache-Control', cache_control),
-            ('Vary', 'Accept-Encoding'),
-            ('X-Content-Type-Options', 'nosniff'),
+            ("ETag", etag),
+            ("Cache-Control", cache_control),
+            ("Vary", "Accept-Encoding"),
+            ("X-Content-Type-Options", "nosniff"),
         ]
         if gzip_body and compressed is not None:
             payload = compressed
-            hdrs.append(('Content-Encoding', 'gzip'))
+            hdrs.append(("Content-Encoding", "gzip"))
         self._finish_response(payload, status=200, content_type=content_type, headers=hdrs)
 
     def _handle_workbench(self, method: str, resource: str) -> None:
@@ -1010,55 +826,7 @@ class _Handler:
 
     def _serve_index(self) -> None:
         if not self.config.is_web_enabled():
-            term_on = self.config.is_terminal_enabled()
-            if term_on:
-                body = (
-                    '<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">'
-                    '<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">'
-                    '<title>XGent</title><style>'
-                    ':root{color-scheme:dark}'
-                    '*{box-sizing:border-box;margin:0;padding:0}'
-                    'body{height:100%;display:flex;align-items:center;justify-content:center;'
-                    'background:#17212b;color:#e9edf0;font-family:-apple-system,"Segoe UI",'
-                    '"PingFang SC","Microsoft YaHei",sans-serif;padding:20px}'
-                    '.card{background:#1c2733;border:1px solid #2b3a47;border-radius:16px;'
-                    'padding:40px 32px;width:min(380px,92vw);text-align:center}'
-                    '.icon{font-size:48px;margin-bottom:16px}'
-                    '.card h1{font-size:20px;font-weight:600;margin-bottom:8px}'
-                    '.card .sub{color:#7d8e9e;font-size:13px;line-height:1.6;margin-bottom:24px}'
-                    '.btn{display:block;width:100%;padding:14px;border:none;border-radius:10px;'
-                    'background:#5288c1;color:#fff;font-size:15px;font-weight:600;'
-                    'cursor:pointer;text-decoration:none;transition:background .15s}'
-                    '.btn:hover{background:#3a6a9e}'
-                    '</style></head><body><div class="card">'
-                    '<div class="icon">\U0001f5a5\ufe0f</div>'
-                    '<h1>XGent 终端</h1>'
-                    '<p class="sub">Web Chat 未开启。<br>终端已就绪。</p>'
-                    '<a class="btn" href="/terminal">打开终端</a>'
-                    '</div></body></html>'
-                )
-            else:
-                body = (
-                    '<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">'
-                    '<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">'
-                    '<title>XGent</title><style>'
-                    ':root{color-scheme:dark}'
-                    '*{box-sizing:border-box;margin:0;padding:0}'
-                    'body{height:100%;display:flex;align-items:center;justify-content:center;'
-                    'background:#17212b;color:#e9edf0;font-family:-apple-system,"Segoe UI",'
-                    '"PingFang SC","Microsoft YaHei",sans-serif;padding:20px}'
-                    '.card{background:#1c2733;border:1px solid #2b3a47;border-radius:16px;'
-                    'padding:40px 32px;width:min(380px,92vw);text-align:center}'
-                    '.icon{font-size:48px;margin-bottom:16px}'
-                    '.card h1{font-size:20px;font-weight:600;margin-bottom:8px}'
-                    '.card .sub{color:#7d8e9e;font-size:13px;line-height:1.6;margin-bottom:24px}'
-                    '</style></head><body><div class="card">'
-                    '<div class="icon">\U0001f510</div>'
-                    '<h1>Web 服务未开启</h1>'
-                    '<p class="sub">请在 Telegram /start \u2192 \U0001f310 Web 里开启 Web Chat 或终端。</p>'
-                    '</div></body></html>'
-                )
-            self._send_html(body.encode('utf-8'))
+            self._send_html(render_web_disabled_page(self.config.is_terminal_enabled()))
             return
         index_path = os.path.join(STATIC_DIR, "index.html")
         try:
@@ -1675,23 +1443,7 @@ class _Handler:
 
     def _serve_visual(self) -> None:
         if not self.config.is_web_enabled():
-            body = (
-                '<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">'
-                '<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">'
-                '<title>XGent · 页面预览</title><style>'
-                ':root{color-scheme:dark}*{box-sizing:border-box;margin:0;padding:0}'
-                'body{height:100dvh;display:flex;align-items:center;justify-content:center;'
-                'background:#111725;color:#e6ebf5;font-family:system-ui,-apple-system,sans-serif;padding:20px}'
-                '.card{background:#192133;border:1px solid #2b364a;border-radius:16px;'
-                'padding:36px 28px;width:min(380px,92vw);text-align:center}'
-                '.card h1{font-size:18px;font-weight:600;margin-bottom:8px}'
-                '.card p{color:#a5b3cc;font-size:13px;line-height:1.6}'
-                '</style></head><body><div class="card">'
-                '<h1>Web 服务未开启</h1>'
-                '<p>请在 Telegram /start \u2192 Web 里开启 Web Chat 后再打开页面预览。</p>'
-                '</div></body></html>'
-            )
-            self._send_html(body.encode('utf-8'))
+            self._send_html(render_visual_disabled_page())
             return
         visual_path = os.path.join(STATIC_DIR, "visual.html")
         try:
@@ -1863,34 +1615,12 @@ class _Handler:
         self._response = resp
 
     def _serve_vendor_asset(self, path: str) -> None:
-        """本地自带的第三方静态资源（xterm.js 等），不要求认证——与 index.html
-        / terminal.html 同级别的公开静态文件，浏览器渲染页面时就要加载它们，
-        这时候还没走完登录流程。真正的敏感操作都在需要认证的 /api/* 路由上。
-        """
-        filename, content_type = VENDOR_ASSETS[path]
-        asset_path = os.path.join(VENDOR_DIR, filename)
-        sig = _stat_signature(asset_path)
-        if sig is None:
+        """本地自带的第三方静态资源（xterm.js 等），不要求认证。"""
+        loaded = get_vendor_asset_entry(path)
+        if loaded is None:
             self._send_json({"error": "asset missing"}, status=404)
             return
-        cache_key = "vendor:" + filename
-        with _ASSET_MEMCACHE_LOCK:
-            entry = _ASSET_MEMCACHE.get(cache_key)
-        if entry is None or entry["sig"] != sig:
-            try:
-                with open(asset_path, "rb") as handle:
-                    body = handle.read()
-            except OSError:
-                self._send_json({"error": "asset missing"}, status=404)
-                return
-            entry = {"sig": sig, "body": body,
-                     "etag": '"' + hashlib.sha256(body).hexdigest() + '"',
-                     "gzip": None}
-            with _ASSET_MEMCACHE_LOCK:
-                _ASSET_MEMCACHE[cache_key] = entry
-        # 静态资源内容按文件名固定，可以放心长期缓存；改版本号（文件名或加
-        # query）时浏览器会当新资源处理，不用担心缓存吃到旧内容。
-        # no-cache + ETag：每次协商，命中则 304，不再整包重传。
+        entry, content_type = loaded
         self._send_cached_bytes(entry, content_type, "no-cache")
 
     def _require_terminal_enabled(self) -> bool:
@@ -1984,451 +1714,20 @@ class _Handler:
         self._send_json({"error": "use async route"}, status=500)
 
 
-def _bind_listen_socket(host: str, port: int) -> socket.socket:
-    """同步绑定监听 socket，确保端口冲突立即抛 OSError 且 port=0 立即解析真实端口。"""
-    infos = socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM, 0, socket.AI_PASSIVE)
-    last_err: Optional[OSError] = None
-    for af, socktype, proto, _, sockaddr in infos:
-        sock = socket.socket(af, socktype, proto)
-        try:
-            # Linux: SO_REUSEADDR 避免 TIME_WAIT 重启失败；
-            # Windows: 禁止 SO_REUSEADDR 并开启 SO_EXCLUSIVEADDRUSE，防止端口被静默劫持。
-            if os.name != "nt":
-                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            elif hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
-                sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
-            sock.bind(sockaddr)
-            sock.listen(128)
-            sock.setblocking(False)
-            return sock
-        except OSError as exc:
-            last_err = exc
-            with contextlib.suppress(OSError):
-                sock.close()
-    raise last_err or OSError(f"无法监听 {host}:{port}")
-
-
-def _request_full_path(request: Request) -> str:
-    path = request.url.path
-    query = request.url.query
-    return f"{path}?{query}" if query else path
-
-
-def _peer_address(client: Any) -> Tuple[str, int]:
-    if client is None:
-        return ("unknown", 0)
-    return (str(client.host or "unknown"), int(client.port or 0))
-
-
 def _build_asgi_app(
     state: _ServerState,
     started_event: Optional[threading.Event] = None,
 ) -> Starlette:
-    """构建 Starlette ASGI 应用：原生异步 SSE + 原生 WebSocket 终端 + 全量 HTTP 路由。"""
-
-    async def _asgi_stream(request: Request) -> Response:
-        ctx = _Handler(state, "GET", _request_full_path(request), request.headers, _peer_address(request.client))
-
-        def _precheck() -> bool:
-            if not ctx._require_service_ready():
-                return False
-            if not ctx._prepare_access("/api/stream"):
-                return False
-            if not ctx._require_auth():
-                return False
-            if not ctx._require_web_enabled():
-                return False
-            return True
-
-        try:
-            ok = await asyncio.to_thread(_precheck)
-        except WebOperationTimeout as exc:
-            ctx._send_json({"error": str(exc)}, status=504)
-            return ctx._response  # type: ignore[return-value]
-        if not ok:
-            return ctx._response or Response(status_code=401)
-
-        loop = asyncio.get_running_loop()
-        stream = state.outbox.subscribe_async(loop, numbered=True)
-        stop_event = state.shutdown_event
-        cookies = ctx._drain_access_cookies()
-        ctx._stream_auth_only = True
-
-        async def _event_gen():
-            try:
-                ready = json.dumps({'epoch': stream.epoch, 'cursor': stream.cursor})
-                yield f"event: ready\ndata: {ready}\n\n".encode("utf-8")
-                last_auth = time.monotonic()
-                while not stop_event.is_set():
-                    frame = await stream.get(timeout=SSE_HEARTBEAT_SECONDS)
-                    if time.monotonic() - last_auth >= SSE_AUTH_RECHECK_SECONDS:
-                        if not await asyncio.to_thread(ctx._is_authenticated):
-                            break
-                        last_auth = time.monotonic()
-                    if frame is None:
-                        if stop_event.is_set():
-                            break
-                        yield b"event: ping\ndata: {}\n\n"
-                        continue
-                    payload = json.dumps(frame['frame'], ensure_ascii=False)
-                    event_id = f"{frame['epoch']}:{frame['id']}"
-                    yield f"id: {event_id}\ndata: {payload}\n\n".encode("utf-8")
-            except (asyncio.CancelledError, ConnectionError):
-                pass
-            finally:
-                stream.close()
-
-        resp = StreamingResponse(
-            _event_gen(),
-            status_code=200,
-            media_type="text/event-stream; charset=utf-8",
-            headers={
-                "Cache-Control": "private, no-store, no-transform",
-                "X-Accel-Buffering": "no",
-            },
-        )
-        for key, value in cookies:
-            resp.headers.append(key, value)
-        return resp
-
-    async def _asgi_events(request: Request) -> Response:
-        """原生异步长轮询事件批次接口：等待新帧期间不占用任何线程池线程。"""
-        ctx = _Handler(state, "GET", _request_full_path(request), request.headers, _peer_address(request.client))
-
-        def _precheck():
-            if not ctx._require_service_ready():
-                return None
-            if not ctx._prepare_access("/api/events"):
-                return None
-            if not ctx._require_auth() or not ctx._require_web_enabled():
-                return None
-            raw_cursor = request.query_params.get("after")
-            if raw_cursor is not None and not re.fullmatch(r"\d{1,16}", raw_cursor):
-                ctx._send_json({"error": "invalid event cursor"}, status=400)
-                return None
-            epoch = request.query_params.get("epoch") or ""
-            try:
-                wait = min(20, max(0, int(request.query_params.get("wait") or "0")))
-            except ValueError:
-                ctx._send_json({"error": "invalid wait"}, status=400)
-                return None
-            return (int(raw_cursor) if raw_cursor is not None else None, epoch, wait)
-
-        try:
-            parsed = await asyncio.to_thread(_precheck)
-        except WebOperationTimeout as exc:
-            ctx._send_json({"error": str(exc)}, status=504)
-            return ctx._response  # type: ignore[return-value]
-        if parsed is None:
-            return ctx._response or Response(status_code=401)
-
-        after_val, epoch, wait = parsed
-        payload = await state.outbox.read_events_async(after_val, epoch, wait_seconds=wait)
-
-        def _finalize():
-            if not ctx._require_auth() or not ctx._require_web_enabled():
-                return
-            ctx._send_json(payload, extra_headers={"Cache-Control": "private, no-store, no-transform"})
-
-        try:
-            await asyncio.to_thread(_finalize)
-        except WebOperationTimeout as exc:
-            ctx._send_json({"error": str(exc)}, status=504)
-        resp = ctx._response or Response(status_code=500)
-        if request.method.upper() == "HEAD":
-            head_resp = Response(content=b"", status_code=resp.status_code)
-            head_resp.raw_headers = list(resp.raw_headers)
-            return head_resp
-        return resp
-
-    async def _asgi_term_output(request: Request) -> Response:
-        full_path = _request_full_path(request)
-        ctx = _Handler(state, "GET", full_path, request.headers, _peer_address(request.client))
-
-        def _precheck():
-            if not ctx._require_service_ready():
-                return None
-            if not ctx._prepare_access("/api/term/output"):
-                return None
-            if not ctx._require_auth():
-                return None
-            if not ctx._require_terminal_enabled():
-                return None
-            sid = request.query_params.get("session_id", "")
-            mgr = web_terminal.get_terminal_manager()
-            if not sid or mgr.get(sid) is None:
-                ctx._send_json({"error": "会话不存在"}, status=404)
-                return None
-            return sid
-
-        try:
-            session_id = await asyncio.to_thread(_precheck)
-        except WebOperationTimeout as exc:
-            ctx._send_json({"error": str(exc)}, status=504)
-            return ctx._response  # type: ignore[return-value]
-        if not session_id:
-            return ctx._response or Response(status_code=404)
-
-        cookies = ctx._drain_access_cookies()
-        ctx._stream_auth_only = True
-        manager = web_terminal.get_terminal_manager()
-        stop_event = state.shutdown_event
-        try:
-            raw_cursor = request.headers.get("Last-Event-ID") or request.query_params.get("after") or "0"
-            initial_after = max(0, int(raw_cursor))
-        except ValueError:
-            initial_after = 0
-
-        async def _term_sse_gen():
-            after = initial_after
-            last_auth = time.monotonic()
-            try:
-                while not stop_event.is_set():
-                    batch = await manager.read_frames_async(session_id, after, timeout=SSE_HEARTBEAT_SECONDS)
-                    if time.monotonic() - last_auth >= SSE_AUTH_RECHECK_SECONDS:
-                        if not await asyncio.to_thread(ctx._is_authenticated):
-                            break
-                        last_auth = time.monotonic()
-                    if batch["gap"]:
-                        yield b'event: gap\ndata: {"message":"terminal output gap"}\n\n'
-                        if after > batch.get("sequence", after):
-                            after = 0
-                    for sequence, chunk in batch["frames"]:
-                        payload = json.dumps({"data": base64.b64encode(chunk).decode("ascii")})
-                        yield f"id: {sequence}\ndata: {payload}\n\n".encode("utf-8")
-                        after = sequence
-                    if batch["closed"] and not batch["frames"]:
-                        yield b"event: close\ndata: {}\n\n"
-                        break
-                    if not batch["frames"]:
-                        yield b": ping\n\n"
-            except (asyncio.CancelledError, ConnectionError):
-                pass
-
-        resp = StreamingResponse(
-            _term_sse_gen(),
-            status_code=200,
-            media_type="text/event-stream; charset=utf-8",
-            headers={
-                "Cache-Control": "no-cache",
-                "X-Accel-Buffering": "no",
-            },
-        )
-        for key, value in cookies:
-            resp.headers.append(key, value)
-        return resp
-
-    async def _asgi_term_ws(websocket: WebSocket) -> None:
-        """原生全双工 WebSocket 终端通道（鉴权 + 同源 CSWSH 保护 + 二进制按键 + 尺寸调整）。"""
-        query = websocket.url.query
-        full_path = f"{websocket.url.path}?{query}" if query else websocket.url.path
-        ctx = _Handler(state, "GET", full_path, websocket.headers, _peer_address(websocket.client))
-
-        def _precheck_ws() -> bool:
-            if state.shutdown_event.is_set():
-                return False
-            if not web_auth.is_same_origin(
-                websocket.headers.get("Origin", ""),
-                websocket.headers.get("Referer", ""),
-                websocket.headers.get("Host", ""),
-            ):
-                return False
-            if not ctx._prepare_access("/api/term/ws"):
-                return False
-            if not ctx._is_authenticated():
-                return False
-            if not state.config.is_terminal_enabled():
-                return False
-            return True
-
-        try:
-            allowed = await asyncio.to_thread(_precheck_ws)
-        except Exception:
-            allowed = False
-        if not allowed:
-            # 握手前拒绝（HTTP 403），未认证或跨站请求不建立 WebSocket 连接。
-            await websocket.close(code=1008)
-            return
-
-        await websocket.accept()
-        ctx._stream_auth_only = True
-        session_id = websocket.query_params.get("session_id", "")
-        try:
-            after = max(0, int(websocket.query_params.get("after") or "0"))
-        except ValueError:
-            after = 0
-
-        manager = web_terminal.get_terminal_manager()
-        if not session_id or manager.get(session_id) is None:
-            with contextlib.suppress(Exception):
-                await websocket.send_json({"type": "close", "reason": "会话不存在或已结束"})
-                await websocket.close(code=4404)
-            return
-
-        stop_event = state.shutdown_event
-        await websocket.send_json({"type": "ready", "session_id": session_id, "sequence": after})
-
-        async def _pty_to_ws() -> None:
-            cursor = after
-            last_auth = time.monotonic()
-            while not stop_event.is_set():
-                batch = await manager.read_frames_async(session_id, cursor, timeout=SSE_HEARTBEAT_SECONDS)
-                if time.monotonic() - last_auth >= SSE_AUTH_RECHECK_SECONDS:
-                    if not await asyncio.to_thread(ctx._is_authenticated):
-                        with contextlib.suppress(Exception):
-                            await websocket.close(code=4401)
-                        return
-                    last_auth = time.monotonic()
-                if batch["gap"]:
-                    await websocket.send_json({"type": "gap", "message": "terminal output gap"})
-                    if cursor > batch.get("sequence", cursor):
-                        cursor = 0
-                for seq, chunk in batch["frames"]:
-                    await websocket.send_json({
-                        "type": "output",
-                        "seq": seq,
-                        "data": base64.b64encode(chunk).decode("ascii"),
-                    })
-                    cursor = seq
-                if batch["closed"] and not batch["frames"]:
-                    with contextlib.suppress(Exception):
-                        await websocket.send_json({"type": "close"})
-                        await websocket.close(code=1000)
-                    return
-                if not batch["frames"]:
-                    await websocket.send_json({"type": "ping"})
-
-        async def _ws_to_pty() -> None:
-            while not stop_event.is_set():
-                msg = await websocket.receive()
-                msg_type = msg.get("type")
-                if msg_type == "websocket.disconnect":
-                    return
-                raw_bytes = msg.get("bytes")
-                if raw_bytes is not None:
-                    if raw_bytes:
-                        ok = await asyncio.to_thread(manager.write, session_id, raw_bytes)
-                        if not ok:
-                            return
-                    continue
-                raw_text = msg.get("text")
-                if not raw_text:
-                    continue
-                try:
-                    data = json.loads(raw_text)
-                except ValueError:
-                    continue
-                if not isinstance(data, dict):
-                    continue
-                kind = data.get("type")
-                if kind == "input":
-                    payload = str(data.get("data") or "").encode("utf-8")
-                    if payload:
-                        ok = await asyncio.to_thread(manager.write, session_id, payload)
-                        if not ok:
-                            return
-                elif kind == "input_b64":
-                    try:
-                        payload = base64.b64decode(str(data.get("data") or ""))
-                    except (ValueError, TypeError):
-                        continue
-                    if payload:
-                        ok = await asyncio.to_thread(manager.write, session_id, payload)
-                        if not ok:
-                            return
-                elif kind == "resize":
-                    try:
-                        cols = int(data.get("cols", 80) or 80)
-                        rows = int(data.get("rows", 24) or 24)
-                    except (TypeError, ValueError):
-                        cols, rows = 80, 24
-                    await asyncio.to_thread(manager.resize, session_id, cols, rows)
-                elif kind == "ping":
-                    await websocket.send_json({"type": "pong"})
-
-        out_task = asyncio.create_task(_pty_to_ws())
-        in_task = asyncio.create_task(_ws_to_pty())
-        try:
-            done, pending = await asyncio.wait(
-                (out_task, in_task), return_when=asyncio.FIRST_COMPLETED
-            )
-            for task in pending:
-                task.cancel()
-            await asyncio.gather(*pending, return_exceptions=True)
-            for task in done:
-                with contextlib.suppress(WebSocketDisconnect, ConnectionError, RuntimeError, asyncio.CancelledError):
-                    task.result()
-        except (WebSocketDisconnect, ConnectionError, asyncio.CancelledError):
-            pass
-        finally:
-            for task in (out_task, in_task):
-                if not task.done():
-                    task.cancel()
-            with contextlib.suppress(Exception):
-                await websocket.close()
-
-    async def _asgi_http(request: Request) -> Response:
-        loop = asyncio.get_running_loop()
-        method = request.method.upper()
-        reader = _ASGIStreamReader(request.stream(), loop) if method == "POST" else None
-        ctx = _Handler(
-            state,
-            method,
-            _request_full_path(request),
-            request.headers,
-            _peer_address(request.client),
-            rfile=reader,
-        )
-        if method in {"GET", "HEAD"}:
-            await asyncio.to_thread(ctx.do_GET)
-        elif method == "POST":
-            await asyncio.to_thread(ctx.do_POST)
-        else:
-            return Response(
-                content=json.dumps({"error": "method not allowed"}).encode("utf-8"),
-                status_code=405,
-                media_type="application/json; charset=utf-8",
-            )
-        resp = ctx._response or Response(
-            content=json.dumps({"error": "internal error"}).encode("utf-8"),
-            status_code=500,
-            media_type="application/json; charset=utf-8",
-        )
-        if method == "HEAD":
-            if isinstance(resp, StreamingResponse) and hasattr(resp.body_iterator, "aclose"):
-                with contextlib.suppress(Exception):
-                    await resp.body_iterator.aclose()
-            head_resp = Response(content=b"", status_code=resp.status_code)
-            head_resp.raw_headers = list(resp.raw_headers)
-            return head_resp
-        # Drain small unread POST bodies on 4xx/5xx so Windows/proxies do not emit TCP RST
-        # before the client reads the JSON error response (while never draining >64 KiB bodies!).
-        if method == "POST" and resp.status_code >= 400 and not ctx._body_consumed:
-            with contextlib.suppress(Exception):
-                unread = int(request.headers.get("Content-Length") or 0)
-                if 0 < unread <= 65536:
-                    drained = 0
-                    async for chunk in request.stream():
-                        drained += len(chunk)
-                        if drained >= unread:
-                            break
-        return resp
-
-    @contextlib.asynccontextmanager
-    async def _lifespan(_app: Starlette):
-        if started_event is not None:
-            started_event.set()
-        yield
-
-    routes = [
-        WebSocketRoute("/api/term/ws", _asgi_term_ws),
-        Route("/api/stream", _asgi_stream, methods=["GET"]),
-        Route("/api/events", _asgi_events, methods=["GET", "HEAD"]),
-        Route("/api/term/output", _asgi_term_output, methods=["GET"]),
-        Route("/", _asgi_http, methods=["GET", "HEAD", "POST"]),
-        Route("/{path:path}", _asgi_http, methods=["GET", "HEAD", "POST"]),
-    ]
-    return Starlette(routes=routes, lifespan=_lifespan)
+    """构建 Starlette ASGI 应用并保留对模块级心跳/终端钩子的动态读取。"""
+    return build_asgi_app(
+        state,
+        _Handler,
+        WebOperationTimeout,
+        started_event=started_event,
+        get_heartbeat=lambda: SSE_HEARTBEAT_SECONDS,
+        get_auth_recheck=lambda: SSE_AUTH_RECHECK_SECONDS,
+        get_terminal_manager=lambda: web_terminal.get_terminal_manager(),
+    )
 
 
 class WebChatServer:
