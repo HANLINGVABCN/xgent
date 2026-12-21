@@ -193,31 +193,58 @@ def test_katex_mermaid_and_voice_input_in_chromium(full_output_server):
         assert katex_info["userKatex"] == 0
         assert "$x^2$" in katex_info["userText"]
 
-        # Verify Mermaid lazy-loaded inside a unified .visual-page card shell while keeping invalid syntax as source.
+        # Verify Mermaid lazy-loaded inside unified .visual-page card with visible labeled buttons & always-available Copy.
         page.wait_for_function('typeof window.mermaid === "object"')
         first_wrap = page.locator("#rich-test-ai .visual-page.mermaid-wrap").nth(0)
         second_wrap = page.locator("#rich-test-ai .visual-page.mermaid-wrap").nth(1)
         first_wrap.locator(".mermaid-stage svg").wait_for(state="visible", timeout=15000)
         assert first_wrap.locator(":scope > .code-header").count() == 0
         assert first_wrap.locator(":scope > header strong").inner_text() == "流程图"
-        assert first_wrap.locator(".btn-copy").is_hidden()
+        assert first_wrap.locator(".btn-mermaid-mode").inner_text().strip() == "源码"
+        assert first_wrap.locator(".btn-copy").is_visible()
+        assert first_wrap.locator(".btn-copy").inner_text().strip() == "复制"
+        assert first_wrap.locator(".btn-mermaid-zoom").is_visible()
+        assert first_wrap.locator(".btn-mermaid-zoom").inner_text().strip() == "展开"
+        assert first_wrap.locator(".btn-wrap").is_hidden()
         assert first_wrap.locator(".btn-mermaid-dl").is_hidden()
         svg_box = first_wrap.locator(".mermaid-stage svg").bounding_box()
         assert svg_box and svg_box["width"] > 20 and svg_box["height"] > 20
         assert first_wrap.locator("pre.visual-page-source").is_hidden()
 
-        # Toggle diagram <-> source code cleanly (matching visual-page source toggle & copy/download reveal).
+        # Verify right-edge resize handle works and reset button restores auto width.
+        resize_handle = first_wrap.locator(".visual-page-resize")
+        assert resize_handle.is_visible()
+        initial_width = first_wrap.bounding_box()["width"]
+        resize_handle.focus()
+        page.keyboard.press("ArrowLeft")
+        page.keyboard.press("ArrowLeft")
+        narrowed_width = first_wrap.bounding_box()["width"]
+        assert narrowed_width < initial_width - 40
+        assert first_wrap.locator(".btn-mermaid-reset").is_visible()
+        first_wrap.locator(".btn-mermaid-reset").click()
+        assert first_wrap.locator(".btn-mermaid-reset").is_hidden()
+        assert abs(first_wrap.bounding_box()["width"] - initial_width) < 3
+
+        # Toggle diagram <-> highlighted source code cleanly (with wrap & download controls).
         first_wrap.locator(".btn-mermaid-mode").click()
         assert first_wrap.locator(".btn-mermaid-mode").get_attribute("aria-pressed") == "true"
+        assert first_wrap.locator(".btn-mermaid-mode").inner_text().strip() == "预览"
         assert first_wrap.locator("pre.visual-page-source").is_visible()
+        assert first_wrap.locator("pre.visual-page-source .mmd-kwd").count() >= 1
+        assert first_wrap.locator("pre.visual-page-source .mmd-op").count() >= 1
         assert first_wrap.locator(".btn-copy").is_visible()
+        assert first_wrap.locator(".btn-wrap").is_visible()
         assert first_wrap.locator(".btn-mermaid-dl").is_visible()
         assert first_wrap.locator(".mermaid-stage").is_hidden()
+        first_wrap.locator(".btn-wrap").click()
+        assert first_wrap.locator("pre.visual-page-source.wrapped").count() == 1
         first_wrap.locator(".btn-mermaid-mode").click()
         assert first_wrap.locator(".btn-mermaid-mode").get_attribute("aria-pressed") == "false"
+        assert first_wrap.locator(".btn-mermaid-mode").inner_text().strip() == "源码"
         assert first_wrap.locator(".mermaid-stage").is_visible()
         assert first_wrap.locator("pre.visual-page-source").is_hidden()
-        assert first_wrap.locator(".btn-copy").is_hidden()
+        assert first_wrap.locator(".btn-copy").is_visible()
+        assert first_wrap.locator(".btn-wrap").is_hidden()
 
         # Open fullscreen zoom modal, verify title & zoom in, then close via Escape.
         first_wrap.locator(".btn-mermaid-zoom").click()
@@ -230,11 +257,13 @@ def test_katex_mermaid_and_voice_input_in_chromium(full_output_server):
         page.keyboard.press("Escape")
         assert modal.is_hidden()
 
-        # Invalid Mermaid block stays as readable visual-page source with phase note, no stray Mermaid error SVG on body.
+        # Invalid Mermaid block stays as highlighted visual-page source with phase note, no stray error SVG on body.
         second_wrap.locator(".visual-page-phase").wait_for(state="visible", timeout=10000)
         assert "已显示源码" in second_wrap.locator(".visual-page-phase").inner_text()
         assert second_wrap.locator("pre.visual-page-source").is_visible()
+        assert second_wrap.locator("pre.visual-page-source .mmd-kwd").count() >= 1
         assert second_wrap.locator(".btn-copy").is_visible()
+        assert second_wrap.locator(".btn-wrap").is_visible()
         assert page.evaluate(
             'document.querySelectorAll(\'body > svg[id^="xg-mmd"], body > svg[aria-roledescription="error"], body > div[id^="dxg-mmd"]\').length'
         ) == 0

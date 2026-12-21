@@ -1,5 +1,5 @@
-/* Local KaTeX math rendering and on-demand Mermaid diagram cards aligned with visual-page UI. */
-import {svgIcon, splitMathSegments} from './chat-view.js';
+/* Local KaTeX math rendering and on-demand Mermaid diagram cards unified with visual-page UI. */
+import {svgIcon, escapeHtml, splitMathSegments} from './chat-view.js';
 
 const MATH_SKIP_SELECTOR = 'pre, code, script, style, textarea, svg, math, .code-block-wrap, blockquote.pb, .token-hud, .visual-output-slot, .katex, .xg-math-src, .mermaid-stage, .literal-diagnostic';
 const MERMAID_CACHE_MAX = 80;
@@ -9,11 +9,35 @@ let mermaidSeq = 0;
 let mermaidThemeApplied = '';
 let previewDialog = null;
 
-// Match visual-pages.js icon geometry so HTML/SVG and Mermaid cards share one visual language.
+// Match visual-pages.js icon geometry while keeping concise labels readable at a glance.
 const cardIcon = (path) =>
-  '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="' + path + '"/></svg>';
-const CARD_CODE_ICON = cardIcon('M8 6 2 12l6 6m8-12 6 6-6 6');
+  '<svg class="icon" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="' + path + '"/></svg>';
 const CARD_EXPAND_ICON = cardIcon('M5 19 19 5M5 13v6h6M13 5h6v6');
+const CARD_RESET_ICON = cardIcon('M3 10a9 9 0 1 1 2 8M3 4v6h6');
+
+const MERMAID_HL_RE = new RegExp(
+  '(%%[^\\n]*)' +
+  '|("(?:[^"\\\\\\n]|\\\\.)*"|\'(?:[^\'\\\\\\n]|\\\\.)*\')' +
+  '|(<-->|<==>|-.->|==>|--o|--x|-->|---|===|-\\.-|:::)' +
+  '|\\b(flowchart|graph|sequenceDiagram|classDiagram|stateDiagram(?:-v2)?|erDiagram|gantt|pie|mindmap|timeline|gitGraph|journey|quadrantChart|xychart-beta|architecture-beta|subgraph|end|direction|participant|actor|activate|deactivate|loop|alt|else|opt|par|and|critical|option|break|rect|note|over|left of|right of|classDef|class|style|linkStyle|click|state|section|title|dateFormat|axisFormat|accTitle|accDescr|TD|TB|BT|RL|LR)\\b' +
+  '|\\b(\\d+(?:\\.\\d+)?)\\b',
+  'g'
+);
+
+function highlightMermaidCode(code) {
+  const src = String(code || '');
+  let out = '';
+  let last = 0;
+  let m;
+  MERMAID_HL_RE.lastIndex = 0;
+  while ((m = MERMAID_HL_RE.exec(src)) !== null) {
+    out += escapeHtml(src.slice(last, m.index));
+    const cls = m[1] ? 'mmd-cmt' : m[2] ? 'mmd-str' : m[3] ? 'mmd-op' : m[4] ? 'mmd-kwd' : 'mmd-num';
+    out += '<span class="' + cls + '">' + escapeHtml(m[0]) + '</span>';
+    last = m.index + m[0].length;
+  }
+  return out + escapeHtml(src.slice(last));
+}
 
 function detectMermaidTitle(code) {
   const lines = String(code || '').split(/\r?\n/);
@@ -198,6 +222,22 @@ export function createChatRich(ctx) {
   const copyText = ctx.copyText;
   const flashCopied = ctx.flashCopied || function () {};
 
+  function applyManualWidth(wrap, widthPx) {
+    const resetBtn = wrap.querySelector('.btn-mermaid-reset');
+    if (widthPx == null) {
+      wrap._mermaidWidth = null;
+      wrap.style.width = '';
+      if (resetBtn) resetBtn.hidden = true;
+      return;
+    }
+    const host = wrap.parentElement;
+    const maxW = Math.max(280, (host && host.clientWidth) ? host.clientWidth : 900);
+    const clamped = Math.round(Math.max(260, Math.min(maxW, widthPx)));
+    wrap._mermaidWidth = clamped;
+    wrap.style.width = clamped + 'px';
+    if (resetBtn) resetBtn.hidden = false;
+  }
+
   function setMermaidMode(wrap, mode) {
     const ready = wrap.dataset.mermaidReady === '1';
     const showDiagram = mode !== 'code' && ready;
@@ -207,19 +247,31 @@ export function createChatRich(ctx) {
     const stage = wrap.querySelector('.mermaid-stage');
     const pre = wrap.querySelector('pre.mermaid-source');
     const modeBtn = wrap.querySelector('.btn-mermaid-mode');
-    const copyBtn = wrap.querySelector('.btn-copy');
+    const wrapBtn = wrap.querySelector('.btn-wrap');
     const dlBtn = wrap.querySelector('.btn-mermaid-dl');
     const zoomBtn = wrap.querySelector('.btn-mermaid-zoom');
+    const resizeHandle = wrap.querySelector('.visual-page-resize');
+    const resetBtn = wrap.querySelector('.btn-mermaid-reset');
 
     if (stage) stage.hidden = !showDiagram;
     if (pre) pre.hidden = showDiagram;
-    if (copyBtn) copyBtn.hidden = showDiagram;
+    if (wrapBtn) wrapBtn.hidden = showDiagram;
     if (dlBtn) dlBtn.hidden = showDiagram;
     if (zoomBtn) zoomBtn.hidden = !ready;
+    if (resizeHandle) resizeHandle.hidden = !showDiagram;
+    if (resetBtn) resetBtn.hidden = !showDiagram || wrap._mermaidWidth == null;
+    if (!showDiagram) {
+      wrap.style.width = '';
+    } else if (wrap._mermaidWidth != null) {
+      applyManualWidth(wrap, wrap._mermaidWidth);
+    }
     if (modeBtn) {
       modeBtn.hidden = !ready;
-      modeBtn.title = showDiagram ? '源码' : '预览';
-      modeBtn.setAttribute('aria-label', modeBtn.title);
+      modeBtn.innerHTML = showDiagram
+        ? svgIcon('code') + '<span>源码</span>'
+        : svgIcon('diagram') + '<span>预览</span>';
+      modeBtn.title = showDiagram ? '查看 Mermaid 源码' : '返回图表预览';
+      modeBtn.setAttribute('aria-label', showDiagram ? '源码' : '预览');
       modeBtn.setAttribute('aria-pressed', String(!showDiagram));
     }
   }
@@ -365,7 +417,7 @@ export function createChatRich(ctx) {
       if (seq !== wrap._mermaidSeq || !wrap.isConnected) return;
       ensureMermaidTheme(mermaid);
 
-      // 流式输出尚未闭合或语法不合法时先静默保留源码，不弹破坏排版的报错图。
+      // 流式输出尚未闭合或语法不合法时先静默保留高亮源码，不弹破坏排版的报错图。
       if (typeof mermaid.parse === 'function') {
         const ok = await mermaid.parse(code, { suppressErrors: true });
         if (!ok) {
@@ -419,6 +471,42 @@ export function createChatRich(ctx) {
     }
   }
 
+  function installResizeHandle(wrap, handle) {
+    let drag = null;
+    handle.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0 || wrap.dataset.mermaidView === 'code') return;
+      e.preventDefault();
+      drag = { id: e.pointerId, startX: e.clientX, startW: wrap.getBoundingClientRect().width };
+      wrap.classList.add('visual-page-resizing');
+      handle.setPointerCapture(e.pointerId);
+    });
+    handle.addEventListener('pointermove', (e) => {
+      if (!drag || e.pointerId !== drag.id) return;
+      e.preventDefault();
+      applyManualWidth(wrap, drag.startW + (e.clientX - drag.startX));
+    });
+    const endDrag = (e) => {
+      if (!drag || e.pointerId !== drag.id) return;
+      drag = null;
+      wrap.classList.remove('visual-page-resizing');
+      if (handle.hasPointerCapture(e.pointerId)) handle.releasePointerCapture(e.pointerId);
+    };
+    handle.addEventListener('pointerup', endDrag);
+    handle.addEventListener('pointercancel', endDrag);
+    handle.addEventListener('lostpointercapture', endDrag);
+    handle.addEventListener('dblclick', () => applyManualWidth(wrap, null));
+    handle.addEventListener('keydown', (e) => {
+      if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+        e.preventDefault();
+        const curW = wrap.getBoundingClientRect().width;
+        applyManualWidth(wrap, curW + (e.key === 'ArrowRight' ? 40 : -40));
+      } else if (e.key === 'Home') {
+        e.preventDefault();
+        applyManualWidth(wrap, null);
+      }
+    });
+  }
+
   function enhanceMermaidBlock(wrap, role) {
     if (!wrap || wrap.dataset.mermaidInit === '1') return;
     if (role === 'user' || role === 'token') return;
@@ -433,7 +521,7 @@ export function createChatRich(ctx) {
     wrap._mermaidTitle = titleText;
     wrap.setAttribute('aria-label', titleText);
 
-    // Replace dark code-header with the same clean visual-page header used by HTML/SVG cards.
+    // Replace dark code-header with unified visual-page card header + clear labeled actions.
     const oldHeader = wrap.querySelector(':scope > .code-header');
     if (oldHeader) oldHeader.remove();
 
@@ -449,38 +537,58 @@ export function createChatRich(ctx) {
     identity.append(title, phase);
 
     const controls = document.createElement('div');
-    const modeBtn = document.createElement('button');
-    modeBtn.type = 'button';
-    modeBtn.className = 'code-btn visual-page-icon btn-mermaid-mode';
-    modeBtn.innerHTML = CARD_CODE_ICON;
-    modeBtn.title = '源码';
-    modeBtn.setAttribute('aria-label', '源码');
-    modeBtn.setAttribute('aria-pressed', 'false');
-    modeBtn.hidden = true;
+    controls.className = 'mermaid-controls';
 
-    const copyBtn = document.createElement('button');
-    copyBtn.type = 'button';
-    copyBtn.className = 'code-btn btn-copy';
-    copyBtn.textContent = '复制';
-    copyBtn.title = '复制源码';
-    copyBtn.hidden = true;
+    const wrapBtn = document.createElement('button');
+    wrapBtn.type = 'button';
+    wrapBtn.className = 'code-btn btn-wrap';
+    wrapBtn.innerHTML = svgIcon('wrap') + '<span>换行</span>';
+    wrapBtn.title = '切换自动换行';
+    wrapBtn.setAttribute('aria-label', '切换自动换行');
+    wrapBtn.hidden = true;
 
     const dlBtn = document.createElement('button');
     dlBtn.type = 'button';
     dlBtn.className = 'code-btn btn-mermaid-dl';
-    dlBtn.textContent = '下载';
+    dlBtn.innerHTML = svgIcon('down') + '<span>下载</span>';
     dlBtn.title = '下载 Mermaid 源码';
+    dlBtn.setAttribute('aria-label', '下载源码');
     dlBtn.hidden = true;
+
+    const modeBtn = document.createElement('button');
+    modeBtn.type = 'button';
+    modeBtn.className = 'code-btn btn-mermaid-mode';
+    modeBtn.innerHTML = svgIcon('code') + '<span>源码</span>';
+    modeBtn.title = '查看 Mermaid 源码';
+    modeBtn.setAttribute('aria-label', '源码');
+    modeBtn.setAttribute('aria-pressed', 'false');
+    modeBtn.hidden = true;
+
+    // Copy stays visible in both diagram and source modes so copying is always one click away.
+    const copyBtn = document.createElement('button');
+    copyBtn.type = 'button';
+    copyBtn.className = 'code-btn btn-copy';
+    copyBtn.innerHTML = svgIcon('copy') + '<span>复制</span>';
+    copyBtn.title = '复制 Mermaid 源码';
+    copyBtn.setAttribute('aria-label', '复制源码');
+
+    const resetBtn = document.createElement('button');
+    resetBtn.type = 'button';
+    resetBtn.className = 'code-btn visual-page-icon btn-mermaid-reset';
+    resetBtn.innerHTML = CARD_RESET_ICON;
+    resetBtn.title = '恢复自动宽度';
+    resetBtn.setAttribute('aria-label', '恢复自动宽度');
+    resetBtn.hidden = true;
 
     const zoomBtn = document.createElement('button');
     zoomBtn.type = 'button';
-    zoomBtn.className = 'code-btn visual-page-icon btn-mermaid-zoom';
-    zoomBtn.innerHTML = CARD_EXPAND_ICON;
-    zoomBtn.title = '展开预览';
+    zoomBtn.className = 'code-btn btn-mermaid-zoom';
+    zoomBtn.innerHTML = CARD_EXPAND_ICON + '<span>展开</span>';
+    zoomBtn.title = '展开大图预览';
     zoomBtn.setAttribute('aria-label', '展开预览');
     zoomBtn.hidden = true;
 
-    controls.append(modeBtn, copyBtn, dlBtn, zoomBtn);
+    controls.append(wrapBtn, dlBtn, modeBtn, copyBtn, resetBtn, zoomBtn);
     header.append(identity, controls);
 
     const viewport = document.createElement('div');
@@ -497,14 +605,24 @@ export function createChatRich(ctx) {
       pre = document.createElement('pre');
       pre.dataset.enhanced = '1';
     }
-    // Align source view with visual-page-source so light & dark themes remain crisp and consistent.
     pre.classList.add('visual-page-source', 'mermaid-source');
     const codeEl = document.createElement('code');
-    codeEl.textContent = rawCode;
+    if (rawCode.length > 20000) codeEl.textContent = rawCode;
+    else codeEl.innerHTML = highlightMermaidCode(rawCode);
     pre.replaceChildren(codeEl);
 
+    const resizeHandle = document.createElement('div');
+    resizeHandle.className = 'visual-page-resize';
+    resizeHandle.setAttribute('role', 'separator');
+    resizeHandle.setAttribute('aria-orientation', 'vertical');
+    resizeHandle.tabIndex = 0;
+    resizeHandle.title = '按住右侧边缘拖拽调整图表宽度，双击恢复自动宽度';
+    resizeHandle.setAttribute('aria-label', '拖拽调整图表宽度');
+    resizeHandle.hidden = true;
+    installResizeHandle(wrap, resizeHandle);
+
     viewport.append(stage, pre);
-    wrap.replaceChildren(header, viewport);
+    wrap.replaceChildren(header, viewport, resizeHandle);
 
     // makeBubble / repaintBubble 会在 enhanceBubbleContent 之后同步将子树挂入 #log，
     // 用微任务延迟启动可保证渲染启动时节点已在活 DOM 中。
@@ -520,6 +638,10 @@ export function createChatRich(ctx) {
     }
     if (btn.classList.contains('btn-mermaid-zoom')) {
       openMermaidModal(wrap);
+      return true;
+    }
+    if (btn.classList.contains('btn-mermaid-reset')) {
+      applyManualWidth(wrap, null);
       return true;
     }
     if (btn.classList.contains('btn-mermaid-dl')) {
