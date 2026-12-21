@@ -13,6 +13,28 @@ function currentProviderModels(boot,name){
   const media=boot.media_model?.provider===name?currentModelBadge('媒体',boot.media_model.model,'media'):null;
   return current||media?el('span',{class:'wb-current-models'},current,media):null;
 }
+function formatProviderTestSummary(res){
+  const parts=[`连接正常`,res.model,`${res.elapsed_ms} ms`];
+  const u=res.usage||{};
+  if(res.has_usage){
+    const tok=[];
+    if(u.input_tokens!=null)tok.push(`↑${u.input_tokens}`);
+    if(u.output_tokens!=null)tok.push(`↓${u.output_tokens}`);
+    if(u.cached_tokens)tok.push(`缓存 ${u.cached_tokens}`);
+    if(u.reasoning_tokens)tok.push(`思考 ${u.reasoning_tokens}`);
+    if(tok.length)parts.push(tok.join(' '));
+  }else{
+    parts.push('未返回 Token 统计');
+  }
+  if(res.reply_preview)parts.push(`回复：${res.reply_preview}`);
+  return parts.join(' · ');
+}
+function uniqueCloneName(baseName,existingNames){
+  const taken=new Set(existingNames||[]);
+  let candidate=`${baseName}-copy`,idx=2;
+  while(taken.has(candidate)){candidate=`${baseName}-copy-${idx++}`;}
+  return candidate;
+}
 
 export function createViews(context) {
   const {state,filter,render,showError,detail,closeDetail,confirmAction,dialog,closeDialog,submit,dirtyForm,errorOr,refreshBootstrap,chatControls,localFilters,managementModule}=context;
@@ -54,11 +76,24 @@ export function createViews(context) {
 
     /* Compact high-density provider list rows (replaces bulky old card wall) */
     const list=el('div',{class:'v3-sheet v3-provider-rows wb-provider-list'});
+    const existingNames=data.items.map(item=>item.name);
     for(const p of data.items){
       const currentBadges=currentProviderModels(state.boot,p.name);
       const current=state.boot.settings.values.chat_model?.split('|');
       const choices=el('select',{'aria-label':p.name+' 模型',class:'v3-provider-select'},p.models.map(m=>el('option',{value:m,selected:current?.[0]===p.name&&current?.[1]===m},m)));
       const row=el('article',{class:'v3-provider-row'});
+      const testOut=el('div',{class:'v3-provider-test-result','aria-live':'polite'});
+      const testBtn=button('测试',async()=>{
+        if(!choices.value)return;
+        testBtn.disabled=true;testBtn.textContent='测试中…';testOut.replaceChildren();
+        try{
+          const res=await wb('providers/test',{data:{name:p.name,model:choices.value}});
+          testOut.replaceChildren(message(formatProviderTestSummary(res),'success'));
+        }catch(e){showError(testOut,e);}
+        finally{testBtn.disabled=!p.models.length;testBtn.textContent='测试';}
+      });
+      testBtn.title='向当前选中模型发送极短真实对话测试连通性与耗时';
+      if(!p.models.length)testBtn.disabled=true;
       row.append(
         el('div',{class:'v3-provider-main'},
           el('div',{class:'v3-provider-title-line'},
@@ -72,11 +107,14 @@ export function createViews(context) {
         ),
         el('div',{class:'v3-provider-ops'},
           choices,
+          testBtn,
           button('用于对话',errorOr(row,async()=>{await wb('providers/select',{data:{target:'chat',provider:p.name,model:choices.value}});await refreshBootstrap();inlineState(row,'已设为对话模型');render();})),
           button('用于媒体',errorOr(row,async()=>{await wb('providers/select',{data:{target:'media',provider:p.name,model:choices.value}});await refreshBootstrap();inlineState(row,'已设为媒体模型');render();})),
+          button('复制',()=>providerForm(null,p,existingNames)),
           button('编辑',()=>providerForm(p)),
           button('删除',()=>confirmAction('删除提供商','删除后，依赖此提供商的默认模型需要重新选择。',()=>wb('providers/delete',{data:{name:p.name,confirm:true}})),'danger')
-        )
+        ),
+        testOut
       );
       row.dataset.providerSearch=[p.name,p.base_url,...p.models].join(' ').toLowerCase();
       if(!p.models.length)row.querySelectorAll('button').forEach(b=>{if(b.textContent.startsWith('用于'))b.disabled=true;});
@@ -98,20 +136,29 @@ export function createViews(context) {
     return page;
   }
 
-  function providerForm(provider) {
-    const p=provider||{name:'',base_url:'',models:[],api_format:'openai'};
+  function providerForm(provider,template=null,existingNames=null) {
+    const isClone=!provider&&!!template;
+    const p=provider||(template?{name:uniqueCloneName(template.name,existingNames),base_url:template.base_url||'',models:[...(template.models||[])],api_format:template.api_format||'openai'}:{name:'',base_url:'',models:[],api_format:'openai'});
+    const keyHint=provider?'留空保留已保存密钥；不会读取或回显明文。':isClone?'已复制基础配置与模型列表；出于安全原因不复制原密钥，请填入密钥。':'只写入服务器，不保存到浏览器。';
     const form=el('form',{},field('提供商名称','name',p.name),field('接口地址','base_url',p.base_url,'url','填写 API 地址，不要把密钥放入地址中。'),
       select('接口格式','api_format',state.providerFormats||['openai','openai_compatible','claude','gemini','vertex'],p.api_format),
-      field('API Key','api_key','','password',provider?'留空保留已保存密钥；不会读取或回显明文。':'只写入服务器，不保存到浏览器。'),
-      check('清除已保存密钥','clear_key'),field('已保存模型（每行一个）','models',p.models.join('\n'),'textarea'));
+      field('API Key','api_key','','password',keyHint),
+      provider?check('清除已保存密钥','clear_key'):null,
+      field('已保存模型（每行一个）','models',p.models.join('\n'),'textarea'));
     form.elements.api_key.autocomplete='new-password';
     const candidates=el('div',{class:'wb-model-candidates'});
+    const formTestOut=el('div',{class:'v3-provider-test-result','aria-live':'polite'});
+    const buildConnection=()=>{
+      const values=formData(form);
+      const connection={name:values.name.trim()||provider?.name||'新提供商',base_url:values.base_url,api_format:values.api_format,clear_key:!!values.clear_key};
+      if(values.api_key.trim())connection.api_key=values.api_key.trim();
+      if(!connection.base_url.trim())throw new Error('请先填写接口地址。');
+      return {values,connection};
+    };
     const fetchBtn=button('拉取候选模型',async()=>{
       fetchBtn.disabled=true;fetchBtn.textContent='正在连接…';candidates.replaceChildren();
       try{
-        const values=formData(form),connection={name:values.name.trim()||provider?.name||'新提供商',base_url:values.base_url,api_format:values.api_format,clear_key:values.clear_key};
-        if(values.api_key.trim())connection.api_key=values.api_key.trim();
-        if(!connection.base_url.trim())throw new Error('请先填写接口地址。');
+        const {connection}=buildConnection();
         const d=await wb('providers/fetch',{data:{name:provider?.name,connection}});
         const choices=el('div',{class:'wb-candidate-list'});const selected=new Set(form.elements.models.value.split('\n').map(s=>s.trim()).filter(Boolean));
         const candidateSet=new Set(d.models);
@@ -140,13 +187,27 @@ export function createViews(context) {
             })
           ));
       }catch(e){showError(candidates,e);}finally{fetchBtn.disabled=false;fetchBtn.textContent='拉取候选模型';}});
-    form.append(fetchBtn,candidates);
+    const formTestBtn=button('测试模型连通性',async()=>{
+      formTestBtn.disabled=true;formTestOut.replaceChildren();
+      try{
+        const {values,connection}=buildConnection();
+        const models=values.models.split('\n').map(s=>s.trim()).filter(Boolean);
+        const targetModel=models[0]||candidates.querySelector('input:checked')?.name||'';
+        if(!targetModel)throw new Error('请先在模型列表第 1 行填写或勾选一个模型，再测试连通性。');
+        formTestBtn.textContent=`测试中（${targetModel.slice(0,24)}）…`;
+        const res=await wb('providers/test',{data:{name:provider?.name,model:targetModel,connection:{...connection,models}}});
+        formTestOut.replaceChildren(message(formatProviderTestSummary(res),'success'));
+      }catch(e){showError(formTestOut,e);}
+      finally{formTestBtn.disabled=false;formTestBtn.textContent='测试模型连通性';}
+    });
+    formTestBtn.title='使用当前表单连接和模型列表第 1 行发送真实短对话测速';
+    form.append(actions(fetchBtn,formTestBtn),formTestOut,candidates);
     form.append(el('p',{class:'wb-note'},'删除当前正在使用的模型会清除对应默认选择，需要重新指定。'),actions(button('取消',closeDialog),el('button',{class:'wb-btn primary',type:'submit'},'保存配置')));
-    dirtyForm(form);form.onsubmit=e=>{e.preventDefault();submit(form,async d=>{
+    dirtyForm(form);if(isClone)state.dirty=true;form.onsubmit=e=>{e.preventDefault();submit(form,async d=>{
       const data={...d,create:!provider,original_name:provider?.name,models:d.models.split('\n').map(v=>v.trim()).filter(Boolean)};
       if(!d.api_key)delete data.api_key;
       await wb('providers/save',{data});form.elements.api_key.value='';state.dirty=false;closeDialog();await refreshBootstrap();await render();
-    });};dialog(provider?'编辑提供商':'添加提供商',form);
+    });};dialog(provider?'编辑提供商':isClone?`复制提供商 · ${template.name}`:'添加提供商',form);
   }
 
   function importExport(){

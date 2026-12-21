@@ -365,7 +365,8 @@ class Workbench:
             operations = {**{f'{kind}/{action}': self.document_action for kind in ('skills','memories') for action in ('create','update','rename','delete')}, **{f'conversations/{action}': self.conversation_action for action in ('create','create_child','switch','rename','archive','restore','reset_context','delete')},
                           'tasks/create': self.create_task, 'tasks/cancel': self.cancel_tasks,
                           'providers/save': self.save_provider, 'providers/delete': self.delete_provider,
-                          'providers/fetch': self.fetch_models, 'providers/select': self.select_model,
+                          'providers/fetch': self.fetch_models, 'providers/test': self.test_provider_model,
+                          'providers/select': self.select_model,
                           'providers/import': self.import_providers, 'providers/export': self.export_providers,
                           'mcp/save': self.save_mcp_server, 'mcp/delete': self.delete_mcp_server,
                           'mcp/toggle': self.toggle_mcp, 'mcp/test': self.test_mcp_server,
@@ -855,6 +856,81 @@ class Workbench:
         models,error=await self.ns['ModelClient'].fetch_knowledge_detailed(name,provider['api_key'],provider['base_url'],provider.get('api_format','openai'))
         if error: raise WorkbenchError(self.ns['redact_sensitive_text'](error),502)
         return {'models':models}
+
+    async def test_provider_model(self, data):
+        db = await self.db()
+        providers = await db.get_providers()
+        saved_name = str(data.get('name') or '')
+        saved_provider = providers.get(saved_name)
+        is_transient_conn = isinstance(data.get('connection'), dict)
+        if is_transient_conn:
+            name, base, key, conn_models, fmt = self.validate_provider(data['connection'], saved_provider)
+            self.ns['register_runtime_secret'](key)
+            provider = {'api_key': key, 'base_url': base, 'api_format': fmt, 'models': conn_models}
+        else:
+            name = saved_name
+            provider = saved_provider
+        if provider is None:
+            raise WorkbenchError('提供商不存在', 404)
+        model = str(data.get('model') or '').strip()
+        if not model:
+            candidates = provider.get('models') or []
+            model = str(candidates[0]).strip() if candidates else ''
+        if not model or len(model) >= 512:
+            raise WorkbenchError('请先填写或选择一个要测试的模型名称')
+        fmt = str(provider.get('api_format') or 'openai')
+        selected_key = self.ns['get_next_api_key'](name, provider.get('api_key', ''))
+        usage_sink = []
+        started = time.monotonic()
+        try:
+            reply, error = await asyncio.wait_for(
+                self.ns['ModelClient'].think_and_reply(
+                    prov_name=name,
+                    api_key=selected_key,
+                    base_url=provider['base_url'],
+                    model=model,
+                    system_prompt='',
+                    history=[{'role': 'user', 'content': 'Reply with OK.'}],
+                    max_tokens=32,
+                    api_format=fmt,
+                    usage_sink=usage_sink,
+                    conversation_context=False,
+                ),
+                timeout=30.0,
+            )
+        except asyncio.TimeoutError:
+            elapsed_ms = int(round((time.monotonic() - started) * 1000))
+            raise WorkbenchError(f'模型测试超时（{elapsed_ms} ms），请检查网络或接口地址。', 504) from None
+        except Exception as exc:
+            elapsed_ms = int(round((time.monotonic() - started) * 1000))
+            detail = self.ns['redact_sensitive_text'](str(exc))[:600]
+            raise WorkbenchError(f'模型测试失败（{elapsed_ms} ms）：{detail}', 502) from None
+        finally:
+            if is_transient_conn and name not in providers:
+                portal_mgr = self.ns.get('PortalManager')
+                if portal_mgr is not None:
+                    portal_mgr.remove_portal(name)
+        elapsed_ms = int(round((time.monotonic() - started) * 1000))
+        if error:
+            detail = self.ns['redact_sensitive_text'](str(error))[:600]
+            raise WorkbenchError(f'模型测试失败（{elapsed_ms} ms）：{detail}', 502)
+        usage = {}
+        if usage_sink:
+            raw_usage = usage_sink[-1]
+            for field in ('input_tokens', 'output_tokens', 'cached_tokens', 'reasoning_tokens', 'total_tokens'):
+                if raw_usage.get(field) is not None:
+                    usage[field] = int(raw_usage[field])
+        preview = ' '.join(str(reply or '').split())[:120]
+        return {
+            'ok': True,
+            'provider': name,
+            'model': model,
+            'api_format': fmt,
+            'elapsed_ms': elapsed_ms,
+            'reply_preview': preview,
+            'usage': usage,
+            'has_usage': bool(usage),
+        }
 
     async def select_model(self,data):
         target=data.get('target','chat'); name=str(data.get('provider') or ''); model=str(data.get('model') or '')
