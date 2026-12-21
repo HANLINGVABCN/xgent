@@ -121,7 +121,13 @@ async def boot_core() -> None:
     网页、CLI 回放、trigger 全部跟着陪葬。完整因果链见 runtime.py 顶部。
     """
     await UserDataManager.init()
-    await BotMemoryDB.get_instance()
+    db = await BotMemoryDB.get_instance()
+    try:
+        pruned = await db.prune_ephemeral_tables()
+        if sum(pruned.values()) > 0:
+            logger.info("🧹 已自动清理过期临时记录: %s", pruned)
+    except Exception as exc:
+        logger.warning("启动清理临时表跳过: %s", exc)
     from xgent_app.mcp_manager import get_mcp_manager
     get_mcp_manager().configure_hooks(
         db_provider=BotMemoryDB.get_instance,
@@ -269,7 +275,8 @@ async def _telegram_ready(app) -> None:
             # 漏发时用户随时可手动 /start；重复发送才是真正困扰用户的问题。
             _startup_menu_sent = True
             from xgent_app.telegram_presentation import telegram_label
-            with telegram_label('footer'):
+            from xgent_app.ui_history import telegram_shell_ui
+            with telegram_label('footer'), telegram_shell_ui(True):
                 await app.bot.send_message(
                     chat_id=notify_chat_id or BotConfig.AUTHORIZED_USER_ID,
                     text=(build_start_menu_text() if getattr(app.bot.send_message, '_xgent_native_labelled', False)

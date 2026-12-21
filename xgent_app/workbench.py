@@ -1215,6 +1215,10 @@ class Workbench:
                 cur = await conn.execute('SELECT MIN(ts),MAX(ts) FROM token_usage_stats')
                 first,last = await cur.fetchone(); await cur.close()
                 return float(first if first is not None else now), max(now,float(last or now))
+            if period == 'today':
+                now_dt = datetime.fromtimestamp(now, tz=zone)
+                start_day = now_dt.replace(hour=0, minute=0, second=0, microsecond=0)
+                return start_day.timestamp(), now
             if period in ('7','30','90'):
                 return now-int(period)*86400,now
             if period == 'custom':

@@ -470,6 +470,7 @@ class BotMemoryDB(ConversationStore):
         await conn.execute('CREATE INDEX IF NOT EXISTS idx_unauthorized_access_timestamp ON unauthorized_access_logs(timestamp)')
         await conn.execute('CREATE INDEX IF NOT EXISTS idx_trigger_tasks_status ON trigger_tasks(status)')
         await conn.execute('CREATE INDEX IF NOT EXISTS idx_trigger_tasks_next_run ON trigger_tasks(next_run_at)')
+        await conn.execute('CREATE INDEX IF NOT EXISTS idx_trigger_tasks_created ON trigger_tasks(created_at DESC, id DESC)')
         await conn.execute('CREATE INDEX IF NOT EXISTS idx_trigger_runs_delivery ON trigger_runs(status, delivered_at)')
         await conn.execute('CREATE INDEX IF NOT EXISTS idx_trigger_runs_task ON trigger_runs(task_id, created_at)')
         await conn.execute('CREATE INDEX IF NOT EXISTS idx_token_stats_ts ON token_usage_stats(ts)')
@@ -2313,6 +2314,45 @@ class BotMemoryDB(ConversationStore):
                   )
             ''', (now, now))
             return max(0, int(cursor.rowcount or 0))
+
+    async def prune_ephemeral_tables(self, now: Optional[float] = None) -> Dict[str, int]:
+        """安全清理长期堆积的过期临时表记录，绝不触碰对话历史、用量统计、封禁记录与活跃状态。"""
+        ts = float(time.time() if now is None else now)
+        counts = {'sessions': 0, 'session_migrations': 0, 'clients': 0, 'queue': 0, 'mutations': 0}
+        async with self._transaction() as conn:
+            cur = await conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
+            tables = {row['name'] for row in await cur.fetchall()}
+            await cur.close()
+            if 'web_login_sessions' in tables:
+                res = await conn.execute(
+                    'DELETE FROM web_login_sessions WHERE revoked=1 OR expires_at < ?',
+                    (ts - 7 * 86400,),
+                )
+                counts['sessions'] = max(0, int(res.rowcount or 0))
+            if 'web_session_migrations' in tables and 'web_login_sessions' in tables:
+                res = await conn.execute(
+                    'DELETE FROM web_session_migrations WHERE session_id NOT IN (SELECT id FROM web_login_sessions)'
+                )
+                counts['session_migrations'] = max(0, int(res.rowcount or 0))
+            if 'web_access_clients' in tables:
+                res = await conn.execute(
+                    'DELETE FROM web_access_clients WHERE blocked=0 AND failures=0 AND wait_until<=? AND last_seen<?',
+                    (ts, ts - 30 * 86400),
+                )
+                counts['clients'] = max(0, int(res.rowcount or 0))
+            if 'message_queue' in tables:
+                res = await conn.execute(
+                    "DELETE FROM message_queue WHERE status IN ('completed','cancelled','interrupted','edited','invalid') AND updated_at<?",
+                    (ts - 30 * 86400,),
+                )
+                counts['queue'] = max(0, int(res.rowcount or 0))
+            if 'conversation_mutation_requests' in tables:
+                res = await conn.execute(
+                    'DELETE FROM conversation_mutation_requests WHERE created_at<?',
+                    (ts - 7 * 86400,),
+                )
+                counts['mutations'] = max(0, int(res.rowcount or 0))
+        return counts
 
     async def close(self):
         """关闭连接"""

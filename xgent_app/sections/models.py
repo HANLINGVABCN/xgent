@@ -1809,17 +1809,25 @@ class ModelClient:
                 )
             except Exception as e:
                 err_text = str(e).lower()
-                # 思考参数被拒：去掉后重试一次，避免整轮对话失败。
+                # 思考参数被拒：去掉后重试一次；若中转同时不支持 stream_options，再兜底去掉 stream_options。
                 if ModelClient._is_thinking_rejection(err_text) and ModelClient._strip_thinking_params(
                     request_kwargs, thinking_params, prov_name, model
                 ):
                     if max_tokens is None:
                         request_kwargs.pop("max_tokens", None)
                     await ModelClient._before_request(history)
-                    stream = await ModelClient._chat_completions_api(client).create(
-                        **request_kwargs,
-                        stream_options={"include_usage": True}
-                    )
+                    try:
+                        stream = await ModelClient._chat_completions_api(client).create(
+                            **request_kwargs,
+                            stream_options={"include_usage": True}
+                        )
+                    except Exception as retry_err:
+                        retry_text = str(retry_err).lower()
+                        if "stream_options" not in retry_text and "include_usage" not in retry_text:
+                            raise
+                        logger.info(f"Provider {prov_name} does not support stream usage metadata; retrying without it")
+                        await ModelClient._before_request(history)
+                        stream = await ModelClient._chat_completions_api(client).create(**request_kwargs)
                 elif "stream_options" not in err_text and "include_usage" not in err_text:
                     raise
                 else:

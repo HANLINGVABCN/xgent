@@ -21,7 +21,7 @@ async def main():
     await ns['UserDataManager'].save_config('model_price_table',{'merged':{'input':2,'output':4,'cached':.5}})
     d=await w.usage({'range':'custom','start_date':'2023-01-01','end_date':'2023-01-01'})
     expected=ns['_compute_cost']({'input':2000,'output':400,'cached':800},ns['_model_price']('merged',ns['_get_price_table']()))
-    all_data=await w.usage({'range':'all'});week=await w.usage({'range':'7'})
+    all_data=await w.usage({'range':'all'});week=await w.usage({'range':'7'});today_bounds=await w.usage_range({'range':'today'})
     zero=await w.usage_range({'start':0,'end':0})
     invalid=0
     for value in [{'range':'custom','start_date':'2023-02-30','end_date':'2023-03-01'},{'range':'custom','start_date':'2023-02-01','end_date':'2023-01-01'},{'range':'fake'}]:
@@ -30,7 +30,7 @@ async def main():
     print(json.dumps({'summary':d['summary'],'expected':expected,'per_model':d['per_model'],'records':d['records'],
         'all_count':all_data['summary']['count'],'missing':all_data['missing_prices'],'all_cost':all_data['summary']['cost'],
         'bucket':all_data['bucket'],'week_count':week['summary']['count'],'start':d['start'],'correct_start':start,'end':d['end'],
-        'zero':zero,'invalid':invalid}))
+        'today_span':today_bounds[1]-today_bounds[0],'zero':zero,'invalid':invalid}))
     await db.close()
 asyncio.run(main())
 ''')
@@ -45,13 +45,14 @@ asyncio.run(main())
     assert result['missing']==['outside'] and result['all_cost'] is None
     assert result['start']==result['correct_start'] and result['start']+86399<result['end']<result['start']+86400
     assert result['zero']==[0,0] and result['invalid']==3
+    assert 0<=result['today_span']<86400
 
 
 def test_usage_range_buttons_always_show_dates_and_detail_paging(browser_context,workspace_url):
     expect=pytest.importorskip('playwright.sync_api').expect
     page=browser_context.new_page();errors=[];page.on('pageerror',lambda e:errors.append(str(e)))
     ready(page,workspace_url['url'],'usage')
-    for name in ['最近 30 天','最近 90 天','全部','最近 7 天']:
+    for name in ['今天','最近 30 天','最近 90 天','全部','最近 7 天']:
         with page.expect_response(lambda r:'/api/workbench/usage?' in r.url):
             page.get_by_role('button',name=name,exact=True).click()
         expect(page.get_by_role('button',name=name,exact=True)).to_have_attribute('aria-pressed','true')
@@ -59,6 +60,8 @@ def test_usage_range_buttons_always_show_dates_and_detail_paging(browser_context
         assert page.locator('[name=end_date]').input_value()
         assert page.locator('[name=start_date]').evaluate('(n)=>n.readOnly')
         expect(page.locator('.wb-range-exact')).to_contain_text('Asia/Shanghai')
+    with page.expect_response(lambda r:'/api/workbench/usage?' in r.url):
+        page.get_by_role('button',name='刷新',exact=True).click()
     page.get_by_role('button',name='自定义范围',exact=True).click()
     page.locator('[name=start_date]').fill('2020-01-02');page.locator('[name=end_date]').fill('2020-01-01')
     page.get_by_role('button',name='应用日期',exact=True).click()
