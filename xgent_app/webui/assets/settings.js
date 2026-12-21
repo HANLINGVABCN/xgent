@@ -1,4 +1,4 @@
-import {el,button,field,select,check,wb,api,message,tag} from './components.js';
+import {el,button,field,select,check,wb,api,message,tag,query,bytes,copyText,inlineState} from './components.js';
 import {readPreference,writePreference} from './ui.js';
 import {themePicker} from './theme-settings.js';
 import {allowCredentialAutofill} from './input-policy.js';
@@ -293,6 +293,85 @@ export async function settingsView({logout,boot,state,render,dialog,closeDialog,
     ));
     opsCard.classList.add('wb-ops-card');
     botGrid.append(opsCard);
+
+    /* ===== 运行日志与模型报错追踪（只读、已脱敏） ===== */
+    const logSource=el('select',{'aria-label':'日志来源'},
+      el('option',{value:'server'},'服务运行日志 (xgent_server.log)'),
+      el('option',{value:'trace_errors'},'模型报错追踪 (trace)'));
+    const logLevel=el('select',{'aria-label':'日志级别'},
+      el('option',{value:'all'},'全部级别'),
+      el('option',{value:'warning'},'仅警告与错误'),
+      el('option',{value:'error'},'仅错误'));
+    const logLimit=el('select',{'aria-label':'显示行数'},
+      el('option',{value:'100'},'最近 100 行'),
+      el('option',{value:'200',selected:true},'最近 200 行'),
+      el('option',{value:'500'},'最近 500 行'));
+    const logSearch=el('input',{type:'search',placeholder:'筛选日志关键词…','aria-label':'筛选日志关键词'});
+    const autoCheck=check('自动刷新 (5s)','auto_refresh',false);
+    const autoInput=autoCheck.querySelector('input');
+    const logMeta=el('p',{class:'wb-note wb-log-meta'},'正在读取日志…');
+    const logPre=el('pre',{class:'wb-pre wb-log-viewer',tabindex:'0','aria-label':'实时运行日志'},'');
+    const logFeedback=el('div',{'aria-live':'polite'});
+    let lastLogText='',logTimer=null,logTimerActive=false;
+    const stopLogTimer=()=>{if(logTimer){clearInterval(logTimer);logTimer=null;}logTimerActive=false;};
+    async function loadLogs({silent=false}={}){
+      if(!logPre.isConnected){stopLogTimer();return;}
+      logLevel.hidden=logSource.value!=='server';
+      if(!silent){logMeta.textContent='正在读取日志…';logFeedback.replaceChildren();}
+      try{
+        const res=await wb('system/logs'+query({source:logSource.value,level:logLevel.value,q:logSearch.value.trim(),lines:logLimit.value}));
+        if(!logPre.isConnected)return;
+        const lines=res.lines||[];
+        lastLogText=lines.join('\n');
+        logMeta.textContent=`${res.path} · ${bytes(res.file_size)} · 显示 ${lines.length} / 匹配 ${res.matched} 行（扫描尾部 ${res.total_scanned} 行，已自动脱敏）`;
+        logPre.replaceChildren();
+        if(!lines.length){
+          logPre.textContent=logSource.value==='trace_errors'?'最近未检测到模型报错记录。':'没有匹配的日志行。';
+        }else{
+          const frag=document.createDocumentFragment();
+          for(const line of lines){
+            const span=document.createElement('span');
+            span.className='wb-log-line'+((line.includes(' - ERROR - ')||line.includes(' - CRITICAL - ')||logSource.value==='trace_errors')?' is-err':line.includes(' - WARNING - ')?' is-warn':'');
+            span.textContent=line+'\n';
+            frag.append(span);
+          }
+          logPre.append(frag);
+          logPre.scrollTop=logPre.scrollHeight;
+        }
+      }catch(err){
+        if(!logPre.isConnected)return;
+        logFeedback.replaceChildren(message(err.message||'读取日志失败'));
+      }
+    }
+    const refreshLogsBtn=button('刷新日志',()=>loadLogs());
+    const copyLogsBtn=button('复制当前日志',async()=>{
+      if(!lastLogText)return;
+      try{await copyText(lastLogText);inlineState(logFeedback,'已复制当前显示的日志片段');}
+      catch(e){logFeedback.replaceChildren(message(e.message));}
+    });
+    const dlLogsBtn=button('下载日志片段',()=>{
+      if(!lastLogText)return;
+      const url=URL.createObjectURL(new Blob([lastLogText+'\n'],{type:'text/plain;charset=utf-8'}));
+      const a=el('a',{href:url,download:`xgent-${logSource.value}.log`});
+      document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),10000);
+    });
+    logSource.onchange=logLevel.onchange=logLimit.onchange=()=>loadLogs();
+    let logSearchTimer=null;
+    logSearch.oninput=()=>{clearTimeout(logSearchTimer);logSearchTimer=setTimeout(()=>loadLogs(),250);};
+    autoInput.onchange=()=>{
+      stopLogTimer();
+      if(autoInput.checked){
+        logTimerActive=true;
+        logTimer=setInterval(()=>{if(!logPre.isConnected){stopLogTimer();return;}if(!document.hidden&&logTimerActive)loadLogs({silent:true});},5000);
+      }
+    };
+    const logCard=el('section',{class:'wb-card wb-log-card'},
+      el('div',{class:'wb-card-head'},el('h3',{},'运行日志与最近报错'),actions(autoCheck,refreshLogsBtn,copyLogsBtn,dlLogsBtn)),
+      el('div',{class:'wb-log-controls'},logSource,logLevel,logLimit,logSearch),
+      logMeta,logFeedback,logPre
+    );
+    page.insertBefore(logCard,diagHost);
+    loadLogs();
     return page;
   }
 

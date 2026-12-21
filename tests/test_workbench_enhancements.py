@@ -230,6 +230,81 @@ asyncio.run(run())
         self.assertIn('gpt-5', result['csv_text'])
         self.assertIn('合计（1 次调用）', result['csv_text'])
 
+    def test_system_logs_redaction_filtering_and_mcp_tool_call(self):
+        result = self.run_probe(self.SECTIONS_PREAMBLE + r'''
+import asyncio
+from pathlib import Path
+from unittest.mock import AsyncMock
+from xgent_app.workbench import Workbench, WorkbenchError
+
+async def run():
+    await ns['UserDataManager'].init()
+    w = Workbench(ns)
+    db = await w.db()
+    ns['register_runtime_secret']('sk-TOPSECRET-LOG-LEAK-888')
+
+    server_log = Path(ns['DATA_PATHS'].logs) / 'xgent_server.log'
+    server_log.parent.mkdir(parents=True, exist_ok=True)
+    server_log.write_text(
+        "2026-12-21 12:00:00,000 - [Bot] - INFO - normal startup ok\n"
+        "2026-12-21 12:00:01,000 - [Bot] - WARNING - rate limit warning key=sk-TOPSECRET-LOG-LEAK-888\n"
+        "2026-12-21 12:00:02,000 - [Bot] - ERROR - upstream fatal failure\n",
+        encoding='utf-8',
+    )
+    trace_log = Path(ns['FULL_TRACE_LOG_FILE'])
+    trace_log.write_text(
+        json.dumps({'ts': '2026-12-21T12:00:03', 'event': 'model_request', 'model': 'gpt-5'}) + '\n' +
+        json.dumps({'ts': '2026-12-21T12:00:04', 'event': 'model_error', 'provider': 'Demo', 'model': 'gpt-5', 'status_code': 503, 'error': 'busy sk-TOPSECRET-LOG-LEAK-888'}) + '\n',
+        encoding='utf-8',
+    )
+
+    all_logs = await w.handle('GET', 'system/logs', {'source': 'server', 'level': 'all'})
+    err_only = await w.handle('GET', 'system/logs', {'source': 'server', 'level': 'error'})
+    warn_q = await w.handle('GET', 'system/logs', {'source': 'server', 'level': 'warning', 'q': 'rate limit'})
+    trace_errs = await w.handle('GET', 'system/logs', {'source': 'trace_errors'})
+
+    # MCP call_mcp_tool test via mocked manager
+    mgr = w._mcp_manager()
+    orig_call = mgr.call_tool
+    mgr.call_tool = AsyncMock(return_value={
+        'server': 'demo', 'tool': 'echo', 'elapsed_seconds': 0.12,
+        'result': {'isError': False, 'content': [{'type': 'text', 'text': 'hello sk-TOPSECRET-LOG-LEAK-888'}]},
+    })
+    try:
+        mcp_ok = await w.handle('POST', 'mcp/call', {'name': 'demo', 'tool': 'echo', 'arguments': {'msg': 'hi'}})
+        bad_args = False
+        try:
+            await w.handle('POST', 'mcp/call', {'name': 'demo', 'tool': 'echo', 'arguments': ['not-an-obj']})
+        except WorkbenchError:
+            bad_args = True
+    finally:
+        mgr.call_tool = orig_call
+        await db.close()
+
+    print(json.dumps({
+        'all_count': len(all_logs['lines']),
+        'err_count': len(err_only['lines']),
+        'warn_lines': warn_q['lines'],
+        'trace_lines': trace_errs['lines'],
+        'log_secret_leaked': 'sk-TOPSECRET-LOG-LEAK-888' in json.dumps(warn_q) + json.dumps(trace_errs),
+        'mcp_ok': mcp_ok,
+        'mcp_secret_leaked': 'sk-TOPSECRET-LOG-LEAK-888' in json.dumps(mcp_ok),
+        'bad_args': bad_args,
+    }))
+
+asyncio.run(run())
+''')
+        self.assertGreaterEqual(result['all_count'], 3)
+        self.assertEqual(result['err_count'], 1)
+        self.assertEqual(len(result['warn_lines']), 1)
+        self.assertEqual(len(result['trace_lines']), 1)
+        self.assertIn('HTTP 503', result['trace_lines'][0])
+        self.assertFalse(result['log_secret_leaked'])
+        self.assertTrue(result['mcp_ok']['ok'])
+        self.assertIn('hello', result['mcp_ok']['text'])
+        self.assertFalse(result['mcp_secret_leaked'])
+        self.assertTrue(result['bad_args'])
+
 
 if __name__ == '__main__':
     unittest.main()

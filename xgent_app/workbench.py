@@ -127,7 +127,7 @@ class Workbench:
                 raise WorkbenchError('更新接口不存在',404)
             except ValueError as exc:raise WorkbenchError(str(exc),409) from exc
         version_operation = resource in {'artifacts/versions', 'artifacts/version_preview', 'artifacts/version_download', 'artifacts/restore_version'}
-        navigation = resource in {'conversations', 'global-search'} or resource.startswith(('conversations/', 'conversation-groups','data/')) or resource in {'tasks','tasks/cancel','skills','memories','mcp','prompts','tools'} or resource.startswith(('skills/','memories/','mcp/','prompts/','tools/'))
+        navigation = resource in {'conversations', 'global-search', 'system/logs'} or resource.startswith(('conversations/', 'conversation-groups','data/')) or resource in {'tasks','tasks/cancel','skills','memories','mcp','prompts','tools'} or resource.startswith(('skills/','memories/','mcp/','prompts/','tools/'))
         cid = None if navigation else data.get('conversation_id')
         conversation_export = resource == 'conversations/export'
         if conversation_export:
@@ -365,7 +365,7 @@ class Workbench:
                           'tasks': self.tasks, 'artifacts': self.artifacts, 'providers': self.providers,
                           'mcp': self.mcp_servers, 'prompts': self.prompts, 'tools': self.tools_catalog,
                           'skills': self.skills, 'memories': self.memories, 'usage': self.usage, 'usage/records': self.usage_records, 'usage/export': self.export_usage_csv,
-                          'artifacts/preview': self.artifact_preview, 'artifacts/cover': self.artifact_cover, 'settings/blacklist': self.blacklist, 'settings': self.read_settings}
+                          'artifacts/preview': self.artifact_preview, 'artifacts/cover': self.artifact_cover, 'settings/blacklist': self.blacklist, 'settings': self.read_settings, 'system/logs': self.system_logs}
         else:
             operations = {**{f'{kind}/{action}': self.document_action for kind in ('skills','memories') for action in ('create','update','rename','delete')}, **{f'conversations/{action}': self.conversation_action for action in ('create','create_child','switch','rename','archive','restore','reset_context','delete')},
                           'tasks/create': self.create_task, 'tasks/cancel': self.cancel_tasks,
@@ -377,6 +377,7 @@ class Workbench:
                           'providers/import': self.import_providers, 'providers/export': self.export_providers,
                           'mcp/save': self.save_mcp_server, 'mcp/delete': self.delete_mcp_server,
                           'mcp/toggle': self.toggle_mcp, 'mcp/test': self.test_mcp_server,
+                          'mcp/call': self.call_mcp_tool,
                           'mcp/refresh': self.refresh_mcp, 'mcp/import': self.import_mcp_servers,
                           'mcp/export': self.export_mcp_servers,
                           'prompts/save': self.save_prompt, 'prompts/reset': self.reset_prompt,
@@ -1661,6 +1662,135 @@ class Workbench:
             raise WorkbenchError(str(exc), 400) from None
         except McpError as exc:
             raise WorkbenchError(str(exc), 400) from None
+
+    async def call_mcp_tool(self, data):
+        from .mcp_client import McpError
+        from .mcp_config import McpConfigError
+        server_name = str(data.get('name') or '').strip()
+        tool_name = str(data.get('tool') or '').strip()
+        arguments = data.get('arguments')
+        if not server_name or not tool_name:
+            raise WorkbenchError('缺少 MCP 服务器名称或工具名称。', 400)
+        if arguments is None:
+            arguments = {}
+        if not isinstance(arguments, dict):
+            raise WorkbenchError('工具参数必须是 JSON 对象。', 400)
+        mgr = self._mcp_manager()
+        try:
+            res = await mgr.call_tool(server_name, tool_name, arguments, db=await self.db())
+        except (McpConfigError, McpError) as exc:
+            raise WorkbenchError(self.ns['redact_sensitive_text'](str(exc)), 400) from None
+        raw_result = res.get('result')
+        is_error = bool(raw_result.get('isError')) if isinstance(raw_result, dict) else False
+        redacted_text = self.ns['redact_sensitive_text'](
+            json.dumps(raw_result, ensure_ascii=False, indent=2)
+            if not isinstance(raw_result, str) else raw_result
+        )
+        # Also extract human-readable text blocks if standard MCP content array
+        text_parts = []
+        if isinstance(raw_result, dict) and isinstance(raw_result.get('content'), list):
+            for part in raw_result['content']:
+                if isinstance(part, dict) and part.get('type') == 'text' and isinstance(part.get('text'), str):
+                    text_parts.append(self.ns['redact_sensitive_text'](part['text']))
+        return {
+            'ok': True,
+            'server': res.get('server', server_name),
+            'tool': res.get('tool', tool_name),
+            'elapsed_seconds': res.get('elapsed_seconds', 0),
+            'is_error': is_error,
+            'text': '\n\n'.join(text_parts) if text_parts else '',
+            'raw_json': redacted_text[:100000],
+        }
+
+    async def system_logs(self, data):
+        source = str(data.get('source') or 'server').strip().lower()
+        if source not in {'server', 'trace_errors'}:
+            raise WorkbenchError('不支持的日志来源（仅支持 server / trace_errors）', 400)
+        level = str(data.get('level') or 'all').strip().lower()
+        if level not in {'all', 'warning', 'error'}:
+            raise WorkbenchError('不支持的日志级别筛选', 400)
+        keyword = str(data.get('q') or '').strip()[:200].lower()
+        try:
+            limit = max(20, min(1000, int(data.get('lines') or 200)))
+        except (TypeError, ValueError):
+            limit = 200
+
+        if source == 'server':
+            log_path = Path(self.ns['DATA_PATHS'].logs) / 'xgent_server.log'
+        else:
+            log_path = Path(self.ns.get('FULL_TRACE_LOG_FILE') or (Path(self.ns['DATA_PATHS'].logs) / 'xgent_full_trace.log'))
+
+        display_path = self.ns['to_display_path'](str(log_path)) if 'to_display_path' in self.ns else str(log_path)
+        if not log_path.is_file():
+            return {
+                'ok': True, 'source': source, 'path': display_path, 'file_size': 0,
+                'total_scanned': 0, 'matched': 0, 'lines': [], 'truncated': False,
+            }
+
+        max_tail_bytes = 512 * 1024
+        redact = self.ns['redact_sensitive_text']
+
+        def _read_tail():
+            size = log_path.stat().st_size
+            truncated = size > max_tail_bytes
+            with log_path.open('rb') as fh:
+                if truncated:
+                    fh.seek(size - max_tail_bytes)
+                raw = fh.read()
+            text = raw.decode('utf-8', errors='replace')
+            all_lines = text.splitlines()
+            if truncated and all_lines:
+                all_lines = all_lines[1:]
+            return size, truncated, all_lines
+
+        file_size, truncated, raw_lines = await asyncio.to_thread(_read_tail)
+        matched_lines = []
+        if source == 'server':
+            for line in raw_lines:
+                if level == 'error' and ' - ERROR - ' not in line and ' - CRITICAL - ' not in line:
+                    continue
+                if level == 'warning' and ' - WARNING - ' not in line and ' - ERROR - ' not in line and ' - CRITICAL - ' not in line:
+                    continue
+                safe = redact(line)
+                if keyword and keyword not in safe.lower():
+                    continue
+                matched_lines.append(safe)
+        else:
+            for line in raw_lines:
+                if not line.strip():
+                    continue
+                try:
+                    entry = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(entry, dict):
+                    continue
+                ev = str(entry.get('event') or '')
+                has_err = 'error' in ev.lower() or bool(entry.get('error'))
+                if not has_err:
+                    continue
+                ts = str(entry.get('ts') or entry.get('timestamp') or '')
+                prov = str(entry.get('provider') or entry.get('provider_format') or '')
+                model = str(entry.get('model') or '')
+                code = entry.get('status_code')
+                err_text = str(entry.get('error') or '')[:800]
+                prefix = ' · '.join(bit for bit in (ts, ev, f'{prov}/{model}'.strip('/'), f'HTTP {code}' if code else '') if bit)
+                formatted = redact(f'{prefix} | {err_text}' if prefix else err_text)
+                if keyword and keyword not in formatted.lower():
+                    continue
+                matched_lines.append(formatted)
+
+        sliced = matched_lines[-limit:]
+        return {
+            'ok': True,
+            'source': source,
+            'path': display_path,
+            'file_size': file_size,
+            'total_scanned': len(raw_lines),
+            'matched': len(matched_lines),
+            'lines': sliced,
+            'truncated': truncated or len(matched_lines) > limit,
+        }
 
     async def refresh_mcp(self, data):
         from .mcp_config import McpConfigError

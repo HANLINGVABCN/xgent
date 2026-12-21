@@ -105,6 +105,26 @@ function transportLabel(transport) {
   return {stdio:'stdio', streamable_http:'Streamable HTTP', sse:'SSE'}[transport] || transport || 'stdio';
 }
 
+function schemaSampleJson(schema) {
+  const props = schema && typeof schema === 'object' && schema.properties && typeof schema.properties === 'object'
+    ? schema.properties : {};
+  const required = new Set(Array.isArray(schema?.required) ? schema.required : []);
+  const sample = {};
+  const keys = Object.keys(props);
+  const pickKeys = required.size ? keys.filter(k => required.has(k)) : keys.slice(0, 4);
+  for (const key of pickKeys) {
+    const def = props[key] || {};
+    if ('default' in def) sample[key] = def.default;
+    else if (Array.isArray(def.enum) && def.enum.length) sample[key] = def.enum[0];
+    else if (def.type === 'number' || def.type === 'integer') sample[key] = 0;
+    else if (def.type === 'boolean') sample[key] = false;
+    else if (def.type === 'array') sample[key] = [];
+    else if (def.type === 'object') sample[key] = {};
+    else sample[key] = '';
+  }
+  return JSON.stringify(sample, null, 2);
+}
+
 function serverToEditableJson(srv) {
   const transport = srv.transport || 'streamable_http';
   const body = {transport};
@@ -259,6 +279,66 @@ export async function mcpSection(page, data, ctx) {
           onclick:()=>copyText(tool.wire_name).then(()=>inlineState(row,'已复制工具名称')).catch(()=>{}),
         }, tool.wire_name);
 
+        // Online single-tool live tester
+        const trySample = schemaSampleJson(tool.inputSchema);
+        const tryArea = el('textarea',{
+          class:'wb-mcp-try-args',
+          rows:4,
+          spellcheck:'false',
+          'aria-label':`${tool.name} 试调 JSON 参数`,
+        });
+        tryArea.value = trySample;
+        const tryOut = el('div',{class:'wb-mcp-try-result','aria-live':'polite'});
+        const tryRunBtn = button('执行试调', async () => {
+          let parsedArgs;
+          try {
+            const raw = tryArea.value.trim();
+            parsedArgs = raw ? JSON.parse(raw) : {};
+            if (!parsedArgs || typeof parsedArgs !== 'object' || Array.isArray(parsedArgs)) {
+              throw new Error('参数必须是 JSON 对象，例如 {}');
+            }
+          } catch (e) {
+            tryOut.replaceChildren(message('参数 JSON 无效：' + e.message));
+            return;
+          }
+          tryRunBtn.disabled = true; tryRunBtn.textContent = '执行中…';
+          tryOut.replaceChildren(message('正在调用 MCP 工具…', 'loading'));
+          try {
+            const res = await wb('mcp/call', {data:{name:srv.name, tool:tool.name, arguments:parsedArgs}});
+            const badge = message(
+              `${res.is_error ? '工具返回错误标记' : '调用成功'} · 耗时 ${res.elapsed_seconds}s`,
+              res.is_error ? 'error' : 'success'
+            );
+            const blocks = [badge];
+            if (res.text) {
+              blocks.push(el('pre',{class:'wb-pre wb-mcp-try-output'}, res.text));
+            }
+            if (res.raw_json && (!res.text || res.raw_json !== res.text)) {
+              blocks.push(el('details',{class:'wb-mcp-schema'},
+                el('summary',{}, res.text ? '查看原始 JSON 返回' : '返回结果 (JSON)'),
+                el('pre',{class:'wb-pre wb-mcp-try-output'}, res.raw_json)
+              ));
+            }
+            tryOut.replaceChildren(...blocks);
+          } catch (e) {
+            tryOut.replaceChildren(message(e.message || '工具调用失败'));
+          } finally {
+            tryRunBtn.disabled = false; tryRunBtn.textContent = '执行试调';
+          }
+        }, 'primary');
+        if (!srv.enabled || !tool.enabled) {
+          tryRunBtn.title = !srv.enabled ? '服务器已停用，启用后可试调' : '工具已禁用，启用后可试调';
+        }
+        const tryDetails = el('details',{class:'wb-mcp-schema wb-mcp-try'},
+          el('summary',{},'在线试调此工具'),
+          el('div',{class:'wb-mcp-try-body'},
+            el('p',{class:'wb-note'},'输入 JSON 参数对象后点击执行，会真实调用远端/本地 MCP 工具（结果自动脱敏）。'),
+            tryArea,
+            actions(tryRunBtn, button('重置示例参数', () => { tryArea.value = trySample; tryOut.replaceChildren(); })),
+            tryOut
+          )
+        );
+
         row.append(
           el('div',{class:'wb-mcp-tool-head'}, toggleLabel, wireCode),
           tool.description ? el('p',{class:'wb-mcp-tool-desc'}, tool.description) : null,
@@ -266,7 +346,8 @@ export async function mcpSection(page, data, ctx) {
           el('details',{class:'wb-mcp-schema'},
             el('summary',{},'查看参数 Schema'),
             el('pre',{class:'wb-pre'}, JSON.stringify(tool.inputSchema || {}, null, 2))
-          )
+          ),
+          tryDetails
         );
         list.append(row);
       }

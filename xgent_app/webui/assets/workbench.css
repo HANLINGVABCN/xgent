@@ -1193,6 +1193,28 @@ body.wb-detail-open { grid-template-columns:var(--sidebar) minmax(0,1fr) var(--d
 .v3-provider-test-result { flex:1 0 100%; margin-top:2px; }
 .v3-provider-test-result:empty { display:none; }
 
+/* System Log Viewer & MCP Live Tester */
+.wb-log-card { display:flex; flex-direction:column; gap:10px; }
+.wb-log-controls { display:flex; flex-wrap:wrap; align-items:center; gap:8px; }
+.wb-log-controls select,.wb-log-controls input[type=search] { min-height:32px; font-size:12.5px; }
+.wb-log-controls input[type=search] { flex:1 1 180px; }
+.wb-log-meta { margin:0; font-size:12px; }
+.wb-log-viewer {
+  max-height:400px; overflow:auto; margin:0; padding:12px 14px;
+  font-size:12px; line-height:1.55; white-space:pre-wrap; word-break:break-word;
+  background:var(--surface-2); border:1px solid var(--line); border-radius:var(--r-md);
+}
+.wb-log-line.is-err { color:var(--danger); font-weight:550; }
+.wb-log-line.is-warn { color:var(--warn); }
+.wb-mcp-try-body { display:flex; flex-direction:column; gap:8px; padding-top:8px; }
+.wb-mcp-try-args {
+  width:100%; font-family:var(--font-mono); font-size:12px; line-height:1.45;
+  padding:8px 10px; border:1px solid var(--line-2); border-radius:8px;
+  background:var(--surface); color:var(--text); resize:vertical;
+}
+.wb-mcp-try-result:empty { display:none; }
+.wb-mcp-try-output { max-height:260px; overflow:auto; margin-top:6px; font-size:12px; }
+
 /* Protection & Health 2-col layouts */
 .v3-protection-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:14px; align-items:start; }
 .v3-protection-grid>.wb-access-policy { grid-column:1/-1; }
