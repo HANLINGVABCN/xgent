@@ -228,6 +228,137 @@ class DataParts:
                 "file_count": 1, "size_is_estimate": True,
                 "files": [{"name": "backup_parts/" + category + ".jsonl", "size": size, "virtual": True}]}
 
+    def measure_all(self, categories=PART_CATEGORIES):
+        """Measure all requested part categories using a single DB connection & single dbstat scan."""
+        categories = tuple(categories)
+        for category in categories:
+            if category not in PART_CATEGORIES:
+                raise ValueError("未知的可独立导入部分")
+        env_path = self.root / ".env"
+        if self.database.is_symlink() or env_path.is_symlink():
+            raise ValueError("分类数据文件不能是符号链接")
+
+        env_exists = env_path.is_file()
+        env_parsed = env_values(env_path.read_text(encoding="utf-8-sig")) if env_exists else {}
+
+        manager = (
+            closing(sqlite3.connect(self.database.resolve().as_uri() + "?mode=ro", uri=True))
+            if self.database.is_file()
+            else nullcontext(None)
+        )
+        results = {}
+        with manager as conn:
+            if conn is not None:
+                conn.execute("BEGIN")
+            tables = (
+                {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                if conn is not None else set()
+            )
+            has_config = "config" in tables
+            has_providers = "providers" in tables
+            version_row = (
+                conn.execute("SELECT value FROM config WHERE key='conversation_schema_version'").fetchone()
+                if has_config else None
+            )
+            schema_version = int(json.loads(version_row[0])) if version_row else 0
+
+            # Pre-group config rows by category in one scan.
+            config_by_cat = {cat: [] for cat in categories}
+            if has_config:
+                for key, value in conn.execute("SELECT key,value FROM config ORDER BY key"):
+                    cat = config_part(key)
+                    if cat in config_by_cat:
+                        config_by_cat[cat].append((key, value))
+
+            # Pre-read providers once if needed.
+            provider_cols = (
+                {row[1] for row in conn.execute("PRAGMA table_info(providers)")}
+                if has_providers else set()
+            )
+            provider_rows_cache = {}
+            if has_providers and any(c in ("secrets", "ai_config") for c in categories):
+                for cat in ("secrets", "ai_config"):
+                    if cat not in categories:
+                        continue
+                    wanted = (
+                        [n for n in ("name", "api_key") if n in provider_cols]
+                        if cat == "secrets"
+                        else [n for n in ("name", "base_url", "models", "api_format") if n in provider_cols]
+                    )
+                    if "name" not in wanted:
+                        raise ValueError("提供商表结构无效")
+                    provider_rows_cache[cat] = [
+                        dict(zip(wanted, row))
+                        for row in conn.execute(
+                            "SELECT " + ",".join(quote(n) for n in wanted) + " FROM providers ORDER BY name"
+                        )
+                    ]
+
+            # Single dbstat GROUP BY scan across the entire database instead of one full scan per table.
+            dbstat_sizes = None
+            if conn is not None:
+                try:
+                    dbstat_sizes = {
+                        row[0]: int(row[1] or 0)
+                        for row in conn.execute("SELECT name, coalesce(sum(pgsize), 0) FROM dbstat GROUP BY name")
+                    }
+                except sqlite3.OperationalError:
+                    dbstat_sizes = None
+
+            for category in categories:
+                columns = (
+                    {name: [row[1] for row in conn.execute("PRAGMA table_info(" + quote(name) + ")")]
+                     for name in TABLES.get(category, ()) if name in tables}
+                    if conn is not None else {}
+                )
+                header = {
+                    "format": "xgent-part", "version": 1, "category": category, "tables": columns,
+                    "config": has_config,
+                    "env": env_exists and category in ("secrets", "ai_config", "app_settings"),
+                    "providers": has_providers and category in ("secrets", "ai_config"),
+                    "schema_version": schema_version,
+                }
+                count, size, samples = 0, 0, bytearray()
+
+                def _feed(record, is_header=False):
+                    nonlocal count, size
+                    packed = line(record)
+                    if not is_header:
+                        count += 1
+                    size += len(packed)
+                    if len(samples) < SAMPLE_LIMIT:
+                        samples.extend(packed[:SAMPLE_LIMIT - len(samples)])
+
+                _feed(header, is_header=True)
+                if header["env"]:
+                    for key, value in env_parsed.items():
+                        if env_part(key) == category:
+                            _feed({"type": "env", "key": key, "value": value})
+                for key, value in config_by_cat.get(category, ()):
+                    _feed({"type": "config", "key": key, "value": value})
+                if header["providers"]:
+                    for values in provider_rows_cache.get(category, ()):
+                        _feed({"type": "provider", "values": values})
+                if conn is not None:
+                    for table, names in columns.items():
+                        query = "SELECT " + ",".join(quote(n) for n in names) + " FROM " + quote(table) + " LIMIT 4"
+                        for row in conn.execute(query):
+                            _feed({"type": "row", "table": table, "values": [encode(v) for v in row]})
+                    for table in columns:
+                        rows = conn.execute("SELECT count(*) FROM " + quote(table)).fetchone()[0]
+                        count += max(0, rows - 4)
+                        if dbstat_sizes is not None:
+                            pages = dbstat_sizes.get(table, 0)
+                        else:
+                            pages = rows * 512
+                        size += max(0, pages - min(rows, 4) * 128)
+                results[category] = {
+                    "size": size, "item_count": count, "sample": bytes(samples), "virtual": True,
+                    "file_count": 1, "size_is_estimate": True,
+                    "files": [{"name": "backup_parts/" + category + ".jsonl", "size": size, "virtual": True}],
+                }
+        return results
+
 
 def read_part(filename, category):
     with Path(filename).open("rb") as source:

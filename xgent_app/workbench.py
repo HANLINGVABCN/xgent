@@ -4,7 +4,7 @@ import contextlib
 from xgent_app.knowledge import KnowledgeDocuments, DocumentError, document_operation, compose_skill_text, bump_knowledge_revision, update_skill_references, read_knowledge_state
 import asyncio
 import base64
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from datetime import datetime, timedelta
 import hashlib
 import json
@@ -84,9 +84,9 @@ class Workbench:
         self._settings_lock = asyncio.Lock()
         self._data_operations = None
         self._project_updates = None
-        # data/estimate 的短 TTL 结果缓存：备份估算要全量递归扫描数据目录，
-        # 而停留页面时前端每 60s 就会后台刷新一次；重复打开不该反复扫盘。
-        self._estimate_cache = None
+        # data/estimate 的短 TTL 结果缓存（最多 8 组不同勾选签名）：
+        # 备份估算要递归扫描数据目录并抽样压缩，重复打开或切换勾选不该反复重算。
+        self._estimate_cache = OrderedDict()
 
     async def db(self):
         db = await self.ns['BotMemoryDB'].get_instance()
@@ -182,10 +182,15 @@ class Workbench:
                 if resource == 'data/estimate' and method == 'GET':
                     signature = repr(sorted((data or {}).items()))
                     now = time.monotonic()
-                    if self._estimate_cache and self._estimate_cache[0] == signature and now - self._estimate_cache[1] < 60:
-                        return self._estimate_cache[2]
+                    cached = self._estimate_cache.get(signature)
+                    if cached and now - cached[0] < 60:
+                        self._estimate_cache.move_to_end(signature)
+                        return cached[1]
                     result = await asyncio.to_thread(operations.estimate, data)
-                    self._estimate_cache = (signature, now, result)
+                    self._estimate_cache[signature] = (now, result)
+                    self._estimate_cache.move_to_end(signature)
+                    while len(self._estimate_cache) > 8:
+                        self._estimate_cache.popitem(last=False)
                     return result
                 if resource == 'data/export' and method == 'POST':
                     return await operations.export(data)
@@ -204,6 +209,7 @@ class Workbench:
                 if resource == 'data/import/cancel' and method == 'POST':
                     return await operations.cancel_import(data)
                 if resource == 'data/activate' and method == 'POST':
+                    self._estimate_cache.clear()
                     return await asyncio.to_thread(operations.activate, data)
                 if resource == 'data/status' and method == 'GET':
                     return operations.status(data.get('id'))

@@ -287,7 +287,7 @@ class DataBundles:
                 signatures.append((name, None))
         measure_parts = compare_formats or any(key in PART_CATEGORIES for key in selected)
         if measure_parts and (signatures != self._parts_signature or self._parts_inventory is None):
-            self._parts_inventory = {key: DataParts(self.paths.root, self.paths.database).measure(key) for key in PART_CATEGORIES}
+            self._parts_inventory = DataParts(self.paths.root, self.paths.database).measure_all(PART_CATEGORIES)
             self._parts_signature = signatures
         for row in rows:
             if measure_parts and row["id"] in PART_CATEGORIES:

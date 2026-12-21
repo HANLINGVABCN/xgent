@@ -74,6 +74,23 @@ def selected_groups(categories):
     return [group["id"] for group in BACKUP_GROUPS if selected.intersection(group["categories"])]
 
 
+def group_catalog_specs():
+    """Static backup group metadata (zero disk/DB I/O) for instant initial UI paint."""
+    return [
+        {
+            **spec,
+            "categories": list(spec["categories"]),
+            "sensitive": any(CATEGORY_MAP[k].get("sensitive") for k in spec["categories"]),
+            "paths": list(dict.fromkeys(p for k in spec["categories"] for p in CATEGORY_MAP[k].get("paths", ()))),
+        }
+        for spec in BACKUP_GROUPS
+    ]
+
+
+def category_label_map():
+    return {item["id"]: item["label"] for item in CATEGORIES}
+
+
 def grouped_inventory(rows, selected=(), *, importing=False):
     by_id = {row["id"]: row for row in rows}
     choices = set(selected_groups(selected))

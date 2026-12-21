@@ -21,7 +21,7 @@ from .backup_storage import default_backup_directory
 from .data_bundles import BundleError, DataBundles, protect, write_json
 from .data_lock import DataLease
 from .data_archives import ArchiveReader, archive_format as filename_format, normalize_format
-from .data_contents import BACKUP_GROUPS, CATEGORY_MAP, RECOMMENDED_CATEGORIES, manifest_categories, normalize_categories, selected_groups, validate_independent_selection
+from .data_contents import BACKUP_GROUPS, CATEGORY_MAP, RECOMMENDED_CATEGORIES, category_label_map, group_catalog_specs, manifest_categories, normalize_categories, selected_groups, validate_independent_selection
 
 
 @dataclass(frozen=True)
@@ -141,6 +141,9 @@ class DataOperations:
             "ok": True,
             **settings,
             "selected_groups": selected_groups(settings["categories"]),
+            "recommended_groups": selected_groups(RECOMMENDED_CATEGORIES),
+            "group_specs": group_catalog_specs(),
+            "category_labels": category_label_map(),
             "default_backup_directory": str(
                 default_backup_directory(self.paths.code).resolve()
             ),
@@ -234,6 +237,9 @@ class DataOperations:
             "ok": True,
             "directory": str(directory.resolve()),
             "items": items,
+            "group_specs": group_catalog_specs(),
+            "category_labels": category_label_map(),
+            "recommended_groups": selected_groups(RECOMMENDED_CATEGORIES),
         }
 
     def delete_backups(self, data):

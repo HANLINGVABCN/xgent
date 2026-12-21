@@ -430,3 +430,50 @@ def test_browser_narrow_settings_horizontal_scroll_and_ux(browser_context, works
 
     assert not errors, errors
     page.close()
+
+
+def test_browser_backup_tabs_render_instantly_without_blocking_on_estimate(browser_context, workspace_url):
+    """Backup config must render immediately even while data/estimate is slow; restore must not call estimate."""
+    base = workspace_url["url"]
+    page = browser_context.new_page()
+    errors = []
+    page.on("pageerror", lambda exc: errors.append(str(exc)))
+
+    seen_requests = []
+    held_estimates = []
+
+    def track_estimate(route):
+        seen_requests.append(route.request.url)
+        held_estimates.append(route)
+
+    def track_backups(route):
+        seen_requests.append(route.request.url)
+        route.continue_()
+
+    page.route("**/api/workbench/data/estimate**", track_estimate)
+    page.route("**/api/workbench/data/backups**", track_backups)
+
+    # 1. Open 备份配置 while data/estimate is deliberately held -> UI must render immediately!
+    page.goto(base + "/#/settings?category=system&tab=backup")
+    page.locator(".wb-backup-config-card").wait_for(timeout=3000)
+    assert page.locator('[data-export-category]').count() == 7
+    assert "正在统计" in page.locator(".wb-backup-total").inner_text()
+    # Config tab must NOT call data/backups at all, and only fires 1 background estimate
+    assert len(held_estimates) == 1, seen_requests
+    assert not any("/data/backups" in u for u in seen_requests), seen_requests
+
+    # Release the held estimate -> sizes & format estimates hydrate seamlessly in place
+    held_estimates.pop().continue_()
+    page.wait_for_function("() => !document.querySelector('.wb-backup-total')?.textContent?.includes('正在统计')")
+    assert "个文件" in page.locator(".wb-backup-total").inner_text()
+    assert not any("正在估算" in t for t in page.locator(".wb-backup-format-estimate").all_inner_texts())
+
+    # 2. Switch to 压缩包与恢复 -> must load data/backups immediately and NEVER call data/estimate
+    seen_requests.clear()
+    page.get_by_role("tab", name="压缩包与恢复", exact=True).click()
+    page.locator(".wb-backup-split").wait_for(timeout=3000)
+    assert any("/data/backups" in u for u in seen_requests), seen_requests
+    assert not any("/data/estimate" in u for u in seen_requests), seen_requests
+
+    assert not errors, errors
+    page.close()

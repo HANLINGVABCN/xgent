@@ -312,11 +312,11 @@ class CompressionSamples:
 
 def estimate_formats(entries, total, count, *, samples=(), sample_cache=None):
     """Bounded, real compression samples; estimates are never promises."""
-    budget = 1024 * 1024
+    budget = 256 * 1024
     fragments = []
     # Spread the sample across files and positions rather than only zero-filled
-    # database headers. Never retain more than 1 MiB of source content.
-    candidates = sorted(entries, key=lambda entry: entry[1].stat().st_size, reverse=True)[:32]
+    # database headers. Keep sample bounded to 256 KiB so LZMA sampling stays fast.
+    candidates = sorted(entries, key=lambda entry: entry[1].stat().st_size, reverse=True)[:16]
     remaining = budget
     for sample in samples:
         chunk = sample[:min(65536, remaining)]
