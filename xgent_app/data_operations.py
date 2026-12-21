@@ -20,7 +20,7 @@ from .backup_schedule import read_settings as read_backup_settings
 from .backup_storage import default_backup_directory
 from .data_bundles import BundleError, DataBundles, protect, write_json
 from .data_lock import DataLease
-from .data_archives import ArchiveReader, archive_format as filename_format, normalize_format
+from .data_archives import ArchiveReader, archive_format as filename_format, normalize_format, read_archive_manifest
 from .data_contents import BACKUP_GROUPS, CATEGORY_MAP, RECOMMENDED_CATEGORIES, category_label_map, group_catalog_specs, manifest_categories, normalize_categories, selected_groups, validate_independent_selection
 
 
@@ -40,7 +40,25 @@ class DataOperations:
         self.jobs = {}
         self.tasks = set()
         self.mutex = threading.Lock()
-        self.catalog_cache = {}
+        self.catalog_cache_path = self.directory / "catalog-cache.json"
+        self.catalog_cache = self._load_catalog_cache()
+
+    def _load_catalog_cache(self):
+        try:
+            if not self.catalog_cache_path.is_file():
+                return {}
+            raw = json.loads(self.catalog_cache_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                return {k: v for k, v in raw.items() if isinstance(k, str) and isinstance(v, dict)}
+        except (OSError, ValueError, TypeError):
+            pass
+        return {}
+
+    def _save_catalog_cache(self, cache):
+        try:
+            write_json(self.catalog_cache_path, cache)
+        except OSError:
+            pass
 
     def job_path(self, identifier):
         if not re.fullmatch(r"[a-f0-9]{32}", str(identifier)):
@@ -195,6 +213,8 @@ class DataOperations:
         directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         protect(directory, True)
         items = []
+        active_keys = set()
+        cache_dirty = False
         for path in directory.iterdir():
             if not filename_format(path.name) or path.is_symlink() or not path.is_file():
                 continue
@@ -214,11 +234,12 @@ class DataOperations:
                 "categories": [],
             }
             try:
-                cache_key = (str(path), stat_result.st_size, stat_result.st_mtime_ns)
-                summary = self.catalog_cache.get(cache_key)
+                cache_key = f"{path.resolve()}|{stat_result.st_size}|{stat_result.st_mtime_ns}"
+                active_keys.add(cache_key)
+                with self.mutex:
+                    summary = self.catalog_cache.get(cache_key)
                 if summary is None:
-                    with ArchiveReader(path) as archive:
-                        manifest = json.loads(archive.read_manifest())
+                    manifest = json.loads(read_archive_manifest(path))
                     selected = manifest_categories(manifest)
                     summary = {"valid_manifest": manifest.get("format") == "xgent-instance" and manifest.get("version") in (1, 2, 3),
                                "include_command_outputs": bool(manifest.get("include_command_outputs")),
@@ -227,11 +248,22 @@ class DataOperations:
                                "categories": [{"id": group["id"], "label": group["label"]} for group in BACKUP_GROUPS
                                               if group["id"] in selected_groups(selected)],
                                "restore_mode": "categories" if manifest.get("version") == 2 else "full"}
-                    self.catalog_cache[cache_key] = summary
+                    with self.mutex:
+                        self.catalog_cache[cache_key] = summary
+                    cache_dirty = True
                 item.update(summary)
             except (OSError, ValueError, KeyError, TypeError, EOFError):
                 pass
             items.append(item)
+        with self.mutex:
+            stale = [k for k in self.catalog_cache if k not in active_keys]
+            if stale:
+                for k in stale:
+                    self.catalog_cache.pop(k, None)
+                cache_dirty = True
+            snapshot = dict(self.catalog_cache) if cache_dirty else None
+        if snapshot is not None:
+            self._save_catalog_cache(snapshot)
         items.sort(key=lambda item: (item["created_at"], item["name"]), reverse=True)
         return {
             "ok": True,

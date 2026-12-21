@@ -189,6 +189,66 @@ class ArchiveReader:
         return data
 
 
+def read_archive_manifest(filename):
+    """Fast manifest-only reader for backup catalog listing (avoids building full member index)."""
+    if zipfile.is_zipfile(filename):
+        with zipfile.ZipFile(filename) as archive:
+            try:
+                info = archive.getinfo("manifest.json")
+            except KeyError as exc:
+                raise ValueError("备份缺少有效清单或清单过大") from exc
+            mode = info.external_attr >> 16
+            regular = not info.is_dir() and not (info.flag_bits & 1) and stat.S_IFMT(mode) in (0, stat.S_IFREG)
+            if not regular or info.file_size > MAX_MANIFEST:
+                raise ValueError("备份缺少有效清单或清单过大")
+            try:
+                with archive.open(info) as source:
+                    data = source.read(MAX_MANIFEST + 1)
+            except ARCHIVE_ERRORS as exc:
+                raise ValueError("备份清单无法读取：" + str(exc)) from exc
+            if len(data) > MAX_MANIFEST:
+                raise ValueError("备份清单过大，无法安全校验")
+            return data
+    with Path(filename).open("rb") as source:
+        magic = source.read(6)
+    fmt = ("tar.gz" if magic.startswith(b"\x1f\x8b") else "tar.xz" if magic == b"\xfd7zXZ\x00"
+           else "tar.zst" if magic.startswith(b'\x28\xb5\x2f\xfd') else None)
+    if fmt is None:
+        raise ValueError("不是支持的 ZIP、Zstd、XZ 或旧 TAR.GZ 备份")
+    stream = None
+    archive = None
+    try:
+        if fmt == "tar.zst":
+            stream = ZstdReader(filename)
+            archive = tarfile.open(fileobj=stream, mode="r|")
+        else:
+            archive = tarfile.open(filename, "r|gz" if fmt == "tar.gz" else "r|xz")
+        seen = 0
+        for info in archive:
+            seen += 1
+            if seen > MAX_MEMBERS:
+                raise ValueError("备份包含过多文件")
+            if info.name == "manifest.json":
+                if not (info.isreg() and not info.issparse()) or info.size > MAX_MANIFEST:
+                    raise ValueError("备份缺少有效清单或清单过大")
+                extracted = archive.extractfile(info)
+                if extracted is None:
+                    raise ValueError("备份清单无法读取")
+                with extracted as handle:
+                    data = handle.read(MAX_MANIFEST + 1)
+                if len(data) > MAX_MANIFEST:
+                    raise ValueError("备份清单过大，无法安全校验")
+                return data
+        raise ValueError("备份缺少有效清单或清单过大")
+    except ARCHIVE_ERRORS as exc:
+        raise ValueError("备份压缩流损坏：" + str(exc)) from exc
+    finally:
+        if archive is not None:
+            archive.close()
+        if stream is not None:
+            stream.close()
+
+
 class HashingReader:
     def __init__(self, source, progress):
         self.source, self.progress = source, progress

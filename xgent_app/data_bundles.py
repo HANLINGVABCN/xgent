@@ -238,35 +238,35 @@ class DataBundles:
                 raise BundleError("数据目录不能是符号链接：" + tree)
             if not folder.exists():
                 continue
-            for parent, directories, filenames in os.walk(folder, followlinks=False):
-                for directory in directories:
-                    if (Path(parent) / directory).is_symlink():
-                        raise BundleError(
-                            "数据树包含符号链接，未静默漏备份，请先处理："
-                            + str(Path(parent) / directory)
-                        )
-                directories[:] = sorted(
-                    d
-                    for d in directories
-                    if (migration or d not in SKIP_DIRS)
-                    and not (Path(parent) / d).is_symlink()
-                )
-                for filename in sorted(filenames):
-                    path = Path(parent) / filename
-                    if path.is_symlink():
-                        raise BundleError(
-                            "数据文件是符号链接，未静默漏备份：" + str(path)
-                        )
-                    filtered = filename in SKIP_DIRS or re.search(
-                        r"\.log(?:$|\.)", filename, re.IGNORECASE
-                    ) or filename.endswith((".pyc", ".tmp", ".pid", ".lock", ".part"))
-                    if (
-                        (not migration and filtered)
-                        or path.is_symlink()
-                        or not path.is_file()
-                    ):
-                        continue
-                    yield path.relative_to(root).as_posix(), path
+            stack = [(tree, folder)]
+            while stack:
+                rel_prefix, current = stack.pop()
+                subdirs = []
+                file_entries = []
+                with os.scandir(current) as it:
+                    for entry in it:
+                        name = entry.name
+                        if entry.is_symlink():
+                            if entry.is_dir(follow_symlinks=True):
+                                raise BundleError("数据树包含符号链接，未静默漏备份，请先处理：" + entry.path)
+                            raise BundleError("数据文件是符号链接，未静默漏备份：" + entry.path)
+                        if entry.is_dir(follow_symlinks=False):
+                            if migration or name not in SKIP_DIRS:
+                                subdirs.append((name, Path(entry.path)))
+                        elif entry.is_file(follow_symlinks=False):
+                            filtered = (
+                                name in SKIP_DIRS
+                                or re.search(r"\.log(?:$|\.)", name, re.IGNORECASE)
+                                or name.endswith((".pyc", ".tmp", ".pid", ".lock", ".part"))
+                            )
+                            if migration or not filtered:
+                                file_entries.append((name, Path(entry.path)))
+                file_entries.sort(key=lambda item: item[0])
+                for name, path in file_entries:
+                    yield f"{rel_prefix}/{name}", path
+                subdirs.sort(key=lambda item: item[0], reverse=True)
+                for name, path in subdirs:
+                    stack.append((f"{rel_prefix}/{name}", path))
 
     def estimate(self, outputs=False, *, categories=None, compare_formats=False):
         try:
