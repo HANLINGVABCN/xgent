@@ -136,9 +136,9 @@ class WebRuntimeTests(unittest.TestCase):
         conn.request('GET', '/api/stream', headers={'Cookie': cookie})
         response = conn.getresponse()
         self.assertEqual(200, response.status)
-        self.assertEqual(b'event: ready\n', response.fp.readline())
-        response.fp.readline()
-        response.fp.readline()
+        self.assertEqual(b'event: ready\n', response.readline())
+        response.readline()
+        response.readline()
         self.password_hash = web_auth.hash_password('new-password')
         terminal_manager = SimpleNamespace(close_all=Mock())
         with patch('xgent_app.web_server.web_terminal.get_terminal_manager', return_value=terminal_manager):

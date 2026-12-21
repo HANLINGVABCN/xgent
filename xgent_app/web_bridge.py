@@ -255,6 +255,26 @@ def _offer(q: "queue.Queue[Optional[Dict[str, Any]]]", item: Optional[Dict[str, 
             pass
 
 
+def _offer_async(
+    loop: asyncio.AbstractEventLoop,
+    q: "asyncio.Queue[Optional[Dict[str, Any]]]",
+    item: Optional[Dict[str, Any]],
+) -> None:
+    """跨线程非阻塞向 ASGI 订阅队列投递；满队淘汰最旧帧。"""
+    def _deliver() -> None:
+        try:
+            q.put_nowait(item)
+        except asyncio.QueueFull:
+            try:
+                q.get_nowait()
+                q.put_nowait(item)
+            except (asyncio.QueueEmpty, asyncio.QueueFull):
+                pass
+
+    with contextlib.suppress(RuntimeError):
+        loop.call_soon_threadsafe(_deliver)
+
+
 from xgent_app.conversations import stamp_frame, bind_callback_markup, defer_completion
 from xgent_app.telegram_presentation import render_telegram_text, render_telegram_caption
 
@@ -295,6 +315,7 @@ class WebOutbox:
         self._max_deleted_conversations = 512
         self._inflight_bytes = 0
         self._queues: Dict["queue.Queue[Optional[Dict[str, Any]]]", bool] = {}
+        self._async_subs: Dict[Tuple[asyncio.AbstractEventLoop, "asyncio.Queue[Optional[Dict[str, Any]]]"], bool] = {}
         self._closed = threading.Event()
 
     def subscribe(self, *, numbered: bool = False) -> "WebSubscription":
@@ -311,9 +332,29 @@ class WebOutbox:
             _offer(q, None)
         return WebSubscription(self, q, epoch, cursor)
 
+    def subscribe_async(
+        self,
+        loop: asyncio.AbstractEventLoop,
+        *,
+        numbered: bool = False,
+    ) -> "AsyncWebSubscription":
+        """注册一个 asyncio 订阅者，供 ASGI SSE 协程无阻塞消费帧流。"""
+        aq: "asyncio.Queue[Optional[Dict[str, Any]]]" = asyncio.Queue(maxsize=self._maxsize)
+        key = (loop, aq)
+        with self._lock:
+            self._async_subs[key] = numbered
+            epoch, cursor = self._epoch, self._sequence
+        if self._closed.is_set():
+            _offer_async(loop, aq, None)
+        return AsyncWebSubscription(self, loop, aq, epoch, cursor)
+
     def _drop(self, q: "queue.Queue[Optional[Dict[str, Any]]]") -> None:
         with self._lock:
             self._queues.pop(q, None)
+
+    def _drop_async(self, loop: asyncio.AbstractEventLoop, aq: "asyncio.Queue[Optional[Dict[str, Any]]]") -> None:
+        with self._lock:
+            self._async_subs.pop((loop, aq), None)
 
     def put(self, frame: Dict[str, Any]) -> None:
         """非阻塞广播给当前所有订阅者。"""
@@ -355,6 +396,8 @@ class WebOutbox:
             # Publish under the same lock so concurrent producers cannot reorder IDs.
             for q, numbered in self._queues.items():
                 _offer(q, event if numbered else saved)
+            for (sub_loop, aq), numbered in self._async_subs.items():
+                _offer_async(sub_loop, aq, event if numbered else saved)
 
     @staticmethod
     def _has_stop_button(frame):
@@ -438,10 +481,13 @@ class WebOutbox:
             self._inflight.clear()
             self._inflight_bytes = 0
             targets = list(self._queues)
+            async_targets = list(self._async_subs)
             self._events.clear()
             self._event_bytes = 0
         for q in targets:
             _offer(q, None)
+        for sub_loop, aq in async_targets:
+            _offer_async(sub_loop, aq, None)
 
     @property
     def closed(self) -> bool:
@@ -451,7 +497,7 @@ class WebOutbox:
     def subscriber_count(self) -> int:
         """当前在线的 SSE 连接数，供测试与排查用。"""
         with self._lock:
-            return len(self._queues)
+            return len(self._queues) + len(self._async_subs)
 
 
 class WebSubscription:
@@ -475,6 +521,40 @@ class WebSubscription:
         self._outbox._drop(self._queue)
 
     def __enter__(self) -> "WebSubscription":
+        return self
+
+    def __exit__(self, *exc: Any) -> bool:
+        self.close()
+        return False
+
+
+class AsyncWebSubscription:
+    """单个 ASGI SSE 连接的异步私有帧视图。"""
+
+    def __init__(
+        self,
+        outbox: "WebOutbox",
+        loop: asyncio.AbstractEventLoop,
+        q: "asyncio.Queue[Optional[Dict[str, Any]]]",
+        epoch: str = '',
+        cursor: int = 0,
+    ):
+        self._outbox = outbox
+        self._loop = loop
+        self._queue = q
+        self.epoch = epoch
+        self.cursor = cursor
+
+    async def get(self, timeout: float = 25.0) -> Optional[Dict[str, Any]]:
+        try:
+            return await asyncio.wait_for(self._queue.get(), timeout=timeout)
+        except asyncio.TimeoutError:
+            return None
+
+    def close(self) -> None:
+        self._outbox._drop_async(self._loop, self._queue)
+
+    def __enter__(self) -> "AsyncWebSubscription":
         return self
 
     def __exit__(self, *exc: Any) -> bool:

@@ -27,6 +27,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 from collections import deque
 import logging
@@ -58,7 +59,7 @@ class TerminalSession:
     __slots__ = (
         "id", "pid", "master_fd", "cols", "rows",
         "created_at", "last_activity", "closed", "condition", "chunks", "sequence",
-        "buffer_bytes", "reader", "legacy_cursor", "write_lock", "reaped",
+        "buffer_bytes", "reader", "legacy_cursor", "write_lock", "reaped", "listeners",
     )
 
     def __init__(self, session_id: str, pid: int, master_fd: int,
@@ -79,6 +80,7 @@ class TerminalSession:
         self.legacy_cursor = 0
         self.write_lock = threading.Lock()
         self.reaped = False
+        self.listeners = set()
 
 
 class TerminalManager:
@@ -195,6 +197,12 @@ class TerminalManager:
                      "closed": s.closed, "sequence": s.sequence}
                     for s in self._sessions.values()]
 
+    @staticmethod
+    def _notify_async_listeners(session: TerminalSession) -> None:
+        for loop, event in list(session.listeners):
+            with contextlib.suppress(RuntimeError):
+                loop.call_soon_threadsafe(event.set)
+
     def _append(self, session, data):
         with session.condition:
             session.sequence += 1
@@ -205,6 +213,7 @@ class TerminalManager:
                 session.buffer_bytes -= len(dropped)
             session.last_activity = time.time()
             session.condition.notify_all()
+            self._notify_async_listeners(session)
 
     def _pump(self, session):
         idle_expired = False
@@ -235,15 +244,43 @@ class TerminalManager:
                     logger.info("终端空闲超时自动关闭 sid=%s pid=%s",
                                 session.id[:_LOG_SID_LEN], session.pid)
 
+    @staticmethod
+    def _snapshot_frames_locked(session: TerminalSession, after: int) -> Dict:
+        oldest = session.chunks[0][0] if session.chunks else session.sequence + 1
+        return {
+            "closed": session.closed,
+            "gap": after < oldest - 1 or after > session.sequence,
+            "frames": [(seq, data) for seq, data in session.chunks if seq > after][:16],
+            "sequence": session.sequence,
+        }
+
     def read_frames(self, session_id, after=0, timeout=1.0):
         session = self.get(session_id)
         if session is None: return {"closed": True, "frames": [], "gap": False}
         with session.condition:
             session.condition.wait_for(lambda: session.closed or session.sequence > after, timeout)
-            oldest = session.chunks[0][0] if session.chunks else session.sequence + 1
-            return {"closed": session.closed, "gap": after < oldest - 1 or after > session.sequence,
-                    "frames": [(seq, data) for seq, data in session.chunks if seq > after][:16],
-                    "sequence": session.sequence}
+            return self._snapshot_frames_locked(session, after)
+
+    async def read_frames_async(self, session_id: str, after: int = 0, timeout: float = 1.0):
+        """Asyncio-friendly wait for PTY frames without holding a worker thread."""
+        session = self.get(session_id)
+        if session is None:
+            return {"closed": True, "frames": [], "gap": False, "sequence": 0}
+        loop = asyncio.get_running_loop()
+        event = asyncio.Event()
+        listener = (loop, event)
+        with session.condition:
+            if session.closed or session.sequence > after:
+                return self._snapshot_frames_locked(session, after)
+            session.listeners.add(listener)
+        try:
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(event.wait(), timeout=max(0.0, float(timeout)))
+        finally:
+            with session.condition:
+                session.listeners.discard(listener)
+                snapshot = self._snapshot_frames_locked(session, after)
+        return snapshot
 
     def read(self, session_id: str, timeout: float = 1.0) -> Optional[bytes]:
         # Compatibility for callers without cursors; HTTP uses independent read_frames cursors.
@@ -302,6 +339,7 @@ class TerminalManager:
         with session.condition:
             session.closed = True
             session.condition.notify_all()
+            self._notify_async_listeners(session)
             already_reaping = session.reaped
             session.reaped = True
         if already_reaping:

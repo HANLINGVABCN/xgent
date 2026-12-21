@@ -6,7 +6,8 @@ import {enableHorizontalScroll} from './ui.js';
 var tg = window.Telegram && window.Telegram.WebApp ? window.Telegram.WebApp : null;
 if (tg) { try { tg.ready(); tg.expand(); } catch (e) {} }
 
-var term = null, fit = null, sessionId = null, currentPid = null, es = null;
+var term = null, fit = null, sessionId = null, currentPid = null, es = null, ws = null;
+var wsReady = false, preferSseFallback = false, wsConnectTimer = null, wsReconnectTimer = null;
 var currentFontSize = 13;
 window.addEventListener('xgent-fonts-applied',e=>{currentFontSize=e.detail.web_terminal_font_size;if(term){term.options.fontSize=currentFontSize;try{fit.fit();}catch{}}});
 function saveTerminalFont(){window.XGentAppearance.save({web_terminal_font_size:currentFontSize}).catch(()=>{currentFontSize=window.XGentAppearance.state.values.web_terminal_font_size;if(term)term.options.fontSize=currentFontSize;});}
@@ -222,29 +223,176 @@ $('terminal-login-credentials').addEventListener('submit',event=>{event.preventD
 
 var outputCursor = 0;
 var inputChain = Promise.resolve();
-var terminalStreamGeneration=0;
-function openStream() {
-  if(es)es.close();
-  const generation=++terminalStreamGeneration;
-  const sid=sessionId;
-  setConnState('connecting');
-  const source=es=new EventSource('/api/term/output?session_id='+encodeURIComponent(sid)+'&after='+outputCursor);
-  source.onopen=function(){if(generation===terminalStreamGeneration)setConnState('');};
-  source.onmessage=function(ev){
-    if(generation!==terminalStreamGeneration)return;
-    try{const j=JSON.parse(ev.data);if(j.data&&term)term.write(b64ToBytes(j.data));if(ev.lastEventId)outputCursor=Number(ev.lastEventId);}catch{}
-  };
-  source.addEventListener('gap',function(){if(generation===terminalStreamGeneration&&term)term.write('\r\n[部分输出已超过服务器保留窗口；不能保证恢复完整历史画面]\r\n');});
-  source.addEventListener('close',function(){if(generation===terminalStreamGeneration){showEnded('终端会话已退出');refreshSessions(false);}});
-  source.onerror=async function(){
-    if(generation!==terminalStreamGeneration)return;
+var terminalStreamGeneration = 0;
+
+function closeLiveTransport() {
+  if (wsConnectTimer) { clearTimeout(wsConnectTimer); wsConnectTimer = null; }
+  if (wsReconnectTimer) { clearTimeout(wsReconnectTimer); wsReconnectTimer = null; }
+  if (ws) {
+    try { ws.onopen = ws.onmessage = ws.onerror = ws.onclose = null; ws.close(); } catch {}
+    ws = null;
+  }
+  wsReady = false;
+  if (es) { es.close(); es = null; }
+}
+
+function sendTerminalInput(text) {
+  if (!sessionId || !text) return;
+  var b = new TextEncoder().encode(text);
+  if (ws && wsReady && ws.readyState === WebSocket.OPEN) {
+    try { ws.send(b); return; } catch {}
+  }
+  var target = sessionId;
+  var encoded = bytesToB64(b);
+  inputChain = inputChain.then(function () {
+    return api('/api/term/input', { method: 'POST', body: JSON.stringify({ session_id: target, data: encoded }) });
+  }).catch(function (error) {
     setConnState('disconnected');
-    try{const session=await api('/api/session');if(generation!==terminalStreamGeneration)return;
-      if(!session.authenticated){source.close();terminalStreamGeneration++;sessionId=null;sessionStorage.removeItem('xgent-terminal-session');showLogin();return;}
-      const data=await api('/api/term/sessions');if(generation!==terminalStreamGeneration)return;
-      if(!data.sessions.some(s=>s.id===sid&&!s.closed))showEnded('会话已失效。服务可能已重启，不会自动重新执行命令。');
-    }catch{}
+    if (term) term.write('\r\n[输入失败：' + error.message + ']\r\n');
+  });
+}
+
+function sendTerminalResize(cols, rows) {
+  if (!sessionId) return;
+  if (ws && wsReady && ws.readyState === WebSocket.OPEN) {
+    try { ws.send(JSON.stringify({ type: 'resize', cols: cols, rows: rows })); return; } catch {}
+  }
+  api('/api/term/resize', { method: 'POST', body: JSON.stringify({ session_id: sessionId, cols: cols, rows: rows }) })
+    .catch(function () {});
+}
+
+function openSseStream(sid, generation) {
+  if (es) { es.close(); es = null; }
+  setConnState('connecting');
+  const source = es = new EventSource('/api/term/output?session_id=' + encodeURIComponent(sid) + '&after=' + outputCursor);
+  source.onopen = function () { if (generation === terminalStreamGeneration) setConnState(''); };
+  source.onmessage = function (ev) {
+    if (generation !== terminalStreamGeneration) return;
+    try { const j = JSON.parse(ev.data); if (j.data && term) term.write(b64ToBytes(j.data)); if (ev.lastEventId) outputCursor = Number(ev.lastEventId); } catch {}
   };
+  source.addEventListener('gap', function () { if (generation === terminalStreamGeneration && term) term.write('\r\n[部分输出已超过服务器保留窗口；不能保证恢复完整历史画面]\r\n'); });
+  source.addEventListener('close', function () { if (generation === terminalStreamGeneration) { showEnded('终端会话已退出'); refreshSessions(false); } });
+  source.onerror = async function () {
+    if (generation !== terminalStreamGeneration) return;
+    setConnState('disconnected');
+    try {
+      const session = await api('/api/session');
+      if (generation !== terminalStreamGeneration) return;
+      if (!session.authenticated) { source.close(); terminalStreamGeneration++; sessionId = null; sessionStorage.removeItem('xgent-terminal-session'); showLogin(); return; }
+      const data = await api('/api/term/sessions');
+      if (generation !== terminalStreamGeneration) return;
+      if (!data.sessions.some(s => s.id === sid && !s.closed)) showEnded('会话已失效。服务可能已重启，不会自动重新执行命令。');
+    } catch {}
+  };
+}
+
+function openWebSocketStream(sid, generation) {
+  setConnState('connecting');
+  const proto = location.protocol === 'https:' ? 'wss://' : 'ws://';
+  const wsUrl = proto + location.host + '/api/term/ws?session_id=' + encodeURIComponent(sid) + '&after=' + outputCursor;
+  let socket;
+  try {
+    socket = new WebSocket(wsUrl);
+  } catch {
+    preferSseFallback = true;
+    openSseStream(sid, generation);
+    return;
+  }
+  ws = socket;
+  wsReady = false;
+  wsConnectTimer = setTimeout(function () {
+    if (generation !== terminalStreamGeneration || wsReady) return;
+    preferSseFallback = true;
+    try { socket.onopen = socket.onmessage = socket.onerror = socket.onclose = null; socket.close(); } catch {}
+    if (ws === socket) ws = null;
+    openSseStream(sid, generation);
+  }, 4000);
+
+  socket.onmessage = function (ev) {
+    if (generation !== terminalStreamGeneration) return;
+    try {
+      const j = JSON.parse(ev.data);
+      if (j.type === 'ready') {
+        if (wsConnectTimer) { clearTimeout(wsConnectTimer); wsConnectTimer = null; }
+        wsReady = true;
+        setConnState('');
+        if (term) sendTerminalResize(term.cols, term.rows);
+      } else if (j.type === 'output') {
+        if (j.data && term) term.write(b64ToBytes(j.data));
+        if (j.seq != null) outputCursor = Number(j.seq);
+      } else if (j.type === 'gap') {
+        if (term) term.write('\r\n[部分输出已超过服务器保留窗口；不能保证恢复完整历史画面]\r\n');
+      } else if (j.type === 'close') {
+        showEnded(j.reason || '终端会话已退出');
+        refreshSessions(false);
+      } else if (j.type === 'ping') {
+        if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: 'pong' }));
+      }
+    } catch {}
+  };
+
+  socket.onclose = async function (ev) {
+    if (wsConnectTimer) { clearTimeout(wsConnectTimer); wsConnectTimer = null; }
+    if (generation !== terminalStreamGeneration) return;
+    const wasReady = wsReady;
+    wsReady = false;
+    if (ws === socket) ws = null;
+    if (ev.code === 4404) {
+      showEnded('会话已失效。服务可能已重启，不会自动重新执行命令。');
+      refreshSessions(false);
+      return;
+    }
+    if (ev.code === 4401) {
+      terminalStreamGeneration++;
+      sessionId = null;
+      sessionStorage.removeItem('xgent-terminal-session');
+      showLogin();
+      return;
+    }
+    setConnState('disconnected');
+    try {
+      const session = await api('/api/session');
+      if (generation !== terminalStreamGeneration) return;
+      if (!session.authenticated) {
+        terminalStreamGeneration++;
+        sessionId = null;
+        sessionStorage.removeItem('xgent-terminal-session');
+        showLogin();
+        return;
+      }
+      const data = await api('/api/term/sessions');
+      if (generation !== terminalStreamGeneration) return;
+      if (!data.sessions.some(s => s.id === sid && !s.closed)) {
+        showEnded('会话已失效。服务可能已重启，不会自动重新执行命令。');
+        return;
+      }
+      if (!wasReady) {
+        // 认证与会话都有效但 WebSocket 握手未成功（常见于不支持 Upgrade 的反代），无缝降级到 SSE。
+        preferSseFallback = true;
+        openSseStream(sid, generation);
+        return;
+      }
+      wsReconnectTimer = setTimeout(function () {
+        if (generation === terminalStreamGeneration && sessionId === sid) openWebSocketStream(sid, generation);
+      }, 1200);
+    } catch {
+      wsReconnectTimer = setTimeout(function () {
+        if (generation === terminalStreamGeneration && sessionId === sid) openStream();
+      }, 2000);
+    }
+  };
+}
+
+function openStream() {
+  closeLiveTransport();
+  const generation = ++terminalStreamGeneration;
+  const sid = sessionId;
+  if (!sid) return;
+  if (!preferSseFallback && typeof WebSocket !== 'undefined') {
+    openWebSocketStream(sid, generation);
+  } else {
+    openSseStream(sid, generation);
+  }
 }
 
 var THEME = {
@@ -294,16 +442,10 @@ function initTerm() {
   refreshSessions(true);
 
   term.onData(function (data) {
-    if (!sessionId) return;
-    var b = new TextEncoder().encode(data);
-    var target = sessionId;
-    inputChain = inputChain.then(function(){return api('/api/term/input', { method: 'POST', body: JSON.stringify({ session_id: target, data: bytesToB64(b) }) });})
-      .catch(function (error) { setConnState('disconnected'); if(term) term.write('\r\n[输入失败：'+error.message+']\r\n'); });
+    sendTerminalInput(data);
   });
   term.onResize(function (s) {
-    if (!sessionId) return;
-    api('/api/term/resize', { method: 'POST', body: JSON.stringify({ session_id: sessionId, cols: s.cols, rows: s.rows }) })
-      .catch(function () {});
+    sendTerminalResize(s.cols, s.rows);
     updateStatus();
   });
 }
@@ -314,7 +456,7 @@ Array.prototype.forEach.call(vkeys, function (k) {
     var val = k.dataset.key;
     if (val) val = val.replace(/\\x([0-9a-f]{2})/gi,function(_,hex){return String.fromCharCode(parseInt(hex,16));}).replace(/\\r/g,'\r').replace(/\\n/g,'\n').replace(/\\t/g,'\t');
     if (val && term) {
-      if(sessionId){var target=sessionId;var encoded=bytesToB64(new TextEncoder().encode(val));inputChain=inputChain.then(function(){return api('/api/term/input',{method:'POST',body:JSON.stringify({session_id:target,data:encoded})});}).catch(function(e){setConnState('disconnected');});}
+      sendTerminalInput(val);
       term.focus();
     }
   });
@@ -346,7 +488,7 @@ window.addEventListener('resize', function () { if (fit) { try { fit.fit(); } ca
 
 function showEnded(reason) {
   terminalStreamGeneration++;
-  if (es) { es.close(); es = null; }
+  closeLiveTransport();
   sessionId = null;
   $('endReason').textContent = reason || '';
   var title=$('endedOverlay').querySelector('h2');if(title)title.textContent=reason&&reason.includes('不支持')?'终端不可用':reason&&reason.includes('没有运行')?'创建你的第一个终端':'会话已结束';
@@ -417,7 +559,7 @@ function renderTerminalTabs(){
   const chooser=$('existingSessions');if(chooser){chooser.replaceChildren();sessions.forEach(s=>{const btn=document.createElement('button');btn.className='btn-ghost';btn.textContent='连接 PID '+s.pid;btn.onclick=()=>attachSession(s.id,s.pid);chooser.append(btn);});}
 }
 function attachSession(id,pid){
-  if(!id)return;if(es)es.close();terminalStreamGeneration++;sessionId=id;currentPid=pid;outputCursor=0;
+  if(!id)return;closeLiveTransport();terminalStreamGeneration++;sessionId=id;currentPid=pid;outputCursor=0;
   sessionStorage.setItem('xgent-terminal-session',id);
   $('endedOverlay').style.display='none';if(term)term.reset();
   $('sessionSelect').value=id;renderTerminalTabs();updateStatus();openStream();if(term){fit.fit();term.focus();}

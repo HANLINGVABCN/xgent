@@ -1,16 +1,16 @@
-"""Web Chat 的 HTTP 服务。
+"""Web Chat 的 ASGI HTTP / WebSocket 服务（Starlette + Uvicorn）。
 
-零外部依赖，用 stdlib http.server，与 skill/script/ 下两个服务器的做法一致
-（那里也是刻意零依赖，方便 Agent 直接部署）。
+线程与异步模型：
+  - PTB 的 asyncio 事件循环跑对话核心与数据库逻辑
+  - Uvicorn 独立事件循环线程运行 Starlette ASGI 应用：
+      * /api/stream 与 /api/term/output 为原生异步 StreamingResponse SSE（零线程挂起）
+      * /api/term/ws 为原生异步全双工 WebSocket 终端（双向按键/调整尺寸零轮询）
+      * 其余 HTTP 接口保留原有同步业务契约并在线程池执行，大文件上传采用惰性流式读取
+  - 两边通过 WebOutbox、TerminalManager 与 run_coroutine_threadsafe 安全通信
 
-线程模型：
-  - PTB 的 asyncio 事件循环跑对话核心
-  - ThreadingHTTPServer 的工作线程处理 HTTP 请求
-  - 两边通过 WebOutbox（线程安全队列）和 run_coroutine_threadsafe 通信
-
-安全基线逐条对齐 skill/script/notes/server.py 与 webdav-filemanager/server.py：
-未设密码拒绝启动、默认只绑 127.0.0.1、认证前就限制请求体大小、同源 CSRF
-校验、限速不信任 X-Forwarded-For、不发 CORS 头。
+安全基线保持不变：
+未设密码拒绝启动、默认只绑 127.0.0.1、认证前限制请求体大小、同源 CSRF / WS Origin
+校验、限速不信任 X-Forwarded-For（proxy_headers=False）、不发 CORS 头。
 """
 
 from __future__ import annotations
@@ -19,7 +19,6 @@ import asyncio
 import base64
 import contextlib
 import gzip
-import http.server
 import hashlib
 import hmac
 import json
@@ -27,13 +26,20 @@ import logging
 import mimetypes
 import os
 import re
-from concurrent.futures import TimeoutError as FutureTimeoutError
-import socketserver
-import threading
+import socket
 import tempfile
+import threading
 import time
 import urllib.parse
-from typing import Any, Callable, Dict, List, Optional
+from concurrent.futures import TimeoutError as FutureTimeoutError
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+import uvicorn
+from starlette.applications import Starlette
+from starlette.requests import Request
+from starlette.responses import Response, StreamingResponse
+from starlette.routing import Route, WebSocketRoute
+from starlette.websockets import WebSocket, WebSocketDisconnect
 
 from xgent_app import web_auth
 from xgent_app import web_terminal
@@ -262,20 +268,115 @@ class WebChatConfig:
         self.is_busy = is_busy
 
 
-class _Handler(http.server.BaseHTTPRequestHandler):
-    server_version = "XGentWeb/1.0"
-    protocol_version = "HTTP/1.1"
+class _ASGIStreamReader:
+    """Lazy synchronous reader backed by an ASGI request.stream() async iterator.
+
+    Reads zero bytes from the socket until a handler actually invokes .read(n),
+    preserving pre-auth Content-Length rejection and bounded-memory streaming uploads.
+    """
+
+    def __init__(self, aiter: Any, loop: asyncio.AbstractEventLoop, timeout: float = 60.0):
+        self._aiter = aiter
+        self._loop = loop
+        self._timeout = timeout
+        self._buf = bytearray()
+        self._eof = False
+
+    def read(self, size: int = -1) -> bytes:
+        if size == 0:
+            return b""
+        while not self._eof and (size < 0 or len(self._buf) < size):
+            try:
+                chunk = asyncio.run_coroutine_threadsafe(
+                    self._aiter.__anext__(), self._loop
+                ).result(timeout=self._timeout)
+            except StopAsyncIteration:
+                self._eof = True
+                break
+            except Exception:
+                self._eof = True
+                break
+            if chunk:
+                self._buf.extend(chunk)
+        if size < 0 or len(self._buf) <= size:
+            out = bytes(self._buf)
+            self._buf.clear()
+            return out
+        out = bytes(self._buf[:size])
+        del self._buf[:size]
+        return out
+
+
+class _ServerState:
+    """ASGI 服务共享状态对象，同时作为 self._httpd 保持既有测试与运维属性契约。"""
+
+    def __init__(
+        self,
+        *,
+        server_address: Tuple[str, int],
+        config: WebChatConfig,
+        session_key: bytes,
+        limiter: Any,
+        outbox: WebOutbox,
+        shutdown_event: threading.Event,
+        file_transfers: FileTransfers,
+        sock: Optional[socket.socket] = None,
+    ):
+        self.server_address = server_address
+        self.config = config
+        self.session_key = session_key
+        self.limiter = limiter
+        self.auth_policy_cache = {'lock': threading.Lock(), 'entry': None}
+        self.outbox = outbox
+        self.shutdown_event = shutdown_event
+        self.file_transfers = file_transfers
+        self._socket = sock
+
+    def shutdown(self) -> None:
+        self.shutdown_event.set()
+
+    def server_close(self) -> None:
+        if self._socket is not None:
+            with contextlib.suppress(OSError):
+                self._socket.close()
+            self._socket = None
+
+
+class _Handler:
+    """ASGI 请求上下文处理器（保留原方法名与安全语义以兼容既有单测与回归测试）。"""
+
+    server_version = "XGentWeb/2.0"
+
+    def __init__(
+        self,
+        server: _ServerState,
+        command: str,
+        path: str,
+        headers: Any,
+        client_address: Tuple[str, int],
+        rfile: Any = None,
+    ):
+        self.server = server
+        self.command = command
+        self.path = path
+        self.headers = headers
+        self.client_address = client_address
+        self.rfile = rfile
+        self.close_connection = False
+        self._body_consumed = False
+        self._response: Optional[Response] = None
+        self._access_context = None
+        self._pending_device_cookie = None
+        self._pending_access_session = None
+        self._stream_auth_only = False
+        self._authenticated_session_id = None
+        self._access_gate = None
 
     # --- 基础设施 ---
 
     @property
     def config(self) -> WebChatConfig:
-        return self.server.config  # type: ignore[attr-defined]
-
-    def log_message(self, fmt: str, *args: Any) -> None:
-        # 默认实现直接往 stderr 写，会污染 bot 日志。降级到 debug 且不记路径
-        # （路径里可能带查询参数）。
-        logger.debug('web %s %s',getattr(self,'command',''),urllib.parse.urlsplit(getattr(self,'path','')).path)
+        return self.server.config
 
     def _client_ip(self) -> str:
         # 只用 TCP 对端地址。X-Forwarded-For 由客户端提供，信它等于让攻击者
@@ -295,72 +396,112 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             return gzip.compress(body, GZIP_LEVEL)
         return body
 
+    def _drain_access_cookies(self) -> List[Tuple[str, str]]:
+        cookies: List[Tuple[str, str]] = []
+        value = getattr(self, '_pending_device_cookie', None)
+        if value:
+            cookies.append((
+                'Set-Cookie',
+                'xgent_web_device=' + value + '; Path=/; Max-Age=31536000; HttpOnly; SameSite=Lax'
+                + ('; Secure' if web_auth.is_https_request(self._headers_dict()) else ''),
+            ))
+            self._pending_device_cookie = None
+        value = getattr(self, '_pending_access_session', None)
+        if value:
+            cookies.append(('Set-Cookie', value))
+            self._pending_access_session = None
+        return cookies
+
+    def _finish_response(
+        self,
+        content: Optional[bytes] = b"",
+        status: int = 200,
+        *,
+        content_type: Optional[str] = None,
+        headers: Optional[List[Tuple[str, str]]] = None,
+        extra_headers: Optional[Dict[str, str]] = None,
+    ) -> None:
+        if content is None:
+            resp = Response(status_code=status)
+        else:
+            resp = Response(content=content, status_code=status)
+            resp.headers["Content-Length"] = str(len(content))
+        if content_type is not None:
+            resp.headers["Content-Type"] = content_type
+        for key, value in (headers or ()):
+            if key.lower() == "set-cookie":
+                resp.headers.append("Set-Cookie", value)
+            else:
+                resp.headers[key] = value
+        for key, value in (extra_headers or {}).items():
+            if key.lower() == "set-cookie":
+                resp.headers.append("Set-Cookie", value)
+            else:
+                resp.headers[key] = value
+        for key, value in self._drain_access_cookies():
+            resp.headers.append(key, value)
+        if status >= 400 and getattr(self, 'command', '') == 'POST':
+            self.close_connection = True
+            resp.headers["Connection"] = "close"
+        self._response = resp
+
     def _send_json(self, data: Any, status: int = 200,
                    extra_headers: Optional[Dict[str, str]] = None) -> None:
         from .command_output import project_web_payload
-        data=project_web_payload(data)
+        data = project_web_payload(data)
         raw = json.dumps(data, ensure_ascii=False).encode("utf-8")
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
         payload = self._maybe_gzip(raw, "application/json")
+        hdrs: List[Tuple[str, str]] = [
+            ("Vary", "Accept-Encoding"),
+            ("X-Content-Type-Options", "nosniff"),
+        ]
         if payload is not raw:
-            self.send_header("Content-Encoding", "gzip")
-        self.send_header("Vary", "Accept-Encoding")
-        self.send_header("Content-Length", str(len(payload)))
-        self.send_header("X-Content-Type-Options", "nosniff")
-        if status >= 400 and getattr(self, 'command', '') == 'POST':
-            # Drain small unread POST bodies before closing so Windows/proxies do not
-            # emit TCP RST (WinError 10053 / 502) before the client reads the 401/403 JSON.
-            if not getattr(self, '_body_consumed', False):
-                with contextlib.suppress(Exception):
-                    unread = int(self.headers.get("Content-Length") or 0)
-                    if 0 < unread <= 65536:
-                        self._body_consumed = True
-                        self.rfile.read(unread)
-            self.close_connection = True
-            self.send_header('Connection', 'close')
-        for key, value in (extra_headers or {}).items():
-            self.send_header(key, value)
-        self._access_cookie_headers()
-        self.end_headers()
-        with contextlib.suppress(ConnectionError):
-            self.wfile.write(payload)
-
-    def end_headers(self) -> None:
-        # Every response can carry renewal, including downloads and SSE setup.
-        # Explicit JSON/HTML calls already drain the pending values, so this
-        # also preserves the single-cookie response on login/2FA changes.
-        self._access_cookie_headers()
-        super().end_headers()
+            hdrs.append(("Content-Encoding", "gzip"))
+        self._finish_response(
+            payload,
+            status=status,
+            content_type="application/json; charset=utf-8",
+            headers=hdrs,
+            extra_headers=extra_headers,
+        )
 
     def _send_html(self, body: bytes, status: int = 200) -> None:
-        self.send_response(status)
-        self.send_header("Content-Type", "text/html; charset=utf-8")
-        self.send_header("Cache-Control", "no-cache")
         payload = self._maybe_gzip(body, "text/html")
+        hdrs: List[Tuple[str, str]] = [
+            ("Cache-Control", "no-cache"),
+            ("Vary", "Accept-Encoding"),
+            ("X-Content-Type-Options", "nosniff"),
+        ]
         if payload is not body:
-            self.send_header("Content-Encoding", "gzip")
-        self.send_header("Vary", "Accept-Encoding")
-        self.send_header("Content-Length", str(len(payload)))
-        self._access_cookie_headers()
-        self.send_header("X-Content-Type-Options", "nosniff")
+            hdrs.append(("Content-Encoding", "gzip"))
         # WebApp 需要能被 Telegram 内嵌，所以不发 X-Frame-Options: DENY。
-        self.end_headers()
-        with contextlib.suppress(BrokenPipeError, ConnectionResetError):
-            self.wfile.write(payload)
+        self._finish_response(
+            payload,
+            status=status,
+            content_type="text/html; charset=utf-8",
+            headers=hdrs,
+        )
 
     def _read_json(self, max_bytes: int = MAX_REQUEST_BODY) -> Optional[Dict[str, Any]]:
         """读请求体。超限或格式错误时直接回错误响应并返回 None。"""
-        try:
-            length = int(self.headers.get("Content-Length") or 0)
-        except (TypeError, ValueError):
-            self._send_json({"error": "bad content-length"}, status=400)
-            return None
-        if length < 0 or length > max_bytes:
-            self._send_json({"error": "请求体过大"}, status=413)
-            return None
-        self._body_consumed = True
-        raw = self.rfile.read(length) if length else b""
+        raw_cl = self.headers.get("Content-Length")
+        if raw_cl is not None:
+            try:
+                length = int(raw_cl or 0)
+            except (TypeError, ValueError):
+                self._send_json({"error": "bad content-length"}, status=400)
+                return None
+            if length < 0 or length > max_bytes:
+                self._send_json({"error": "请求体过大"}, status=413)
+                return None
+            self._body_consumed = True
+            raw = self.rfile.read(length) if (length and self.rfile is not None) else b""
+        else:
+            self._body_consumed = True
+            raw = self.rfile.read(max_bytes + 1) if self.rfile is not None else b""
+            if len(raw) > max_bytes:
+                self._send_json({"error": "请求体过大"}, status=413)
+                return None
         if not raw:
             return {}
         try:
@@ -537,14 +678,6 @@ class _Handler(http.server.BaseHTTPRequestHandler):
 
     def _access(self,action,data=None):
         return self._run_coro(self.config.access_api(action,{**(getattr(self,'_access_context',None) or {}),**(data or {})}))
-
-    def _access_cookie_headers(self):
-        value=getattr(self,'_pending_device_cookie',None)
-        if value:
-            self.send_header('Set-Cookie','xgent_web_device='+value+'; Path=/; Max-Age=31536000; HttpOnly; SameSite=Lax'+('; Secure' if web_auth.is_https_request(self._headers_dict()) else ''))
-            self._pending_device_cookie=None
-        value=getattr(self,'_pending_access_session',None)
-        if value:self.send_header('Set-Cookie',value);self._pending_access_session=None
 
     def _prepare_access(self,path):
         self._access_context=None;self._pending_device_cookie=None;self._pending_access_session=None;self._stream_auth_only=False;self._authenticated_session_id=None
@@ -763,11 +896,15 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         """按 ETag 协商 + 可选 gzip 发送静态字节。"""
         etag = entry["etag"]
         if self.headers.get('If-None-Match') == etag:
-            self.send_response(304)
-            self.send_header('ETag', etag)
-            self.send_header('Cache-Control', cache_control)
-            self.send_header('Vary', 'Accept-Encoding')
-            self.end_headers()
+            self._finish_response(
+                None,
+                status=304,
+                headers=[
+                    ('ETag', etag),
+                    ('Cache-Control', cache_control),
+                    ('Vary', 'Accept-Encoding'),
+                ],
+            )
             return
         payload = entry["body"]
         gzip_body = (len(payload) >= GZIP_MIN_BYTES and self._accepts_gzip()
@@ -780,19 +917,16 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                 compressed = gzip.compress(payload, GZIP_LEVEL)
                 with _ASSET_MEMCACHE_LOCK:
                     entry["gzip"] = compressed
-        self.send_response(200)
+        hdrs: List[Tuple[str, str]] = [
+            ('ETag', etag),
+            ('Cache-Control', cache_control),
+            ('Vary', 'Accept-Encoding'),
+            ('X-Content-Type-Options', 'nosniff'),
+        ]
         if gzip_body and compressed is not None:
             payload = compressed
-            self.send_header('Content-Encoding', 'gzip')
-        self.send_header('ETag', etag)
-        self.send_header('Cache-Control', cache_control)
-        self.send_header('Vary', 'Accept-Encoding')
-        self.send_header('Content-Type', content_type)
-        self.send_header('X-Content-Type-Options', 'nosniff')
-        self.send_header('Content-Length', str(len(payload)))
-        self.end_headers()
-        with contextlib.suppress(ConnectionError):
-            self.wfile.write(payload)
+            hdrs.append(('Content-Encoding', 'gzip'))
+        self._finish_response(payload, status=200, content_type=content_type, headers=hdrs)
 
     def _handle_workbench(self, method: str, resource: str) -> None:
         if not self._require_auth() or not self._require_web_enabled(): return
@@ -1273,29 +1407,33 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         self._send_json(result)
 
     def _send_bytes_download(self, content: bytes, filename: str, mime_type: str):
-        self.send_response(200)
-        self.send_header('Content-Type', mime_type)
-        self.send_header('Content-Length', str(len(content)))
-        self.send_header('Content-Disposition', "attachment; filename*=UTF-8''" + urllib.parse.quote(filename, safe=''))
-        self.send_header('Cache-Control', 'private, no-store')
-        self.send_header('X-Content-Type-Options', 'nosniff')
-        self.send_header('Content-Security-Policy', "default-src 'none'; sandbox")
-        self.end_headers()
-        self.wfile.write(content)
+        self._finish_response(
+            content,
+            status=200,
+            content_type=mime_type,
+            headers=[
+                ('Content-Disposition', "attachment; filename*=UTF-8''" + urllib.parse.quote(filename, safe='')),
+                ('Cache-Control', 'private, no-store'),
+                ('X-Content-Type-Options', 'nosniff'),
+                ('Content-Security-Policy', "default-src 'none'; sandbox"),
+            ],
+        )
 
     def _send_version_download(self, result):
         # Serve the bytes already checksum-verified under the version lock, not
         # a path that may have changed after authorization. Active HTML/SVG is attachment-only.
         inline = result.inline and result.mime_type.startswith('image/') and result.mime_type != 'image/svg+xml'
-        self.send_response(200)
-        self.send_header('Content-Type', result.mime_type)
-        self.send_header('Content-Length', str(len(result.content)))
-        self.send_header('Content-Disposition', ('inline' if inline else 'attachment') + "; filename*=UTF-8''" + urllib.parse.quote(result.filename, safe=''))
-        self.send_header('Cache-Control', 'private, no-store')
-        self.send_header('X-Content-Type-Options', 'nosniff')
-        self.send_header('Content-Security-Policy', "default-src 'none'; sandbox")
-        self.end_headers()
-        self.wfile.write(result.content)
+        self._finish_response(
+            result.content,
+            status=200,
+            content_type=result.mime_type,
+            headers=[
+                ('Content-Disposition', ('inline' if inline else 'attachment') + "; filename*=UTF-8''" + urllib.parse.quote(result.filename, safe='')),
+                ('Cache-Control', 'private, no-store'),
+                ('X-Content-Type-Options', 'nosniff'),
+                ('Content-Security-Policy', "default-src 'none'; sandbox"),
+            ],
+        )
 
     def _handle_file_transfer(self, action, identifier=None):
         if not self._require_auth() or not self._require_web_enabled():
@@ -1518,52 +1656,8 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         self._send_json(payload, extra_headers={'Cache-Control': 'private, no-store, no-transform'})
 
     def _handle_stream(self) -> None:
-        if not self._require_auth():
-            return
-        if not self._require_web_enabled():
-            return
-        outbox = self.server.outbox  # type: ignore[attr-defined]
-        stop_event = self.server.shutdown_event  # type: ignore[attr-defined]
-        try:
-            # 每条连接一个独立订阅：帧是广播给所有连接的，不是被谁抢走一份。
-            # 退出 with 时自动摘除，死连接不会继续占着广播位。
-            with outbox.subscribe(numbered=True) as stream:
-                # 浏览器收到连接就绪后才请求历史；此时订阅必须已经建立。
-                self.send_response(200)
-                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
-                self.send_header("Cache-Control", "private, no-store, no-transform")
-                self.send_header("Connection", "keep-alive")
-                self.send_header("X-Accel-Buffering", "no")
-                self.end_headers()
-                self._stream_auth_only=True
-                ready = json.dumps({'epoch': stream.epoch, 'cursor': stream.cursor})
-                self.wfile.write(f"event: ready\ndata: {ready}\n\n".encode('utf-8'))
-                self.wfile.flush()
-                last_auth = time.monotonic()
-                while not stop_event.is_set():
-                    frame = stream.get(timeout=SSE_HEARTBEAT_SECONDS)
-                    # 连接建立时已完整鉴权；逐帧鉴权等于每帧一次事件循环往返，
-                    # 对话流式输出时会把设置请求全部挤到队尾。改为按间隔复查。
-                    if time.monotonic() - last_auth >= SSE_AUTH_RECHECK_SECONDS:
-                        if not self._is_authenticated():
-                            break
-                        last_auth = time.monotonic()
-                    if frame is None:
-                        if stop_event.is_set():
-                            break
-                        # 超时或队列关闭：发送可观察的心跳，检测代理是否仍在转发。
-                        self.wfile.write(b"event: ping\ndata: {}\n\n")
-                        self.wfile.flush()
-                        continue
-                    payload = json.dumps(frame['frame'], ensure_ascii=False)
-                    event_id = f"{frame['epoch']}:{frame['id']}"
-                    self.wfile.write(f"id: {event_id}\ndata: {payload}\n\n".encode("utf-8"))
-                    self.wfile.flush()
-        except (ConnectionError, ValueError):
-            # 浏览器关页面就是这条路径，属正常。
-            pass
-        finally:
-            self.close_connection = True
+        """事件流 SSE（同步兼容占位，实际路由走 Starlette 原生异步 StreamingResponse）。"""
+        self._send_json({"error": "use async route"}, status=500)
 
     # --- 终端 ---
 
@@ -1708,7 +1802,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         except OSError:
             self._send_json({"error": "file missing"}, status=404)
             return
-        with handle:
+        try:
             size = os.fstat(handle.fileno()).st_size
             start, end, partial = 0, size - 1, False
             range_header = self.headers.get("Range")
@@ -1719,6 +1813,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                     end = min(size - 1, int(match[2])) if match[1] and match[2] else size - 1
                     partial = 0 <= start <= end < size
                 if not partial:
+                    handle.close()
                     self._send_json(
                         {"error": "invalid range"}, status=416,
                         extra_headers={"Content-Range": f"bytes */{size}"},
@@ -1731,28 +1826,41 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                       and mime_type != "image/svg+xml")
             disposition = "inline" if inline else "attachment"
             quoted_name = urllib.parse.quote(filename, safe="")
-            self.send_response(206 if partial else 200)
-            self.send_header("Content-Type", mime_type)
-            self.send_header("Content-Length", str(end - start + 1))
-            self.send_header("Content-Disposition", f"{disposition}; filename*=UTF-8''{quoted_name}")
-            self.send_header("X-Content-Type-Options", "nosniff")
-            self.send_header("Content-Security-Policy", "default-src 'none'; sandbox")
-            self.send_header("Cache-Control", "private, no-store")
-            self.send_header("Accept-Ranges", "bytes")
-            if partial:
-                self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
-            self.end_headers()
+            content_length = max(0, end - start + 1) if size > 0 else 0
+            handle.seek(start)
+        except Exception:
+            handle.close()
+            raise
+
+        async def _stream_file():
+            remaining = content_length
             try:
-                handle.seek(start)
-                remaining = end - start + 1
                 while remaining > 0:
-                    chunk = handle.read(min(65536, remaining))
+                    chunk = await asyncio.to_thread(handle.read, min(65536, remaining))
                     if not chunk:
                         break
-                    self.wfile.write(chunk)
+                    yield chunk
                     remaining -= len(chunk)
-            except (BrokenPipeError, ConnectionResetError, OSError):
-                pass
+            finally:
+                with contextlib.suppress(OSError):
+                    handle.close()
+
+        resp = StreamingResponse(
+            _stream_file(),
+            status_code=206 if partial else 200,
+            media_type=mime_type,
+        )
+        resp.headers["Content-Length"] = str(content_length)
+        resp.headers["Content-Disposition"] = f"{disposition}; filename*=UTF-8''{quoted_name}"
+        resp.headers["X-Content-Type-Options"] = "nosniff"
+        resp.headers["Content-Security-Policy"] = "default-src 'none'; sandbox"
+        resp.headers["Cache-Control"] = "private, no-store"
+        resp.headers["Accept-Ranges"] = "bytes"
+        if partial:
+            resp.headers["Content-Range"] = f"bytes {start}-{end}/{size}"
+        for key, value in self._drain_access_cookies():
+            resp.headers.append(key, value)
+        self._response = resp
 
     def _serve_vendor_asset(self, path: str) -> None:
         """本地自带的第三方静态资源（xterm.js 等），不要求认证——与 index.html
@@ -1872,79 +1980,410 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         self._send_json({"ok": True})
 
     def _handle_term_output(self) -> None:
-        """终端输出 SSE。每个连接独占一个会话的读取。"""
-        if not self._require_auth():
-            return
-        if not self._require_terminal_enabled():
-            return
-        query = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
-        session_id = (query.get("session_id") or [""])[0]
-        manager = web_terminal.get_terminal_manager()
-        if not session_id or manager.get(session_id) is None:
-            self._send_json({"error": "会话不存在"}, status=404)
-            return
+        """终端输出 SSE（同步兼容占位，实际路由走 Starlette 原生异步 StreamingResponse）。"""
+        self._send_json({"error": "use async route"}, status=500)
 
-        self.send_response(200)
-        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
-        self.send_header("Cache-Control", "no-cache")
-        self.send_header("Connection", "keep-alive")
-        self.send_header("X-Accel-Buffering", "no")
-        self.end_headers()
-        self._stream_auth_only=True
 
-        stop_event = self.server.shutdown_event  # type: ignore[attr-defined]
+def _bind_listen_socket(host: str, port: int) -> socket.socket:
+    """同步绑定监听 socket，确保端口冲突立即抛 OSError 且 port=0 立即解析真实端口。"""
+    infos = socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM, 0, socket.AI_PASSIVE)
+    last_err: Optional[OSError] = None
+    for af, socktype, proto, _, sockaddr in infos:
+        sock = socket.socket(af, socktype, proto)
         try:
-            raw_cursor = self.headers.get('Last-Event-ID') or (query.get('after') or ['0'])[0]
-            after = max(0, int(raw_cursor))
+            # Linux: SO_REUSEADDR 避免 TIME_WAIT 重启失败；
+            # Windows: 禁止 SO_REUSEADDR 并开启 SO_EXCLUSIVEADDRUSE，防止端口被静默劫持。
+            if os.name != "nt":
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            elif hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            sock.bind(sockaddr)
+            sock.listen(128)
+            sock.setblocking(False)
+            return sock
+        except OSError as exc:
+            last_err = exc
+            with contextlib.suppress(OSError):
+                sock.close()
+    raise last_err or OSError(f"无法监听 {host}:{port}")
+
+
+def _request_full_path(request: Request) -> str:
+    path = request.url.path
+    query = request.url.query
+    return f"{path}?{query}" if query else path
+
+
+def _peer_address(client: Any) -> Tuple[str, int]:
+    if client is None:
+        return ("unknown", 0)
+    return (str(client.host or "unknown"), int(client.port or 0))
+
+
+def _build_asgi_app(
+    state: _ServerState,
+    started_event: Optional[threading.Event] = None,
+) -> Starlette:
+    """构建 Starlette ASGI 应用：原生异步 SSE + 原生 WebSocket 终端 + 全量 HTTP 路由。"""
+
+    async def _asgi_stream(request: Request) -> Response:
+        ctx = _Handler(state, "GET", _request_full_path(request), request.headers, _peer_address(request.client))
+
+        def _precheck() -> bool:
+            if not ctx._require_service_ready():
+                return False
+            if not ctx._prepare_access("/api/stream"):
+                return False
+            if not ctx._require_auth():
+                return False
+            if not ctx._require_web_enabled():
+                return False
+            return True
+
+        try:
+            ok = await asyncio.to_thread(_precheck)
+        except WebOperationTimeout as exc:
+            ctx._send_json({"error": str(exc)}, status=504)
+            return ctx._response  # type: ignore[return-value]
+        if not ok:
+            return ctx._response or Response(status_code=401)
+
+        loop = asyncio.get_running_loop()
+        stream = state.outbox.subscribe_async(loop, numbered=True)
+        stop_event = state.shutdown_event
+        cookies = ctx._drain_access_cookies()
+        ctx._stream_auth_only = True
+
+        async def _event_gen():
+            try:
+                ready = json.dumps({'epoch': stream.epoch, 'cursor': stream.cursor})
+                yield f"event: ready\ndata: {ready}\n\n".encode("utf-8")
+                last_auth = time.monotonic()
+                while not stop_event.is_set():
+                    frame = await stream.get(timeout=SSE_HEARTBEAT_SECONDS)
+                    if time.monotonic() - last_auth >= SSE_AUTH_RECHECK_SECONDS:
+                        if not await asyncio.to_thread(ctx._is_authenticated):
+                            break
+                        last_auth = time.monotonic()
+                    if frame is None:
+                        if stop_event.is_set():
+                            break
+                        yield b"event: ping\ndata: {}\n\n"
+                        continue
+                    payload = json.dumps(frame['frame'], ensure_ascii=False)
+                    event_id = f"{frame['epoch']}:{frame['id']}"
+                    yield f"id: {event_id}\ndata: {payload}\n\n".encode("utf-8")
+            except (asyncio.CancelledError, ConnectionError):
+                pass
+            finally:
+                stream.close()
+
+        resp = StreamingResponse(
+            _event_gen(),
+            status_code=200,
+            media_type="text/event-stream; charset=utf-8",
+            headers={
+                "Cache-Control": "private, no-store, no-transform",
+                "X-Accel-Buffering": "no",
+            },
+        )
+        for key, value in cookies:
+            resp.headers.append(key, value)
+        return resp
+
+    async def _asgi_term_output(request: Request) -> Response:
+        full_path = _request_full_path(request)
+        ctx = _Handler(state, "GET", full_path, request.headers, _peer_address(request.client))
+
+        def _precheck():
+            if not ctx._require_service_ready():
+                return None
+            if not ctx._prepare_access("/api/term/output"):
+                return None
+            if not ctx._require_auth():
+                return None
+            if not ctx._require_terminal_enabled():
+                return None
+            sid = request.query_params.get("session_id", "")
+            mgr = web_terminal.get_terminal_manager()
+            if not sid or mgr.get(sid) is None:
+                ctx._send_json({"error": "会话不存在"}, status=404)
+                return None
+            return sid
+
+        try:
+            session_id = await asyncio.to_thread(_precheck)
+        except WebOperationTimeout as exc:
+            ctx._send_json({"error": str(exc)}, status=504)
+            return ctx._response  # type: ignore[return-value]
+        if not session_id:
+            return ctx._response or Response(status_code=404)
+
+        cookies = ctx._drain_access_cookies()
+        ctx._stream_auth_only = True
+        manager = web_terminal.get_terminal_manager()
+        stop_event = state.shutdown_event
+        try:
+            raw_cursor = request.headers.get("Last-Event-ID") or request.query_params.get("after") or "0"
+            initial_after = max(0, int(raw_cursor))
+        except ValueError:
+            initial_after = 0
+
+        async def _term_sse_gen():
+            after = initial_after
+            last_auth = time.monotonic()
+            try:
+                while not stop_event.is_set():
+                    batch = await manager.read_frames_async(session_id, after, timeout=SSE_HEARTBEAT_SECONDS)
+                    if time.monotonic() - last_auth >= SSE_AUTH_RECHECK_SECONDS:
+                        if not await asyncio.to_thread(ctx._is_authenticated):
+                            break
+                        last_auth = time.monotonic()
+                    if batch["gap"]:
+                        yield b'event: gap\ndata: {"message":"terminal output gap"}\n\n'
+                        if after > batch.get("sequence", after):
+                            after = 0
+                    for sequence, chunk in batch["frames"]:
+                        payload = json.dumps({"data": base64.b64encode(chunk).decode("ascii")})
+                        yield f"id: {sequence}\ndata: {payload}\n\n".encode("utf-8")
+                        after = sequence
+                    if batch["closed"] and not batch["frames"]:
+                        yield b"event: close\ndata: {}\n\n"
+                        break
+                    if not batch["frames"]:
+                        yield b": ping\n\n"
+            except (asyncio.CancelledError, ConnectionError):
+                pass
+
+        resp = StreamingResponse(
+            _term_sse_gen(),
+            status_code=200,
+            media_type="text/event-stream; charset=utf-8",
+            headers={
+                "Cache-Control": "no-cache",
+                "X-Accel-Buffering": "no",
+            },
+        )
+        for key, value in cookies:
+            resp.headers.append(key, value)
+        return resp
+
+    async def _asgi_term_ws(websocket: WebSocket) -> None:
+        """原生全双工 WebSocket 终端通道（鉴权 + 同源 CSWSH 保护 + 二进制按键 + 尺寸调整）。"""
+        query = websocket.url.query
+        full_path = f"{websocket.url.path}?{query}" if query else websocket.url.path
+        ctx = _Handler(state, "GET", full_path, websocket.headers, _peer_address(websocket.client))
+
+        def _precheck_ws() -> bool:
+            if state.shutdown_event.is_set():
+                return False
+            if not web_auth.is_same_origin(
+                websocket.headers.get("Origin", ""),
+                websocket.headers.get("Referer", ""),
+                websocket.headers.get("Host", ""),
+            ):
+                return False
+            if not ctx._prepare_access("/api/term/ws"):
+                return False
+            if not ctx._is_authenticated():
+                return False
+            if not state.config.is_terminal_enabled():
+                return False
+            return True
+
+        try:
+            allowed = await asyncio.to_thread(_precheck_ws)
+        except Exception:
+            allowed = False
+        if not allowed:
+            # 握手前拒绝（HTTP 403），未认证或跨站请求不建立 WebSocket 连接。
+            await websocket.close(code=1008)
+            return
+
+        await websocket.accept()
+        ctx._stream_auth_only = True
+        session_id = websocket.query_params.get("session_id", "")
+        try:
+            after = max(0, int(websocket.query_params.get("after") or "0"))
         except ValueError:
             after = 0
-        try:
+
+        manager = web_terminal.get_terminal_manager()
+        if not session_id or manager.get(session_id) is None:
+            with contextlib.suppress(Exception):
+                await websocket.send_json({"type": "close", "reason": "会话不存在或已结束"})
+                await websocket.close(code=4404)
+            return
+
+        stop_event = state.shutdown_event
+        await websocket.send_json({"type": "ready", "session_id": session_id, "sequence": after})
+
+        async def _pty_to_ws() -> None:
+            cursor = after
+            last_auth = time.monotonic()
             while not stop_event.is_set():
-                batch = manager.read_frames(session_id, after, timeout=SSE_HEARTBEAT_SECONDS)
-                if not self._is_authenticated(): break
-                if batch['gap']:
-                    self.wfile.write(b'event: gap\ndata: {"message":"terminal output gap"}\n\n')
-                    if after > batch.get('sequence', after): after = 0
-                for sequence, chunk in batch['frames']:
-                    payload = json.dumps({'data': base64.b64encode(chunk).decode('ascii')})
-                    self.wfile.write(f'id: {sequence}\ndata: {payload}\n\n'.encode('utf-8'))
-                    after = sequence
-                if batch['closed'] and not batch['frames']:
-                    self.wfile.write(b'event: close\ndata: {}\n\n'); self.wfile.flush(); break
-                if not batch['frames']: self.wfile.write(b': ping\n\n')
-                self.wfile.flush()
-        except (BrokenPipeError, ConnectionResetError, ValueError): pass
-        finally: self.close_connection = True
+                batch = await manager.read_frames_async(session_id, cursor, timeout=SSE_HEARTBEAT_SECONDS)
+                if time.monotonic() - last_auth >= SSE_AUTH_RECHECK_SECONDS:
+                    if not await asyncio.to_thread(ctx._is_authenticated):
+                        with contextlib.suppress(Exception):
+                            await websocket.close(code=4401)
+                        return
+                    last_auth = time.monotonic()
+                if batch["gap"]:
+                    await websocket.send_json({"type": "gap", "message": "terminal output gap"})
+                    if cursor > batch.get("sequence", cursor):
+                        cursor = 0
+                for seq, chunk in batch["frames"]:
+                    await websocket.send_json({
+                        "type": "output",
+                        "seq": seq,
+                        "data": base64.b64encode(chunk).decode("ascii"),
+                    })
+                    cursor = seq
+                if batch["closed"] and not batch["frames"]:
+                    with contextlib.suppress(Exception):
+                        await websocket.send_json({"type": "close"})
+                        await websocket.close(code=1000)
+                    return
+                if not batch["frames"]:
+                    await websocket.send_json({"type": "ping"})
 
+        async def _ws_to_pty() -> None:
+            while not stop_event.is_set():
+                msg = await websocket.receive()
+                msg_type = msg.get("type")
+                if msg_type == "websocket.disconnect":
+                    return
+                raw_bytes = msg.get("bytes")
+                if raw_bytes is not None:
+                    if raw_bytes:
+                        ok = await asyncio.to_thread(manager.write, session_id, raw_bytes)
+                        if not ok:
+                            return
+                    continue
+                raw_text = msg.get("text")
+                if not raw_text:
+                    continue
+                try:
+                    data = json.loads(raw_text)
+                except ValueError:
+                    continue
+                if not isinstance(data, dict):
+                    continue
+                kind = data.get("type")
+                if kind == "input":
+                    payload = str(data.get("data") or "").encode("utf-8")
+                    if payload:
+                        ok = await asyncio.to_thread(manager.write, session_id, payload)
+                        if not ok:
+                            return
+                elif kind == "input_b64":
+                    try:
+                        payload = base64.b64decode(str(data.get("data") or ""))
+                    except (ValueError, TypeError):
+                        continue
+                    if payload:
+                        ok = await asyncio.to_thread(manager.write, session_id, payload)
+                        if not ok:
+                            return
+                elif kind == "resize":
+                    try:
+                        cols = int(data.get("cols", 80) or 80)
+                        rows = int(data.get("rows", 24) or 24)
+                    except (TypeError, ValueError):
+                        cols, rows = 80, 24
+                    await asyncio.to_thread(manager.resize, session_id, cols, rows)
+                elif kind == "ping":
+                    await websocket.send_json({"type": "pong"})
 
-class _ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
-    daemon_threads = True
+        out_task = asyncio.create_task(_pty_to_ws())
+        in_task = asyncio.create_task(_ws_to_pty())
+        try:
+            done, pending = await asyncio.wait(
+                (out_task, in_task), return_when=asyncio.FIRST_COMPLETED
+            )
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+            for task in done:
+                with contextlib.suppress(WebSocketDisconnect, ConnectionError, RuntimeError, asyncio.CancelledError):
+                    task.result()
+        except (WebSocketDisconnect, ConnectionError, asyncio.CancelledError):
+            pass
+        finally:
+            for task in (out_task, in_task):
+                if not task.done():
+                    task.cancel()
+            with contextlib.suppress(Exception):
+                await websocket.close()
 
-    # SO_REUSEADDR 在两个平台语义不同：
-    #   Linux —— 只影响 TIME_WAIT，不允许两个进程同时监听同一端口。重启 bot 时
-    #            避免 "Address already in use"，是想要的行为。
-    #   Windows —— 允许直接抢占正在监听的端口，端口冲突不会报错，另一个进程还能
-    #            把连接劫持走。
-    # HTTPServer 默认把它设成 1，所以必须在 Windows 上显式关掉。
-    allow_reuse_address = os.name != "nt"
+    async def _asgi_http(request: Request) -> Response:
+        loop = asyncio.get_running_loop()
+        method = request.method.upper()
+        reader = _ASGIStreamReader(request.stream(), loop) if method == "POST" else None
+        ctx = _Handler(
+            state,
+            method,
+            _request_full_path(request),
+            request.headers,
+            _peer_address(request.client),
+            rfile=reader,
+        )
+        if method == "GET":
+            await asyncio.to_thread(ctx.do_GET)
+        elif method == "POST":
+            await asyncio.to_thread(ctx.do_POST)
+        else:
+            return Response(
+                content=json.dumps({"error": "method not allowed"}).encode("utf-8"),
+                status_code=405,
+                media_type="application/json; charset=utf-8",
+            )
+        resp = ctx._response or Response(
+            content=json.dumps({"error": "internal error"}).encode("utf-8"),
+            status_code=500,
+            media_type="application/json; charset=utf-8",
+        )
+        # Drain small unread POST bodies on 4xx/5xx so Windows/proxies do not emit TCP RST
+        # before the client reads the JSON error response (while never draining >64 KiB bodies!).
+        if method == "POST" and resp.status_code >= 400 and not ctx._body_consumed:
+            with contextlib.suppress(Exception):
+                unread = int(request.headers.get("Content-Length") or 0)
+                if 0 < unread <= 65536:
+                    drained = 0
+                    async for chunk in request.stream():
+                        drained += len(chunk)
+                        if drained >= unread:
+                            break
+        return resp
 
-    def handle_error(self, request: Any, client_address: Any) -> None:
-        """浏览器关页面 / 断开 SSE 是常态，不该在 bot 日志里刷整页 traceback。
+    @contextlib.asynccontextmanager
+    async def _lifespan(_app: Starlette):
+        if started_event is not None:
+            started_event.set()
+        yield
 
-        socketserver 默认把异常打到 stderr；SSE 连接被客户端中断时异常发生在
-        handle_one_request 读下一行请求那一步，在 handler 的 try/except 之外，
-        所以只能在这里兜。真正的异常仍然记 debug 级别，不是直接吞掉。
-        """
-        logger.debug("web 连接异常 %s", client_address, exc_info=True)
+    routes = [
+        WebSocketRoute("/api/term/ws", _asgi_term_ws),
+        Route("/api/stream", _asgi_stream, methods=["GET"]),
+        Route("/api/term/output", _asgi_term_output, methods=["GET"]),
+        Route("/", _asgi_http, methods=["GET", "POST"]),
+        Route("/{path:path}", _asgi_http, methods=["GET", "POST"]),
+    ]
+    return Starlette(routes=routes, lifespan=_lifespan)
 
 
 class WebChatServer:
-    """生命周期封装。start() 由 runtime 的 web 组件调，stop() 由 on_shutdown 调。"""
+    """生命周期封装（Starlette + Uvicorn ASGI）。start() 由 runtime 调，stop() 由 on_shutdown 调。"""
 
     def __init__(self, config: WebChatConfig):
         self.config = config
-        self._httpd: Optional[_ThreadingHTTPServer] = None
+        self._httpd: Optional[_ServerState] = None
+        self._uvicorn: Optional[uvicorn.Server] = None
+        self._uvicorn_loop: Optional[asyncio.AbstractEventLoop] = None
         self._thread: Optional[threading.Thread] = None
+        self._socket: Optional[socket.socket] = None
+        self.app: Optional[Starlette] = None
         self.outbox = WebOutbox()
         self.shutdown_event = threading.Event()
         self._transfer_temporary = None
@@ -1953,8 +2392,7 @@ class WebChatServer:
     def start(self) -> None:
         if self._httpd is not None:
             return
-        # 未设密码拒绝启动。对齐 notes/server.py 的 SystemExit：一个能执行
-        # shell 命令的控制台，绝不能无密码监听。
+        # 未设密码拒绝启动。一个能执行 shell 命令的控制台，绝不能无密码监听。
         if not self.config.password_hash:
             raise RuntimeError("未设置访问密码，拒绝启动 Web 服务")
         if self.config.access_api is not None and self.config.session_secret is None:
@@ -1969,21 +2407,72 @@ class WebChatServer:
         session_key = (web_auth.instance_session_key(self.config.session_secret, self.config.password_hash,
             self.config.bot_token, self.config.authorized_user_id) if self.config.session_secret is not None
             else web_auth.generate_session_secret())
-        httpd = _ThreadingHTTPServer((self.config.host, self.config.port), _Handler)
-        httpd.config = self.config          # type: ignore[attr-defined]
-        httpd.session_key = session_key  # type: ignore[attr-defined]
-        httpd.limiter = web_auth.LoginRateLimiter()             # type: ignore[attr-defined]
-        # 2FA policy 的共享缓存：所有 HTTP 工作线程读写同一份（带锁）。
-        httpd.auth_policy_cache = {'lock': threading.Lock(), 'entry': None}  # type: ignore[attr-defined]
-        httpd.outbox = self.outbox          # type: ignore[attr-defined]
-        httpd.shutdown_event = self.shutdown_event              # type: ignore[attr-defined]
-        httpd.file_transfers = self.file_transfers
 
-        thread = threading.Thread(target=httpd.serve_forever, name="xgent-web", daemon=True)
+        sock = _bind_listen_socket(self.config.host, self.config.port)
+        actual_addr = sock.getsockname()
+        server_address = (str(actual_addr[0]), int(actual_addr[1]))
+
+        state = _ServerState(
+            server_address=server_address,
+            config=self.config,
+            session_key=session_key,
+            limiter=web_auth.LoginRateLimiter(),
+            outbox=self.outbox,
+            shutdown_event=self.shutdown_event,
+            file_transfers=self.file_transfers,
+            sock=sock,
+        )
+        started_event = threading.Event()
+        startup_error: List[BaseException] = []
+        app = _build_asgi_app(state, started_event=started_event)
+        ws_proto = "websockets-sansio" if "websockets-sansio" in uvicorn.config.WS_PROTOCOLS else "auto"
+        uvi_config = uvicorn.Config(
+            app=app,
+            host=server_address[0],
+            port=server_address[1],
+            log_level="warning",
+            access_log=False,
+            server_header=False,
+            proxy_headers=False,
+            ws=ws_proto,
+            timeout_graceful_shutdown=2.0,
+        )
+        uvi_server = uvicorn.Server(uvi_config)
+        # 后台线程禁止接管主进程信号处理器。
+        uvi_server.install_signal_handlers = lambda: None  # type: ignore[method-assign]
+
+        def _serve_thread() -> None:
+            loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(loop)
+            self._uvicorn_loop = loop
+            try:
+                loop.run_until_complete(uvi_server.serve(sockets=[sock]))
+            except BaseException as exc:  # noqa: BLE001
+                startup_error.append(exc)
+                started_event.set()
+            finally:
+                with contextlib.suppress(Exception):
+                    loop.run_until_complete(loop.shutdown_asyncgens())
+                loop.close()
+
+        thread = threading.Thread(target=_serve_thread, name="xgent-web", daemon=True)
         thread.start()
-        self._httpd = httpd
+        if not started_event.wait(timeout=10.0):
+            uvi_server.should_exit = True
+            with contextlib.suppress(OSError):
+                sock.close()
+            raise RuntimeError("Web ASGI 服务启动超时")
+        if startup_error:
+            with contextlib.suppress(OSError):
+                sock.close()
+            raise startup_error[0]
+
+        self._socket = sock
+        self._httpd = state
+        self._uvicorn = uvi_server
         self._thread = thread
-        logger.info("Web Chat 已启动: http://%s:%s", self.config.host, self.config.port)
+        self.app = app
+        logger.info("Web Chat 已启动 (ASGI): http://%s:%s", server_address[0], server_address[1])
 
     def stop(self) -> None:
         self.shutdown_event.set()
@@ -1993,15 +2482,28 @@ class WebChatServer:
         # 停服时回收所有终端会话，避免 pty + 子进程残留。
         with contextlib.suppress(Exception):
             web_terminal.get_terminal_manager().close_all()
-        if self._httpd is not None:
-            with contextlib.suppress(Exception):
-                self._httpd.shutdown()
-            with contextlib.suppress(Exception):
-                self._httpd.server_close()
-            self._httpd = None
+        if self._uvicorn is not None:
+            self._uvicorn.should_exit = True
+            loop = self._uvicorn_loop
+            if loop is not None and not loop.is_closed():
+                with contextlib.suppress(RuntimeError):
+                    loop.call_soon_threadsafe(lambda: None)
         if self._thread is not None:
-            self._thread.join(timeout=5.0)
+            self._thread.join(timeout=3.0)
+            if self._thread.is_alive() and self._uvicorn is not None:
+                self._uvicorn.force_exit = True
+                self._thread.join(timeout=2.0)
             self._thread = None
+        self._uvicorn = None
+        self._uvicorn_loop = None
+        if self._httpd is not None:
+            self._httpd.server_close()
+            self._httpd = None
+        if self._socket is not None:
+            with contextlib.suppress(OSError):
+                self._socket.close()
+            self._socket = None
+        self.app = None
         if self._transfer_temporary is not None:
             with contextlib.suppress(Exception):
                 self._transfer_temporary.cleanup()
