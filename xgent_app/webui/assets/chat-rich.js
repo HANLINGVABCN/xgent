@@ -122,6 +122,17 @@ function ensureMermaidTheme(mermaid) {
     suppressErrorRendering: true,
     theme: theme,
     fontFamily: 'inherit',
+    flowchart: { useMaxWidth: false },
+    sequence: { useMaxWidth: false },
+    class: { useMaxWidth: false },
+    state: { useMaxWidth: false },
+    er: { useMaxWidth: false },
+    gantt: { useMaxWidth: false },
+    journey: { useMaxWidth: false },
+    gitGraph: { useMaxWidth: false },
+    pie: { useMaxWidth: false },
+    timeline: { useMaxWidth: false },
+    mindmap: { useMaxWidth: false },
   });
   mermaidThemeApplied = theme;
   return theme;
@@ -212,14 +223,24 @@ function cleanupStrayMermaidErrors(id) {
   if (stray && stray.parentNode === document.body) stray.remove();
 }
 
-function measureSvgNaturalWidth(svgEl) {
-  if (!svgEl) return 0;
+function measureSvgNaturalSize(svgEl) {
+  if (!svgEl) return { width: 0, height: 0 };
   const vb = (svgEl.getAttribute('viewBox') || '').trim().split(/[\s,]+/).map(Number);
-  if (vb.length === 4 && Number.isFinite(vb[2]) && vb[2] > 0) return vb[2];
-  const w = parseFloat(svgEl.getAttribute('width') || '');
-  if (Number.isFinite(w) && w > 0) return w;
+  if (vb.length === 4 && Number.isFinite(vb[2]) && vb[2] > 0 && Number.isFinite(vb[3]) && vb[3] > 0) {
+    return { width: vb[2], height: vb[3] };
+  }
+  const wAttr = svgEl.getAttribute('width') || '';
+  const hAttr = svgEl.getAttribute('height') || '';
+  const w = /%/.test(wAttr) ? NaN : parseFloat(wAttr);
+  const h = /%/.test(hAttr) ? NaN : parseFloat(hAttr);
+  if (Number.isFinite(w) && w > 0 && Number.isFinite(h) && h > 0) {
+    return { width: w, height: h };
+  }
   const rect = svgEl.getBoundingClientRect();
-  return rect && rect.width > 0 ? rect.width : 0;
+  return {
+    width: rect && rect.width > 0 ? rect.width : 0,
+    height: rect && rect.height > 0 ? rect.height : 0,
+  };
 }
 
 export function createChatRich(ctx) {
@@ -283,26 +304,59 @@ export function createChatRich(ctx) {
     const expanded = wrap.classList.contains('visual-page-expanded');
     const sourceMode = wrap.dataset.mermaidView === 'code';
     const host = wrap.parentElement;
-    const available = Math.max(240, (host && host.clientWidth) ? host.clientWidth : (innerWidth - 40));
+    const available = Math.max(260, (host && host.clientWidth) ? host.clientWidth : (innerWidth - 40));
+    const stage = wrap.querySelector('.mermaid-stage');
+    const svgEl = wrap.querySelector('.mermaid-canvas svg');
+    const natW = wrap._naturalWidth || 0;
+    const natH = wrap._naturalHeight || 0;
+    const padX = 36;
     let effectiveWidth = available;
+
     if (!expanded) {
       if (sourceMode) {
         effectiveWidth = Math.min(available, 680);
         wrap.style.width = effectiveWidth + 'px';
-      } else if (wrap._mermaidWidth != null) {
-        effectiveWidth = Math.round(Math.max(240, Math.min(available, wrap._mermaidWidth)));
-        wrap.style.width = effectiveWidth + 'px';
-      } else if (wrap._naturalWidth > 0) {
-        // Fit compact diagrams neatly (similar to HTML/SVG cards) while letting wide flowcharts expand up to 100%.
-        effectiveWidth = Math.min(available, Math.max(Math.min(available, 450), Math.ceil(wrap._naturalWidth + 48)));
-        wrap.style.width = effectiveWidth + 'px';
+      } else if (natW > 0 && natH > 0) {
+        // Keep Mermaid text sharp at 1:1 natural scale (shrinking only if wider than bubble,
+        // and gently lifting very small horizontal diagrams without over-stretching tall ones).
+        const maxInlineW = Math.max(220, available - padX);
+        const liftScale = (natW < 340 && natH < 240)
+          ? Math.min(1.5, 360 / natW, 300 / natH)
+          : 1;
+        const autoTargetW = Math.min(maxInlineW, natW * liftScale);
+        const cardW = wrap._mermaidWidth != null
+          ? Math.round(Math.max(260, Math.min(available, wrap._mermaidWidth)))
+          : Math.min(available, Math.max(Math.min(available, 260), Math.ceil(autoTargetW + padX)));
+        effectiveWidth = cardW;
+        wrap.style.width = cardW + 'px';
+        if (svgEl) {
+          const innerW = Math.max(160, cardW - padX);
+          const svgW = wrap._mermaidWidth != null ? innerW : Math.min(innerW, autoTargetW);
+          const svgH = Math.max(40, Math.round(svgW * (natH / natW)));
+          svgEl.style.maxWidth = 'none';
+          svgEl.style.width = Math.round(svgW) + 'px';
+          svgEl.style.height = svgH + 'px';
+        }
       } else {
         effectiveWidth = Math.min(available, 450);
         wrap.style.width = effectiveWidth + 'px';
       }
+      if (stage) stage.title = '点击展开大图';
     } else {
       wrap.style.width = '';
       effectiveWidth = wrap.clientWidth || innerWidth;
+      if (!sourceMode && svgEl && natW > 0 && natH > 0 && stage) {
+        // Auto-fit Mermaid SVG to fill the fullscreen viewport cleanly, matching SVG/HTML fullscreen behavior.
+        const stageW = Math.max(240, (stage.clientWidth || innerWidth) - 48);
+        const stageH = Math.max(200, (stage.clientHeight || (innerHeight - 68)) - 48);
+        const fitScale = Math.min(stageW / natW, stageH / natH);
+        const fitW = Math.max(160, Math.round(natW * fitScale));
+        const fitH = Math.max(80, Math.round(natH * fitScale));
+        svgEl.style.maxWidth = 'none';
+        svgEl.style.width = fitW + 'px';
+        svgEl.style.height = fitH + 'px';
+      }
+      if (stage) stage.title = '滚轮缩放，拖拽平移，双击重置 100%';
     }
     const compactThreshold = expanded ? 580 : 0;
     wrap.classList.toggle('visual-page-compact-bar', expanded && effectiveWidth < compactThreshold);
@@ -374,12 +428,15 @@ export function createChatRich(ctx) {
       expandBtn.setAttribute('aria-label', next ? '关闭页面' : '展开页面');
       expandBtn.setAttribute('aria-expanded', String(next));
     }
-    if (!next) resetZoom(wrap);
-    setMermaidMode(wrap, wrap.dataset.mermaidView === 'code' ? 'code' : 'diagram');
     if (next) {
+      resetZoom(wrap);
+      setMermaidMode(wrap, wrap.dataset.mermaidView === 'code' ? 'code' : 'diagram');
+      requestAnimationFrame(() => syncCardLayout(wrap));
       wrap._prevFocus = document.activeElement;
       expandBtn?.focus({ preventScroll: true });
     } else {
+      resetZoom(wrap);
+      setMermaidMode(wrap, wrap.dataset.mermaidView === 'code' ? 'code' : 'diagram');
       wrap._prevFocus?.focus?.({ preventScroll: true });
       wrap._prevFocus = null;
     }
@@ -406,7 +463,10 @@ export function createChatRich(ctx) {
       wrap.setAttribute('aria-busy', 'false');
       if (canvas) {
         canvas.innerHTML = svg;
-        wrap._naturalWidth = measureSvgNaturalWidth(canvas.querySelector('svg'));
+        const svgEl = canvas.querySelector('svg');
+        const dims = measureSvgNaturalSize(svgEl);
+        wrap._naturalWidth = dims.width;
+        wrap._naturalHeight = dims.height;
       }
       if (phase) { phase.hidden = true; phase.textContent = ''; }
       setMermaidMode(wrap, wrap.dataset.mermaidView === 'code' ? 'code' : 'diagram');
@@ -515,9 +575,13 @@ export function createChatRich(ctx) {
 
   function installStageInteractions(wrap, stage) {
     let drag = null;
+    stage.addEventListener('click', () => {
+      if (wrap.classList.contains('visual-page-expanded')) return;
+      if (String(window.getSelection() || '').length) return;
+      setExpanded(wrap, true);
+    });
     stage.addEventListener('dblclick', () => {
       if (wrap.classList.contains('visual-page-expanded')) resetZoom(wrap);
-      else setExpanded(wrap, true);
     });
     stage.addEventListener('wheel', (e) => {
       if (!wrap.classList.contains('visual-page-expanded')) return;
@@ -663,7 +727,7 @@ export function createChatRich(ctx) {
     const stage = document.createElement('div');
     stage.className = 'mermaid-stage';
     stage.hidden = true;
-    stage.title = '双击展开大图（展开后可滚轮缩放、拖拽平移）';
+    stage.title = '点击展开大图';
     const canvas = document.createElement('div');
     canvas.className = 'mermaid-canvas';
     stage.appendChild(canvas);

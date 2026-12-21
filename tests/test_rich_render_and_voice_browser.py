@@ -208,7 +208,10 @@ def test_katex_mermaid_and_voice_input_in_chromium(full_output_server):
         assert first_wrap.get_by_role("button", name="展开页面", exact=True).is_visible()
         assert first_wrap.locator(".btn-wrap").is_hidden()
         svg_box = first_wrap.locator(".mermaid-stage svg").bounding_box()
-        assert svg_box and svg_box["width"] > 20 and svg_box["height"] > 20
+        card_box = first_wrap.bounding_box()
+        assert svg_box and svg_box["width"] > 200 and svg_box["height"] > 20
+        # Diagram must fill its card cleanly without massive wasted side margins.
+        assert card_box["width"] - svg_box["width"] <= 52
         assert first_wrap.locator("pre.visual-page-source").is_hidden()
 
         # Verify right-edge resize handle works and reset button restores auto width.
@@ -248,9 +251,13 @@ def test_katex_mermaid_and_voice_input_in_chromium(full_output_server):
         assert first_wrap.locator(".vp-download").get_attribute("download") == "diagram.svg"
         assert first_wrap.locator(".btn-wrap").is_hidden()
 
-        # Expand in-place with full labeled toolbar + zoom controls & Esc close.
-        first_wrap.get_by_role("button", name="展开页面", exact=True).click()
+        # Scheme A: single-clicking the Mermaid stage immediately enters fullscreen and scales SVG UP to fill viewport.
+        inline_svg_w = first_wrap.locator(".mermaid-stage svg").bounding_box()["width"]
+        first_wrap.locator(".mermaid-stage").click()
         assert first_wrap.evaluate("el => el.classList.contains('visual-page-expanded')") is True
+        page.wait_for_timeout(120)
+        expanded_svg_w = first_wrap.locator(".mermaid-stage svg").bounding_box()["width"]
+        assert expanded_svg_w > inline_svg_w * 1.4, f"Mermaid should scale up in fullscreen: {inline_svg_w} -> {expanded_svg_w}"
         assert first_wrap.locator(".visual-zoom-group").is_visible()
         assert first_wrap.locator(".vp-download").is_visible()
         assert first_wrap.locator(".btn-mermaid-zoom").inner_text().strip() == "关闭"
@@ -364,9 +371,12 @@ def test_svg_card_shares_unified_shell_source_highlight_wrap_and_expanded_zoom(f
         assert card.locator("pre.visual-page-source.wrapped").count() == 1
         card.get_by_role("button", name="预览", exact=True).click()
 
-        # Expanded SVG shows unified zoom controls and supports zoom in / reset / Esc close.
-        card.get_by_role("button", name="展开页面", exact=True).click()
+        # Scheme A: single-clicking the pure SVG card enters fullscreen and scales SVG up cleanly.
+        assert card.locator(".visual-svg-pan-layer.is-zoom-in").is_visible()
+        card.locator(".visual-svg-pan-layer").click()
         assert card.evaluate("el => el.classList.contains('visual-page-expanded')") is True
+        page.wait_for_timeout(120)
+        assert card.locator(".visual-page-frame").bounding_box()["width"] > 500
         assert card.locator(".visual-zoom-group").is_visible()
         assert card.locator(".visual-svg-pan-layer").is_visible()
         assert card.locator(".vp-download").is_visible()

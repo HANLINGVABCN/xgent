@@ -43,6 +43,7 @@
 .visual-page-ready .visual-page-frame,.visual-page-ready .visual-page-previous { opacity:1; }
 .visual-page-frame.visual-page-staging { opacity:0; pointer-events:none; }
 .visual-svg-pan-layer { position:absolute; inset:0; z-index:4; cursor:grab; touch-action:none; background:transparent; }
+.visual-svg-pan-layer.is-zoom-in { cursor:zoom-in; touch-action:auto; }
 .visual-svg-pan-layer.dragging { cursor:grabbing; }
 .visual-svg-pan-layer[hidden] { display:none; }
 .visual-page-phase { color:var(--text-3); font-size:var(--font-caption); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
@@ -82,10 +83,10 @@ body.dark .visual-page-source .vp-hl-cmt { color:var(--text-3); font-style:itali
 .visual-page-expanded .visual-page-viewport { flex:1 1 auto; align-self:stretch; min-height:0; width:100%!important; height:auto!important; border-radius:0; box-shadow:none; }
 /* Mermaid-specific viewport inside the unified Scheme 1 .visual-page shell */
 .mermaid-wrap .mermaid-viewport { height:auto; min-height:0; overflow:hidden; }
-.mermaid-wrap .mermaid-stage { display:flex; justify-content:center; align-items:center; width:100%; min-height:80px; padding:20px 18px; overflow-x:auto; background:var(--surface-2); color:var(--text); cursor:zoom-in; }
+.mermaid-wrap .mermaid-stage { display:flex; justify-content:center; align-items:center; width:100%; min-height:80px; padding:18px; overflow-x:auto; background:var(--surface-2); color:var(--text); cursor:zoom-in; }
 .mermaid-wrap .mermaid-stage[hidden] { display:none; }
-.mermaid-wrap .mermaid-canvas { transform-origin:center center; transition:transform .06s linear; }
-.mermaid-wrap .mermaid-stage svg { display:block; max-width:100%; height:auto; }
+.mermaid-wrap .mermaid-canvas { flex:0 0 auto; transform-origin:center center; transition:transform .06s linear; }
+.mermaid-wrap .mermaid-stage svg { display:block; height:auto; }
 .mermaid-wrap.visual-page-expanded .mermaid-stage { height:100%; overflow:hidden; padding:24px; cursor:grab; touch-action:none; }
 .mermaid-wrap.visual-page-expanded .mermaid-stage.dragging { cursor:grabbing; }
 .mermaid-wrap.visual-page-expanded .mermaid-stage.dragging .mermaid-canvas { transition:none; }
