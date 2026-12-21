@@ -140,8 +140,10 @@ export function createViews(context) {
     const isClone=!provider&&!!template;
     const p=provider||(template?{name:uniqueCloneName(template.name,existingNames),base_url:template.base_url||'',models:[...(template.models||[])],api_format:template.api_format||'openai'}:{name:'',base_url:'',models:[],api_format:'openai'});
     const keyHint=provider?'留空保留已保存密钥；不会读取或回显明文。':isClone?'已复制基础配置与模型列表；出于安全原因不复制原密钥，请填入密钥。':'只写入服务器，不保存到浏览器。';
+    const formatLabels={openai:'openai (Chat Completions)',openai_compatible:'openai_compatible (兼容)',openai_responses:'openai_responses (Responses API)',claude:'claude (Messages)',gemini:'gemini (原生)',vertex:'vertex (原生)'};
+    const formatOptions=(state.providerFormats||['openai','openai_compatible','openai_responses','claude','gemini','vertex']).map(v=>({value:v,label:formatLabels[v]||v}));
     const form=el('form',{},field('提供商名称','name',p.name),field('接口地址','base_url',p.base_url,'url','填写 API 地址，不要把密钥放入地址中。'),
-      select('接口格式','api_format',state.providerFormats||['openai','openai_compatible','claude','gemini','vertex'],p.api_format),
+      select('接口格式','api_format',formatOptions,p.api_format),
       field('API Key','api_key','','password',keyHint),
       provider?check('清除已保存密钥','clear_key'):null,
       field('已保存模型（每行一个）','models',p.models.join('\n'),'textarea'));

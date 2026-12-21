@@ -63,6 +63,16 @@ def separate(data, provider='openai'):
                     # A quoted placeholder/preview is not an additional generated image.
                     content = _URL.sub('', content)
                     message['content'] = re.sub(r'`\s*`', '', content).strip('`\n ')
+    elif provider == 'openai_responses':
+        output = data.get('output')
+        if isinstance(output, list):
+            for index, item in enumerate(output):
+                if isinstance(item, dict) and item.get('type') == 'image_generation_call' and isinstance(item.get('result'), str):
+                    capture.add({'b64_json': item['result']}, f'output.{index}.result')
+        elif data.get('type') == 'response.output_item.done':
+            item = data.get('item') or {}
+            if isinstance(item, dict) and item.get('type') == 'image_generation_call' and isinstance(item.get('result'), str):
+                capture.add({'b64_json': item['result']}, f"output.{data.get('output_index', 0)}.result")
     elif provider == 'gemini':
         for candidate in data.get('candidates') or []:
             content = candidate.get('content') or {}

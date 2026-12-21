@@ -103,7 +103,7 @@ def native_binary_kind(api_format: str, mime_type: str) -> str:
     mime_type = mime_type.lower()
     if api_format in {"gemini", "vertex"}:
         return "inline"
-    if mime_type == "application/pdf" and api_format in {"openai", "openai_compatible", "claude"}:
+    if mime_type == "application/pdf" and api_format in {"openai", "openai_compatible", "openai_responses", "claude"}:
         return "pdf"
     if mime_type in _AUDIO_MIMES and api_format in {"openai", "openai_compatible"}:
         return _AUDIO_MIMES[mime_type]

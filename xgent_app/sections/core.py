@@ -1171,7 +1171,7 @@ LEGACY_PROVIDER_CONFIG_FORMATS = {'telegram-ai-bot-provider-config'}
 PROVIDER_CONFIG_VERSION = 1
 PROVIDER_CONFIG_MAX_BYTES = 2 * 1024 * 1024
 PROVIDER_CONFIG_MAX_PROVIDERS = 100
-VALID_PROVIDER_API_FORMATS = {'openai', 'openai_compatible', 'gemini', 'vertex', 'claude'}
+VALID_PROVIDER_API_FORMATS = {'openai', 'openai_compatible', 'openai_responses', 'gemini', 'vertex', 'claude'}
 
 # --- ☆ 消息类型定义（用于全局记录）☆ ---
 class MessageType:

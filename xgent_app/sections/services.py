@@ -1119,6 +1119,8 @@ def classify_provider_mode(api_format: str, base_url: str) -> str:
         return 'gemini'
     if normalized_format == 'claude':
         return 'claude'
+    if normalized_format == 'openai_responses':
+        return 'openai_responses'
     if normalized_format == 'openai_compatible':
         if 'generativelanguage.googleapis.com' in normalized_url and '/openai' in normalized_url:
             return 'gemini_openai_compatible'
@@ -1137,6 +1139,7 @@ def get_provider_mode_label(api_format: str, base_url: str) -> str:
         'vertex': 'Vertex 原生 (Google Cloud)',
         'openai': 'OpenAI 官方',
         'openai_compatible': 'OpenAI 兼容',
+        'openai_responses': 'OpenAI Responses',
         'gemini_openai_compatible': 'Gemini OpenAI兼容',
         'claude': 'Claude 原生',
     }
@@ -1150,6 +1153,7 @@ def get_provider_request_hint(api_format: str, base_url: str) -> str:
         'vertex': '.../models/模型名:streamGenerateContent',
         'openai': '.../chat/completions',
         'openai_compatible': '.../chat/completions',
+        'openai_responses': '.../responses',
         'gemini_openai_compatible': '.../chat/completions',
         'claude': '.../messages',
     }
@@ -1163,6 +1167,7 @@ def get_provider_platform_hint(api_format: str, base_url: str) -> str:
         'vertex': 'Google Cloud / Vertex AI 的 Gemini 原生接口',
         'openai': 'OpenAI 官方接口',
         'openai_compatible': '兼容 OpenAI 格式的第三方接口',
+        'openai_responses': 'OpenAI Responses API（原生支持新推理模型、思考摘要与完整缓存指标）',
         'gemini_openai_compatible': 'Google AI Studio 提供的 OpenAI 兼容接口',
         'claude': 'Anthropic Claude Messages 接口',
     }
@@ -1176,6 +1181,7 @@ def get_provider_key_hint(api_format: str, base_url: str) -> str:
         'vertex': 'Vertex AI Express Mode API Key: Google Cloud Console > APIs & Services > Credentials',
         'openai': 'OpenAI API Key: https://platform.openai.com/api-keys',
         'openai_compatible': '请填写该兼容接口对应的 API Key',
+        'openai_responses': 'OpenAI API Key 或支持 /v1/responses 的兼容接口密钥',
         'gemini_openai_compatible': 'Google AI Studio API Key: https://aistudio.google.com/apikey',
         'claude': 'Anthropic API Key: https://console.anthropic.com/settings/keys',
     }

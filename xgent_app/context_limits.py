@@ -124,7 +124,7 @@ def validate_request_body(body: dict, history: list) -> None:
             raise AttachmentContextError(
                 f"Full request body is {size} bytes; limit is {limits['max_request_bytes']}"
             )
-    output = (body.get("max_completion_tokens") or body.get("max_tokens")
+    output = (body.get("max_output_tokens") or body.get("max_completion_tokens") or body.get("max_tokens")
               or body.get("generationConfig", {}).get("maxOutputTokens")
               or limits.get("output_reserve_tokens", DEFAULT_OUTPUT_RESERVE))
     if limits.get("max_output_tokens") is not None and output > limits["max_output_tokens"]:

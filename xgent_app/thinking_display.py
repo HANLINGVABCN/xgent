@@ -149,6 +149,35 @@ def observe(data, provider='openai'):
                     if isinstance(detail, dict) and detail.get('type') in {'reasoning.text', 'reasoning.summary'}:
                         sink.append(detail.get('text') or detail.get('summary'))
             answer = bool(part.get('content') or part.get('tool_calls'))
+    elif provider == 'openai_responses':
+        event_type = data.get('type')
+        if event_type in {'response.reasoning_summary_text.delta', 'response.reasoning_text.delta'}:
+            delta = data.get('delta')
+            if isinstance(delta, str):
+                sink.append(delta)
+        elif event_type == 'response.reasoning_summary_part.done':
+            if sink.parts and not sink.parts[-1].endswith('\n'):
+                sink.append('\n')
+        elif event_type in {'response.output_text.delta', 'response.refusal.delta'}:
+            answer = True
+        elif event_type == 'response.output_item.added' and (data.get('item') or {}).get('type') == 'function_call':
+            sink.finish()
+        elif event_type in {'response.completed', 'response.incomplete'}:
+            sink.finish()
+        elif isinstance(data.get('output'), list):
+            for item in data['output']:
+                if not isinstance(item, dict):
+                    continue
+                item_type = item.get('type')
+                if item_type == 'reasoning':
+                    for field in ('summary', 'content'):
+                        for part in item.get(field) or []:
+                            if isinstance(part, dict) and isinstance(part.get('text'), str) and part['text']:
+                                if sink.parts and not sink.parts[-1].endswith('\n'):
+                                    sink.append('\n')
+                                sink.append(part['text'])
+                elif item_type in {'message', 'function_call'}:
+                    answer = True
     elif provider == 'gemini':
         for candidate in (data.get('candidates') or [])[:1]:
             for part in candidate.get('content', {}).get('parts', []):

@@ -98,8 +98,11 @@ class ModelClient:
         prepare_body: Optional[Callable[[Dict[str, Any]], Any]] = None,
     ) -> None:
         native_tools.apply_request(body, history, {
-            'openai': ModelClient._to_openai_content, 'openai_compatible': ModelClient._to_openai_content,
-            'gemini': ModelClient._to_gemini_parts, 'vertex': ModelClient._to_gemini_parts,
+            'openai': ModelClient._to_openai_content,
+            'openai_compatible': ModelClient._to_openai_content,
+            'openai_responses': ModelClient._to_openai_responses_content,
+            'gemini': ModelClient._to_gemini_parts,
+            'vertex': ModelClient._to_gemini_parts,
             'claude': ModelClient._to_claude_content,
         })
         if prepare_body is not None:
@@ -465,6 +468,66 @@ class ModelClient:
         return openai_parts
 
     @staticmethod
+    def _to_openai_responses_content(content: Any, *, role: str = 'user') -> List[Dict[str, Any]]:
+        text_type = 'output_text' if role == 'assistant' else 'input_text'
+        if isinstance(content, str):
+            return [{"type": text_type, "text": content}] if content else []
+
+        parts: List[Dict[str, Any]] = []
+        for part in content or []:
+            part_type = part.get('type')
+            if part_type == 'text':
+                parts.append({"type": text_type, "text": part['text']})
+            elif role == 'assistant':
+                continue
+            elif part_type == 'image':
+                mime_type = part.get('mime_type', 'image/jpeg')
+                parts.append({
+                    "type": "input_image",
+                    "image_url": f"data:{mime_type};base64,{part['data']}",
+                })
+            elif part_type == 'binary':
+                try:
+                    native_binary_kind('openai_responses', part.get('mime_type', 'application/octet-stream'))
+                except MediaInputError:
+                    if not part.get('degrade_if_unsupported'):
+                        raise
+                    parts.append({"type": text_type, "text": ModelClient._binary_unavailable_note(part)})
+                    continue
+                parts.append({
+                    "type": "input_file",
+                    "filename": part.get('filename', 'document.pdf'),
+                    "file_data": f"data:application/pdf;base64,{part['data']}",
+                })
+        return parts
+
+    @staticmethod
+    def _build_openai_responses_input(history: list) -> List[Dict[str, Any]]:
+        items: List[Dict[str, Any]] = []
+        for msg in ModelClient.clean_memories(history):
+            role = 'developer' if msg['role'] == 'system' else msg['role']
+            parts = ModelClient._to_openai_responses_content(msg['content'], role=role)
+            if parts:
+                items.append({
+                    "type": "message",
+                    "role": role,
+                    "content": parts,
+                })
+        return items
+
+    @staticmethod
+    def _openai_responses_url(base_url: str) -> str:
+        clean = (base_url or '').rstrip('/')
+        if clean.endswith('/responses'):
+            return clean
+        return f"{clean}/responses"
+
+    @staticmethod
+    def _responses_model_disallows_temperature(model: str) -> bool:
+        tail = str(model or '').strip().lower().rsplit('/', 1)[-1]
+        return bool(re.match(r'^(?:o[134](?:$|[-.])|gpt-5(?:$|[-.])|codex(?:$|[-.]))', tail))
+
+    @staticmethod
     def _to_gemini_parts(content: Any) -> List[Dict[str, Any]]:
         if isinstance(content, str):
             return [{"text": content}]
@@ -763,6 +826,13 @@ class ModelClient:
                 "thinking": {"type": "enabled", "budget_tokens": budget},
                 "max_tokens": max(budget + CLAUDE_THINKING_ANSWER_HEADROOM, CLAUDE_DEFAULT_MAX_TOKENS),
             }
+
+        if profile == 'openai_responses':
+            if level == THINKING_LEVEL_OFF:
+                return {}
+            effort = THINKING_LEVEL_SPECS[level]["effort"]
+            mapped_effort = "xhigh" if effort == "max" else effort
+            return {"reasoning": {"effort": mapped_effort, "summary": "auto"}}
 
         # 以下都是 OpenAI 兼容形状。
         if level == THINKING_LEVEL_OFF:
@@ -1274,6 +1344,369 @@ class ModelClient:
             yield formatted
 
     @staticmethod
+    def _build_openai_responses_body(model: str, system_prompt: str, history: list,
+                                     max_tokens: Optional[int], base_url: str, prov_name: str,
+                                     *, stream: bool) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+        body: Dict[str, Any] = {
+            "model": model,
+            "input": ModelClient._build_openai_responses_input(history),
+            "stream": stream,
+        }
+        if system_prompt:
+            body["instructions"] = system_prompt
+        if max_tokens is not None:
+            body["max_output_tokens"] = max_tokens
+        thinking_params = ModelClient._build_thinking_params(
+            'openai_responses', model, base_url, prov_name
+        )
+        ModelClient._merge_thinking_params(body, thinking_params)
+        if not thinking_params and not ModelClient._responses_model_disallows_temperature(model):
+            body["temperature"] = 0.7
+        ModelClient._validate_conversation_request(body, history)
+        return body, thinking_params
+
+    @staticmethod
+    def _retry_adjust_openai_responses_body(body: Dict[str, Any], thinking_params: Dict[str, Any],
+                                            error_text: str, prov_name: str, model: str) -> bool:
+        lowered = str(error_text or '').lower()
+        reasoning = body.get('reasoning')
+        if isinstance(reasoning, dict) and 'summary' in reasoning and 'summary' in lowered:
+            updated = {k: v for k, v in reasoning.items() if k != 'summary'}
+            if updated:
+                body['reasoning'] = updated
+            else:
+                body.pop('reasoning', None)
+            logger.info(f"Provider {prov_name or '?'} / {model} 不支持 reasoning.summary，已去掉摘要字段重试")
+            return True
+        if ModelClient._is_thinking_rejection(lowered):
+            if ModelClient._strip_thinking_params(body, thinking_params, prov_name, model):
+                return True
+        if 'temperature' in body and 'temperature' in lowered:
+            body.pop('temperature', None)
+            logger.info(f"Provider {prov_name or '?'} / {model} 不支持 temperature 参数，已移除重试")
+            return True
+        return False
+
+    @staticmethod
+    def _extract_openai_responses_text(data: Dict[str, Any], *, observe_hooks: bool = True) -> str:
+        if observe_hooks:
+            native_tools.observe(data, 'openai_responses', stream=False)
+            observe_thinking(data, 'openai_responses')
+            data = separate_media(data, 'openai_responses')
+        texts: List[str] = []
+        for item in data.get('output') or []:
+            if not isinstance(item, dict):
+                continue
+            if item.get('type') == 'message':
+                for part in item.get('content') or []:
+                    if not isinstance(part, dict):
+                        continue
+                    part_type = part.get('type')
+                    if part_type in {'output_text', 'text'} and isinstance(part.get('text'), str) and part['text']:
+                        texts.append(part['text'])
+                    elif part_type == 'refusal' and isinstance(part.get('refusal'), str) and part['refusal']:
+                        texts.append(part['refusal'])
+        if not texts and isinstance(data.get('output_text'), str) and data['output_text']:
+            texts.append(data['output_text'])
+        return provider_reply(''.join(texts))
+
+    @staticmethod
+    def _extract_openai_responses_sse_text(raw_text: str,
+                                           usage_sink: Optional[List[Dict[str, int]]] = None,
+                                           history: Optional[list] = None) -> str:
+        texts: List[str] = []
+        finished = False
+        completed_resp = None
+        for raw_line in (raw_text or '').splitlines():
+            line = raw_line.strip()
+            if not line.startswith('data:'):
+                continue
+            payload = line[5:].strip()
+            if payload == '[DONE]':
+                finished = True
+                continue
+            if not payload:
+                continue
+            data = ModelClient._parse_sse_json(payload, history, 'OpenAI Responses')
+            if data is None:
+                continue
+            if data.get('type') == 'error' or data.get('error'):
+                ModelClient._raise_conversation_request_error(history, data.get('error') or data)
+            if data.get('type') == 'response.failed':
+                err = (data.get('response') or {}).get('error') or '模型响应失败'
+                ModelClient._raise_conversation_request_error(history, err)
+            native_tools.observe(data, 'openai_responses', stream=True)
+            observe_thinking(data, 'openai_responses')
+            separate_media(data, 'openai_responses')
+            resp_obj = data.get('response') if isinstance(data.get('response'), dict) else {}
+            record_token_usage(usage_sink, data.get('usage') or resp_obj.get('usage'))
+            event_type = data.get('type')
+            if event_type in {'response.output_text.delta', 'response.refusal.delta'}:
+                delta = data.get('delta')
+                if isinstance(delta, str) and delta:
+                    texts.append(delta)
+            elif event_type == 'response.completed':
+                completed_resp = resp_obj
+                ModelClient._check_compression_completion(history, 'stop')
+                finished = True
+            elif event_type == 'response.incomplete':
+                reason = (resp_obj.get('incomplete_details') or {}).get('reason') or 'incomplete'
+                ModelClient._check_compression_completion(history, reason)
+                finished = True
+        if not texts and isinstance(completed_resp, dict):
+            fallback_text = ModelClient._extract_openai_responses_text(completed_resp, observe_hooks=False)
+            if fallback_text:
+                texts.append(str(fallback_text))
+        if getattr(history, 'require_complete', False) and not finished:
+            raise AttachmentContextError('压缩响应中途结束，原文归档保留，可手动重试。')
+        native_tools.note_finish(finished=finished)
+        return provider_reply(''.join(texts))
+
+    @staticmethod
+    async def _complete_openai_responses(api_key: str, base_url: str, model: str,
+                                         system_prompt: str, history: list,
+                                         max_tokens: Optional[int] = None,
+                                         usage_sink: Optional[List[Dict[str, int]]] = None,
+                                         trace_id: Optional[str] = None,
+                                         prov_name: str = "") -> Tuple[Optional[str], Optional[str]]:
+        import httpx
+        url = ModelClient._openai_responses_url(base_url)
+        body, thinking_params = ModelClient._build_openai_responses_body(
+            model, system_prompt, history, max_tokens, base_url, prov_name, stream=False
+        )
+        write_model_trace("model_request", {
+            "trace_id": trace_id,
+            "provider": prov_name,
+            "provider_format": "openai_responses",
+            "model": model,
+            "stream": False,
+            "request": body,
+        })
+
+        try:
+            async with ModelClient._http_client_context() as client:
+                resp = None
+                for attempt in range(3):
+                    await ModelClient._before_request(history)
+                    resp = await client.post(
+                        url,
+                        json=body,
+                        headers=ModelClient._openai_compatible_headers(api_key),
+                        timeout=ModelClient._build_stream_timeout(),
+                    )
+                    if resp.status_code >= 400 and attempt < 2:
+                        if ModelClient._retry_adjust_openai_responses_body(
+                            body, thinking_params, resp.text or '', prov_name, model
+                        ):
+                            continue
+                    break
+
+            if resp.status_code >= 400:
+                return None, ModelClient._record_http_error(
+                    label="OpenAI Responses",
+                    provider_format="openai_responses",
+                    model=model,
+                    status_code=resp.status_code,
+                    raw_error=resp.text or '',
+                    history=history,
+                    trace_id=trace_id,
+                    prov_name=prov_name,
+                    stream=False,
+                )
+
+            raw_text = resp.text or ''
+            if raw_text.lstrip().startswith(('data:', 'event:')):
+                text = ModelClient._extract_openai_responses_sse_text(raw_text, usage_sink, history)
+                if text or native_tools.has_calls():
+                    ModelClient._trace_model_response(
+                        provider_format="openai_responses",
+                        model=model, response=text, usage_sink=usage_sink,
+                        trace_id=trace_id, prov_name=prov_name,
+                    )
+                    return text, None
+                error = raw_text[:2000] or "对方暂时没反应，用户稍后再试试？"
+                ModelClient._raise_conversation_request_error(history, error)
+                return None, error
+
+            data = resp.json()
+            if data.get('error'):
+                ModelClient._raise_conversation_request_error(history, data['error'])
+            if str(data.get('status') or '').lower() == 'failed':
+                err = data.get('error') or '模型响应失败'
+                ModelClient._raise_conversation_request_error(history, err)
+            record_token_usage(usage_sink, data.get('usage'))
+            status = str(data.get('status') or '').lower()
+            if status == 'incomplete':
+                reason = (data.get('incomplete_details') or {}).get('reason') or 'incomplete'
+                ModelClient._check_compression_completion(history, reason)
+            elif status == 'completed':
+                ModelClient._check_compression_completion(history, 'stop')
+            text = ModelClient._extract_openai_responses_text(data)
+            if text or native_tools.has_calls():
+                ModelClient._trace_model_response(
+                    provider_format="openai_responses",
+                    model=model, response=text, usage_sink=usage_sink,
+                    trace_id=trace_id, prov_name=prov_name,
+                )
+                return text, None
+            error = ModelClient._provider_response_error(data)
+            ModelClient._raise_conversation_request_error(history, error)
+            return None, error
+        except AttachmentContextError:
+            raise
+        except httpx.ReadTimeout:
+            ModelClient._raise_conversation_request_error(history, "网络超时了，用户稍后再试试")
+            return None, "网络超时了，用户稍后再试试"
+        except Exception as e:
+            formatted, _ = ModelClient._record_provider_exception(
+                e, log_prefix="OpenAI Responses Non-Stream Error",
+                provider_format="openai_responses", model=model,
+                history=history, trace_id=trace_id, prov_name=prov_name,
+                stream=False, log_error=False,
+            )
+            return None, formatted
+
+    @staticmethod
+    async def _stream_openai_responses(api_key: str, base_url: str, model: str,
+                                       system_prompt: str, history: list,
+                                       max_tokens: Optional[int] = None,
+                                       usage_sink: Optional[List[Dict[str, int]]] = None,
+                                       trace_id: Optional[str] = None,
+                                       prov_name: str = ""):
+        import httpx
+        url = ModelClient._openai_responses_url(base_url)
+        body, thinking_params = ModelClient._build_openai_responses_body(
+            model, system_prompt, history, max_tokens, base_url, prov_name, stream=True
+        )
+        write_model_trace("model_request", {
+            "trace_id": trace_id,
+            "provider": prov_name,
+            "provider_format": "openai_responses",
+            "model": model,
+            "stream": True,
+            "request": body,
+        })
+
+        yielded_any_text = False
+        finished = False
+        last_response = None
+        try:
+            async with ModelClient._http_client_context() as client:
+                for attempt in range(3):
+                    await ModelClient._before_request(history)
+                    async with client.stream(
+                        "POST",
+                        url,
+                        json=body,
+                        headers=ModelClient._openai_compatible_headers(api_key, "text/event-stream"),
+                        timeout=ModelClient._build_stream_timeout(),
+                    ) as resp:
+                        if resp.status_code >= 400:
+                            error_body = await resp.aread()
+                            error_text = redact_sensitive_text(error_body.decode(errors='replace'))
+                            if attempt < 2 and ModelClient._retry_adjust_openai_responses_body(
+                                body, thinking_params, error_text, prov_name, model
+                            ):
+                                continue
+                            yield ModelClient._record_http_error(
+                                label="OpenAI Responses",
+                                provider_format="openai_responses",
+                                model=model,
+                                status_code=resp.status_code,
+                                raw_error=error_text,
+                                history=history,
+                                trace_id=trace_id,
+                                prov_name=prov_name,
+                                stream=True,
+                            )
+                            return
+
+                        async for payload in ModelClient._iter_sse_payloads(resp):
+                            if payload == '[DONE]':
+                                finished = True
+                                break
+                            data = ModelClient._parse_sse_json(payload, history, "OpenAI Responses")
+                            if data is None:
+                                continue
+                            event_type = data.get('type')
+                            if event_type == 'error' or data.get('error'):
+                                err = data.get('error') or data
+                                ModelClient._raise_conversation_request_error(history, err)
+                                yield f"API错误: {ModelClient._provider_response_error({'error': err})}"
+                                return
+                            if event_type == 'response.failed':
+                                err = (data.get('response') or {}).get('error') or '模型响应失败'
+                                ModelClient._raise_conversation_request_error(history, err)
+                                yield f"API错误: {ModelClient._provider_response_error({'error': err})}"
+                                return
+
+                            native_tools.observe(data, 'openai_responses', stream=True)
+                            observe_thinking(data, 'openai_responses')
+                            separate_media(data, 'openai_responses')
+
+                            resp_obj = data.get('response') if isinstance(data.get('response'), dict) else None
+                            if resp_obj is not None:
+                                last_response = resp_obj
+                                record_token_usage(usage_sink, resp_obj.get('usage'))
+                            if data.get('usage'):
+                                record_token_usage(usage_sink, data.get('usage'))
+
+                            if event_type in {'response.output_text.delta', 'response.refusal.delta'}:
+                                delta = data.get('delta')
+                                if isinstance(delta, str) and delta:
+                                    yielded_any_text = True
+                                    yield delta
+                            elif event_type in {'response.reasoning_summary_text.delta', 'response.reasoning_text.delta'}:
+                                yield ''
+                            elif event_type == 'response.completed':
+                                ModelClient._check_compression_completion(history, 'stop')
+                                finished = True
+                                if not yielded_any_text and not native_tools.has_calls() and resp_obj:
+                                    fallback_text = ModelClient._extract_openai_responses_text(resp_obj, observe_hooks=False)
+                                    if fallback_text:
+                                        yielded_any_text = True
+                                        yield str(fallback_text)
+                            elif event_type == 'response.incomplete':
+                                reason = ((resp_obj or {}).get('incomplete_details') or {}).get('reason') or 'incomplete'
+                                ModelClient._check_compression_completion(history, reason)
+                                finished = True
+                    break
+
+            ModelClient._check_compression_stream_end(history, finished)
+            if not yielded_any_text and not native_tools.has_calls():
+                if last_response is not None:
+                    fallback_text = ModelClient._extract_openai_responses_text(last_response, observe_hooks=False)
+                    if fallback_text:
+                        yield str(fallback_text)
+                        return
+                    error = ModelClient._provider_response_error(last_response)
+                    ModelClient._raise_conversation_request_error(history, error)
+                    yield error
+                    return
+                ModelClient._raise_conversation_request_error(history, "模型未返回有效内容。")
+                text, error = await ModelClient._complete_openai_responses(
+                    api_key, base_url, model, system_prompt, history, max_tokens, usage_sink, trace_id, prov_name
+                )
+                if text:
+                    yield text
+                elif error:
+                    ModelClient._raise_conversation_request_error(history, error)
+                    yield error
+        except AttachmentContextError:
+            raise
+        except httpx.ReadTimeout:
+            ModelClient._raise_conversation_request_error(history, "网络超时了，用户稍后再试试")
+            yield "网络超时了，用户稍后再试试"
+        except Exception as e:
+            formatted, _ = ModelClient._record_provider_exception(
+                e, log_prefix="OpenAI Responses Stream Error",
+                provider_format="openai_responses", model=model,
+                history=history, trace_id=trace_id, prov_name=prov_name,
+                stream=True, log_error=False,
+            )
+            yield formatted
+
+    @staticmethod
     async def _iter_sse_payloads(resp: Any):
         event_lines: List[str] = []
 
@@ -1519,7 +1952,7 @@ class ModelClient:
                 return models, None
             if api_format == 'claude':
                 return await ModelClient._fetch_claude_models(selected_key, base_url), None
-            if api_format == 'openai_compatible':
+            if api_format in {'openai_compatible', 'openai_responses'}:
                 return await ModelClient._fetch_openai_compatible_models(selected_key, base_url)
 
             # 默认 openai 格式：先尝试通过 OpenAI SDK 获取
@@ -1762,6 +2195,10 @@ class ModelClient:
             async for chunk in ModelClient._stream_openai_compatible_http(api_key, base_url, model, system_prompt, history, max_tokens, usage_sink, trace_id, prov_name):
                 yield chunk
             return
+        elif api_format == 'openai_responses':
+            async for chunk in ModelClient._stream_openai_responses(api_key, base_url, model, system_prompt, history, max_tokens, usage_sink, trace_id, prov_name):
+                yield chunk
+            return
 
         # OpenAI 兼容格式
         client = PortalManager.get_portal(prov_name, api_key, base_url)
@@ -1869,6 +2306,7 @@ class ModelClient:
                 stream=True,
             )
             yield formatted
+
     
     @staticmethod
     async def _stream_gemini(api_key: str, base_url: str, model: str,
@@ -2157,6 +2595,10 @@ class ModelClient:
             )
         if api_format == 'openai_compatible':
             return await ModelClient._complete_openai_compatible_http(
+                api_key, base_url, model, system_prompt, history, max_tokens, usage_sink, trace_id, prov_name
+            )
+        if api_format == 'openai_responses':
+            return await ModelClient._complete_openai_responses(
                 api_key, base_url, model, system_prompt, history, max_tokens, usage_sink, trace_id, prov_name
             )
 

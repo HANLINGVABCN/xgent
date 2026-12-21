@@ -110,6 +110,9 @@ def definitions(provider, session=None):
         return [{'functionDeclarations': gemini_schema_subset(values)}]
     if provider == 'claude':
         return [{'name': v['name'], 'description': v['description'], 'input_schema': v['parameters']} for v in values]
+    if provider == 'openai_responses':
+        return [{'type': 'function', 'name': v['name'], 'description': v['description'], 'parameters': v['parameters']}
+                for v in values]
     return [{'type': 'function', 'function': value} for value in values]
 
 
@@ -321,6 +324,11 @@ class ResponseCapture:
         response_id = data.get('responseId') if provider == 'gemini' else data.get('id')
         if provider == 'claude' and data.get('type') == 'message_start':
             response_id = (data.get('message') or {}).get('id')
+        elif provider == 'openai_responses':
+            if isinstance(data.get('response'), dict):
+                response_id = data['response'].get('id')
+            elif stream:
+                response_id = None
         if isinstance(response_id, str) and response_id:
             if self._wire_response_id is not None and self._wire_response_id != response_id:
                 raise AttachmentContextError('同一响应的 ID 在分片中变化；未执行。')
@@ -472,6 +480,118 @@ class ResponseCapture:
                     if index not in self.continuation:
                         raise AttachmentContextError('结束事件没有对应内容块；未执行。')
                     self._closed_slots.add(index)
+        elif provider == 'openai_responses':
+            if not stream:
+                output = data.get('output') or []
+                if not isinstance(output, list):
+                    raise AttachmentContextError('工具响应输出列表格式错误；未执行。')
+                for index, item in enumerate(output):
+                    if not isinstance(item, dict) or item.get('type') != 'function_call':
+                        continue
+                    call_id = item.get('call_id') or item.get('id') or ''
+                    name = item.get('name') or ''
+                    arguments = item.get('arguments')
+                    if not isinstance(call_id, str) or not isinstance(name, str):
+                        raise AttachmentContextError('工具调用标识或函数名格式错误；未执行。')
+                    if arguments is not None and not isinstance(arguments, str):
+                        raise AttachmentContextError('工具参数字段不是 JSON 字符串；未执行。')
+                    self.parts[index] = {'id': call_id, 'name': name, 'raw': arguments or ''}
+                status = str(data.get('status') or '').lower()
+                if status == 'completed':
+                    self.reason = 'tool_calls' if self.parts else 'stop'
+                elif status == 'incomplete':
+                    self.reason = str((data.get('incomplete_details') or {}).get('reason') or 'incomplete')
+                elif status:
+                    self.reason = status
+            else:
+                event = data.get('type')
+
+                def _find_slot():
+                    idx = data.get('output_index')
+                    if idx is not None:
+                        return self._slot(idx)
+                    item_id = data.get('item_id')
+                    if isinstance(item_id, str) and item_id:
+                        for slot_key, part in self.parts.items():
+                            if part.get('item_id') == item_id or part.get('id') == item_id:
+                                return slot_key
+                    return None
+
+                if event == 'response.output_item.added':
+                    item = data.get('item') or {}
+                    if isinstance(item, dict) and item.get('type') == 'function_call':
+                        if self._stream_sealed:
+                            raise AttachmentContextError('工具调用结束后仍收到参数分片；未执行。')
+                        slot = self._slot(data.get('output_index', len(self.parts)))
+                        call_id = item.get('call_id') or item.get('id') or ''
+                        name = item.get('name') or ''
+                        arguments = item.get('arguments')
+                        if not isinstance(call_id, str) or not isinstance(name, str):
+                            raise AttachmentContextError('工具调用标识或函数名格式错误；未执行。')
+                        if arguments is not None and not isinstance(arguments, str):
+                            raise AttachmentContextError('工具参数字段不是 JSON 字符串；未执行。')
+                        self.parts[slot] = {
+                            'id': call_id,
+                            'name': name,
+                            'raw': arguments or '',
+                            'item_id': str(item.get('id') or ''),
+                        }
+                elif event == 'response.function_call_arguments.delta':
+                    if self._stream_sealed:
+                        raise AttachmentContextError('工具调用结束后仍收到参数分片；未执行。')
+                    slot = _find_slot()
+                    if slot is None or slot not in self.parts:
+                        raise AttachmentContextError('响应分片没有对应的活动工具调用；未执行。')
+                    delta = data.get('delta')
+                    if not isinstance(delta, str):
+                        raise AttachmentContextError('工具参数分片格式错误；未执行。')
+                    self.parts[slot]['raw'] += delta
+                elif event == 'response.function_call_arguments.done':
+                    slot = _find_slot()
+                    if slot is not None and slot in self.parts:
+                        arguments = data.get('arguments')
+                        if isinstance(arguments, str):
+                            self.parts[slot]['raw'] = arguments
+                        if isinstance(data.get('name'), str) and data['name']:
+                            self.parts[slot]['name'] = data['name']
+                elif event == 'response.output_item.done':
+                    item = data.get('item') or {}
+                    if isinstance(item, dict) and item.get('type') == 'function_call':
+                        slot = _find_slot()
+                        if slot is None:
+                            slot = self._slot(data.get('output_index', len(self.parts)))
+                        entry = self.parts.setdefault(slot, {'id': '', 'name': '', 'raw': '', 'item_id': ''})
+                        call_id = item.get('call_id') or item.get('id') or ''
+                        if isinstance(call_id, str) and call_id:
+                            entry['id'] = call_id
+                        if isinstance(item.get('name'), str) and item['name']:
+                            entry['name'] = item['name']
+                        if isinstance(item.get('arguments'), str):
+                            entry['raw'] = item['arguments']
+                        if isinstance(item.get('id'), str) and item['id']:
+                            entry['item_id'] = item['id']
+                elif event == 'response.completed':
+                    resp_obj = data.get('response') or {}
+                    if not self.parts and isinstance(resp_obj.get('output'), list):
+                        for index, item in enumerate(resp_obj['output']):
+                            if isinstance(item, dict) and item.get('type') == 'function_call':
+                                call_id = item.get('call_id') or item.get('id') or ''
+                                name = item.get('name') or ''
+                                arguments = item.get('arguments')
+                                if isinstance(call_id, str) and isinstance(name, str) and (arguments is None or isinstance(arguments, str)):
+                                    self.parts[index] = {'id': call_id, 'name': name, 'raw': arguments or ''}
+                    self.reason = 'tool_calls' if self.parts else 'stop'
+                    self.finished = True
+                    self._stream_sealed = True
+                elif event == 'response.incomplete':
+                    resp_obj = data.get('response') or {}
+                    self.reason = str((resp_obj.get('incomplete_details') or {}).get('reason') or 'incomplete')
+                    self.finished = False
+                    self._stream_sealed = True
+                elif event == 'response.failed':
+                    self.reason = 'failed'
+                    self.finished = False
+                    self._stream_sealed = True
         if not stream:
             self.finished = True
 
@@ -708,6 +828,20 @@ def wire_history(history, session, convert):
     emitted, values = set(), []
     awaiting_tool_reply = False
 
+    def _responses_parts(converted, role):
+        text_type = 'output_text' if role == 'assistant' else 'input_text'
+        if isinstance(converted, str):
+            return [{'type': text_type, 'text': converted}]
+        parts = []
+        for part in converted or []:
+            if not isinstance(part, dict):
+                continue
+            if part.get('type') in {'input_text', 'text', 'output_text'}:
+                parts.append({'type': text_type, 'text': str(part.get('text') or '')})
+            elif role != 'assistant':
+                parts.append(part)
+        return parts
+
     def plain_message(role, content):
         nonlocal awaiting_tool_reply
         if not content:
@@ -719,6 +853,11 @@ def wire_history(history, session, convert):
                 plain_message('assistant', '[系统提示：上一轮工具执行后请求中断，未生成模型回复。]')
         if provider in {'gemini', 'vertex'}:
             values.append({'role': 'model' if role == 'assistant' else 'user', 'parts': convert(content)})
+        elif provider == 'openai_responses':
+            mapped_role = 'developer' if role == 'system' else role
+            parts = _responses_parts(convert(content), mapped_role)
+            if parts:
+                values.append({'type': 'message', 'role': mapped_role, 'content': parts})
         else:
             values.append({'role': 'user' if provider == 'claude' and role == 'system' else role, 'content': convert(content)})
 
@@ -758,6 +897,18 @@ def wire_history(history, session, convert):
                         if function.get('id') in ids:
                             function['id'] = ids[function['id']]
                 values.append({'role': 'model', 'parts': parts})
+            elif provider == 'openai_responses':
+                if content:
+                    prose = _responses_parts(convert(content), 'assistant')
+                    if prose:
+                        values.append({'type': 'message', 'role': 'assistant', 'content': prose})
+                for c in calls:
+                    values.append({
+                        'type': 'function_call',
+                        'call_id': wire_ids[key(c)],
+                        'name': c['name'],
+                        'arguments': json.dumps(c['arguments'], ensure_ascii=False),
+                    })
             else:
                 values.append({'role': 'assistant', 'content': convert(content) if content else None,
                     'tool_calls': [{'id': wire_ids[key(c)], 'type': 'function', 'function': {
@@ -773,6 +924,16 @@ def wire_history(history, session, convert):
                     text = '\n'.join(part.get('text', '') for part in converted if 'text' in part)
                     native_results.append({'functionResponse': {'name': call['name'], 'id': wire_ids[key(call)], 'response': {'output': text}}})
                     assets.extend(part for part in converted if 'text' not in part)
+                elif provider == 'openai_responses':
+                    text = converted if isinstance(converted, str) else '\n'.join(
+                        part.get('text', '') for part in converted if part.get('type') in {'input_text', 'text'})
+                    values.append({
+                        'type': 'function_call_output',
+                        'call_id': wire_ids[key(call)],
+                        'output': text,
+                    })
+                    if isinstance(converted, list):
+                        assets.extend(part for part in converted if part.get('type') not in {'input_text', 'text'})
                 else:
                     text = converted if isinstance(converted, str) else '\n'.join(
                         part.get('text', '') for part in converted if part.get('type') == 'text')
@@ -783,6 +944,8 @@ def wire_history(history, session, convert):
                 values.append({'role': 'user', 'content': native_results})
             elif provider in {'gemini', 'vertex'}:
                 values.append({'role': 'user', 'parts': native_results + assets})
+            elif provider == 'openai_responses' and assets:
+                values.append({'type': 'message', 'role': 'user', 'content': assets})
             elif assets:
                 # All required tool messages precede native attachments. Adding
                 # a user image between two tool results is invalid in Chat Completions.
@@ -827,6 +990,11 @@ def apply_request(body, history, converters):
         body['contents'] = messages
     elif provider == 'claude':
         body['messages'] = messages
+    elif provider == 'openai_responses':
+        body['input'] = messages
+        prompt = getattr(history, 'system_prompt', None)
+        if prompt:
+            body['instructions'] = prompt
     else:
         prompt = getattr(history, 'system_prompt', None)
         systems = [{'role': 'system', 'content': prompt}] if prompt else []
@@ -838,9 +1006,11 @@ def apply_request(body, history, converters):
     defined_names = list(TOOLS) + [name for name in session.mcp_tools if name not in TOOLS]
     response.request_summary = {'defined_tools': len(defined_names), 'tool_names': defined_names,
                                 'history_messages': len(messages), 'history_call_count': sum(
+        (1 if m.get('type') == 'function_call' else 0) +
         len(m.get('tool_calls') or []) + sum(part.get('type') == 'tool_use' or bool(part.get('functionCall'))
             for part in (m.get('content') if isinstance(m.get('content'), list) else m.get('parts') or []))
         for m in messages), 'history_result_count': sum(
+            (1 if m.get('type') == 'function_call_output' else 0) +
             (m.get('role') == 'tool') + sum(part.get('type') == 'tool_result' or bool(part.get('functionResponse'))
                 for part in (m.get('content') if isinstance(m.get('content'), list) else m.get('parts') or []))
             for m in messages)}

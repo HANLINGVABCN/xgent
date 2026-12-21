@@ -137,6 +137,7 @@ async def _handle_provider_callback(update: Update, context: ContextTypes.DEFAUL
             [InlineKeyboardButton("✨ Gemini (原生)", callback_data="quick_add_gemini")],
             [InlineKeyboardButton("🌐 Vertex (原生)", callback_data="quick_add_vertex")],
             [InlineKeyboardButton("🧠 OpenAI (官方)", callback_data="quick_add_openai")],
+            [InlineKeyboardButton("⚡ OpenAI Responses", callback_data="quick_add_openai_responses")],
             [InlineKeyboardButton("🔧 OpenAI 兼容", callback_data="quick_add_custom")],
             [InlineKeyboardButton("💜 Claude (原生)", callback_data="quick_add_claude")],
             [InlineKeyboardButton("🔙 返回", callback_data="menu_providers")]
@@ -153,6 +154,9 @@ async def _handle_provider_callback(update: Update, context: ContextTypes.DEFAUL
             "🧠 <b>OpenAI</b> — 官方接口\n"
             "<i>OpenAI 官方格式，URL 自动填写</i>\n"
             "请求: <code>.../chat/completions</code>\n\n"
+            "⚡ <b>OpenAI Responses</b> — 新一代推理接口\n"
+            "<i>原生支持推理摘要与缓存指标，URL 自动填写</i>\n"
+            "请求: <code>.../responses</code>\n\n"
             "🔧 <b>OpenAI 兼容</b> — 手动填写\n"
             "<i>适合深求 / 魔塔社区 / 月之暗面等兼容接口</i>\n"
             "请求: <code>.../chat/completions</code>\n\n"
@@ -203,6 +207,20 @@ async def _handle_provider_callback(update: Update, context: ContextTypes.DEFAUL
             "实际请求路径：\n"
             "<code>.../chat/completions</code>\n\n"
             "请输入一个名字（如: OpenAI），最多20字符：",
+            parse_mode=constants.ParseMode.HTML
+        )
+
+    elif data == "quick_add_openai_responses":
+        UserDataManager.set('temp_prov_url', 'https://api.openai.com/v1')
+        UserDataManager.set('temp_prov_format', 'openai_responses')
+        UserDataManager.set('state', BotState.ADD_PROV_NAME)
+        await query.message.reply_text(
+            "⚡ <b>添加 OpenAI Responses 提供商</b>\n\n"
+            "URL 已自动设置为：\n"
+            "<code>https://api.openai.com/v1</code>\n\n"
+            "实际请求路径：\n"
+            "<code>.../responses</code>\n\n"
+            "请输入一个名字（如: OpenAI-Responses），最多20字符：",
             parse_mode=constants.ParseMode.HTML
         )
 
