@@ -111,7 +111,7 @@ def test_normal_touch_controls_and_screenshot(touch_context,workspace_url):
 
 def test_composer_menu_is_anchored_nonmodal_toggle_and_outside_dismiss(touch_context,workspace_url):
     expect=pytest.importorskip('playwright.sync_api').expect
-    page=touch_context.new_page();page.goto(workspace_url['url']+'/#/chat?conversation=global_memory');page.wait_for_function('document.getElementById("composer-model")?.disabled===false')
+    page=touch_context.new_page();page.emulate_media(reduced_motion='reduce');page.goto(workspace_url['url']+'/#/chat?conversation=global_memory');page.wait_for_function('document.getElementById("composer-model")?.disabled===false')
     page.locator('#input').fill('草稿不被菜单覆盖')
     panel=page.locator('#composer-commands');trigger=page.locator('#btn-composer-menu')
     for height in [844,560]:

@@ -165,8 +165,8 @@ def test_presets_use_existing_dates_when_no_results_and_survive_navigation(brows
     page.get_by_role('button',name='应用日期',exact=True).click()
     expect(page.get_by_role('heading',name='没有调用记录',exact=True)).to_be_visible()
     assert page.locator('[name=start_date]').input_value()=='2000-01-01'
-    page.evaluate('location.hash="/tasks"');page.get_by_role('heading',name='任务中心',exact=True).wait_for()
-    page.evaluate('location.hash="/usage"');page.get_by_role('heading',name='用量与成本',exact=True).wait_for()
+    page.evaluate('location.hash="/tasks"');page.locator('.v3-settings-stage[data-subtab=tasks] .wb-task-page').wait_for()
+    page.evaluate('location.hash="/usage"');page.locator('.v3-settings-stage[data-subtab=usage] .wb-usage-page').wait_for()
     expect(page.locator('[name=end_date]')).to_have_value('2000-01-02')
     page.get_by_role('button',name='全部',exact=True).click()
     expect(page.get_by_role('button',name='全部',exact=True)).to_have_attribute('aria-pressed','true')

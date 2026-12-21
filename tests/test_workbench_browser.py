@@ -56,7 +56,7 @@ def ready(page,url,route='chat'):
         page.goto(url+'/#/chat?conversation='+str(state.get('current_chat_id') or 'global_memory'))
     else:page.goto(url+'/#/'+route)
     if route=='chat':page.wait_for_function('document.getElementById("composer-model")?.disabled===false')
-    else:page.locator('#wb-page .wb-page-head').wait_for()
+    else:page.locator('#wb-page .v3-settings-stage, #wb-page .wb-page-head').first.wait_for()
 
 
 def test_asset_etag_and_authenticated_management_routes(workspace_url):

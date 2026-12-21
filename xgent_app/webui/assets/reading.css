@@ -273,7 +273,8 @@
 .composer-agent-option[aria-checked=true] .composer-switch,.composer-setting-button[aria-checked=true] .composer-switch { background:var(--accent); }
 .composer-agent-option[aria-checked=true] .composer-switch::after,.composer-setting-button[aria-checked=true] .composer-switch::after { left:14px; }
 
-#composer-commands { position:absolute; bottom:calc(100% + 8px); left:0; right:0; z-index:31; max-height:min(440px,62dvh); padding:8px; border:1px solid var(--line-2); border-radius:12px; overflow:auto; background:var(--surface); box-shadow:var(--shadow-float); animation:overlay-in 140ms var(--spring); }
+#composer-commands { position:absolute; bottom:calc(100% + 8px); left:0; right:0; z-index:31; max-height:min(320px,62dvh); padding:8px; border:1px solid var(--line-2); border-radius:12px; overflow:auto; background:var(--surface); box-shadow:var(--shadow-float); animation:overlay-in 140ms var(--spring); }
+@media (prefers-reduced-motion:reduce) { #composer-commands { animation:none; } }
 .composer-command-head { display:flex; align-items:center; gap:8px; padding:4px; }
 .composer-command-head input { flex:1; min-width:0; padding:7px 10px; border:1px solid var(--line); border-radius:8px; background:var(--surface-2); color:var(--text); font-size:var(--font-sm); }
 .composer-command-head button { width:28px; height:28px; padding:5px; border:0; border-radius:6px; color:var(--text-2); background:transparent; }

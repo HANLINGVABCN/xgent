@@ -245,7 +245,7 @@ const returnToChat=()=>{
   if(location.hash!==target)location.hash=target; else route();
 };
 $('header-back-chat')?.addEventListener('click',returnToChat);
-$('settings-navigation').append(settingsNavigation({onSelect:selectSettingsTarget,onBack:returnToChat}));
+$('settings-navigation').append(settingsNavigation({onSelect:selectSettingsTarget,onBack:returnToChat,onLogout:logout}));
 markRouteActive();
 
 async function render(options={}){

@@ -911,7 +911,8 @@ body.wb-detail-open { grid-template-columns:var(--sidebar) minmax(0,1fr) var(--d
   .wb-settings-nav::-webkit-scrollbar { display:none; }
   .wb-nav-group-label { display:none; }
   .wb-settings-nav .wb-nav-sep { display:none; }
-  .wb-nav-util { display:none; }
+  .wb-nav-util { display:contents; }
+  .wb-settings-nav .wb-settings-back { display:none; }
   .wb-settings-nav .wb-nav-item {
     flex:0 0 auto; width:auto; justify-content:center; min-height:32px; padding:5px 11px;
     border:1px solid var(--line); background:var(--surface); font-size:var(--font-caption);

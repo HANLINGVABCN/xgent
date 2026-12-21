@@ -138,7 +138,7 @@ export const appPages = [
 ];
 
 // Streamlined 5-category Settings Rail — search at top, clean groups in middle, Return to Chat anchored at bottom
-export function settingsNavigation({onSelect, onBack}) {
+export function settingsNavigation({onSelect, onBack, onLogout}) {
   const filterInput = el('input', {type: 'search', class: 'wb-nav-filter-input', placeholder: '直达任意设置项…', 'aria-label': '直达任意设置项', autocomplete: 'off', spellcheck: 'false'});
   const filterClear = el('button', {type: 'button', class: 'wb-nav-filter-clear', 'aria-label': '清除搜索', hidden: true, onclick: () => { filterInput.value = ''; applyFilter(); filterInput.focus(); }}, icon('close'));
   const filterBox = el('div', {class: 'wb-nav-filter'}, icon('search'), filterInput, filterClear);
@@ -175,7 +175,9 @@ export function settingsNavigation({onSelect, onBack}) {
     el('div', {class: 'wb-nav-sep wb-nav-sep-bottom', role: 'separator', 'aria-hidden': 'true'}),
     el('div', {class: 'wb-nav-util'},
       el('button', {type: 'button', class: 'wb-nav-item wb-settings-back', 'data-action': 'back-chat', 'aria-label': '返回对话', onclick: () => onBack?.()},
-        icon('M15 18l-6-6 6-6'), el('span', {}, '返回对话'))
+        icon('M15 18l-6-6 6-6'), el('span', {}, '返回对话')),
+      el('button', {type: 'button', class: 'wb-nav-item', 'data-action': 'logout', 'aria-label': '退出登录', onclick: () => onLogout?.()},
+        icon('M10 4H4v16h6M14 8l4 4-4 4M8 12h10'), el('span', {}, '退出登录'))
     )
   );
 
