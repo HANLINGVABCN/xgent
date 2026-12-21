@@ -77,7 +77,13 @@ function isDarkTheme() {
 }
 
 function currentMermaidTheme() {
-  return isDarkTheme() ? 'dark' : 'default';
+  const palette = document.documentElement.dataset.palette || 'neon';
+  return (isDarkTheme() ? 'dark' : 'light') + ':' + palette;
+}
+
+function readCssToken(name, fallback) {
+  const val = getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+  return val || fallback;
 }
 
 function loadMermaid() {
@@ -116,14 +122,64 @@ function loadMermaid() {
 function ensureMermaidTheme(mermaid) {
   const theme = currentMermaidTheme();
   if (mermaidThemeApplied === theme) return theme;
+  const dark = isDarkTheme();
+  const bg = readCssToken('--bg', dark ? '#111215' : '#faf9f7');
+  const surface = readCssToken('--surface', dark ? '#181a1f' : '#ffffff');
+  const surface2 = readCssToken('--surface-2', dark ? '#1f2229' : '#f3f2ee');
+  const text = readCssToken('--text', dark ? '#f0f1f4' : '#1a1918');
+  const text2 = readCssToken('--text-2', dark ? '#9da3b0' : '#57544f');
+  const line = readCssToken('--line', dark ? '#2a2e38' : '#e6e3dc');
+  const line2 = readCssToken('--line-2', dark ? '#3a404e' : '#d5d1c8');
+  const accent = readCssToken('--accent', dark ? '#818cf8' : '#4338ca');
+  const accentSoft = readCssToken('--accent-soft', dark ? '#23263a' : '#eef0ff');
+
   mermaid.initialize({
     startOnLoad: false,
     securityLevel: 'strict',
     suppressErrorRendering: true,
-    theme: theme,
-    fontFamily: 'inherit',
-    flowchart: { useMaxWidth: false },
-    sequence: { useMaxWidth: false },
+    theme: 'base',
+    themeVariables: {
+      darkMode: dark,
+      background: 'transparent',
+      fontFamily: 'Inter, "Segoe UI Variable Text", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif',
+      fontSize: '13.5px',
+      primaryColor: surface,
+      primaryTextColor: text,
+      primaryBorderColor: line2,
+      secondaryColor: surface2,
+      secondaryTextColor: text,
+      secondaryBorderColor: line2,
+      tertiaryColor: dark ? bg : '#f8f7f4',
+      tertiaryTextColor: text2,
+      tertiaryBorderColor: line,
+      lineColor: text2,
+      textColor: text,
+      mainBkg: surface,
+      nodeBorder: line2,
+      clusterBkg: dark ? bg : '#f6f5f1',
+      clusterBorder: line2,
+      defaultLinkColor: text2,
+      titleColor: text,
+      edgeLabelBackground: surface2,
+      actorBkg: surface,
+      actorBorder: line2,
+      actorTextColor: text,
+      actorLineColor: line2,
+      signalColor: text2,
+      signalTextColor: text,
+      labelBoxBkgColor: surface,
+      labelBoxBorderColor: line,
+      labelTextColor: text,
+      loopTextColor: text2,
+      noteBkgColor: accentSoft,
+      noteBorderColor: accent,
+      noteTextColor: text,
+      activationBkgColor: surface2,
+      activationBorderColor: line2,
+      sequenceNumberColor: dark ? '#111215' : '#ffffff',
+    },
+    flowchart: { useMaxWidth: false, curve: 'basis', padding: 14, nodeSpacing: 44, rankSpacing: 52 },
+    sequence: { useMaxWidth: false, actorMargin: 56, boxMargin: 10, messageMargin: 36, mirrorActors: true },
     class: { useMaxWidth: false },
     state: { useMaxWidth: false },
     er: { useMaxWidth: false },
@@ -412,12 +468,13 @@ export function createChatRich(ctx) {
     syncCardLayout(wrap);
   }
 
-  function setExpanded(wrap, value) {
+  function setExpanded(wrap, value, fromHistory = false) {
     if (value && wrap.dataset.mermaidReady !== '1') {
       toast('图表尚未渲染完成');
       return;
     }
     const next = !!value;
+    if (wrap.classList.contains('visual-page-expanded') === next) return;
     wrap.classList.toggle('visual-page-expanded', next);
     wrap.setAttribute('role', next ? 'dialog' : 'region');
     wrap.setAttribute('aria-modal', String(next));
@@ -434,7 +491,13 @@ export function createChatRich(ctx) {
       requestAnimationFrame(() => syncCardLayout(wrap));
       wrap._prevFocus = document.activeElement;
       expandBtn?.focus({ preventScroll: true });
+      if (fromHistory !== true && !wrap._modalHistoryId) {
+        wrap._modalHistoryId = window.__xgentFullscreenBack?.push((viaBack) => setExpanded(wrap, false, viaBack === true)) || null;
+      }
     } else {
+      const mid = wrap._modalHistoryId;
+      wrap._modalHistoryId = null;
+      if (mid) window.__xgentFullscreenBack?.release(mid, fromHistory !== true);
       resetZoom(wrap);
       setMermaidMode(wrap, wrap.dataset.mermaidView === 'code' ? 'code' : 'diagram');
       wrap._prevFocus?.focus?.({ preventScroll: true });

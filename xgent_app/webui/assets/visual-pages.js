@@ -1,5 +1,39 @@
 /* Progressive reply pages. Each fence completes independently of its reply. */
 const instances=new Set();
+const modalBackStack=[];
+let modalBackSeq=0,modalBackPending=0;
+function pushFullscreenModal(closeFn){
+  const id='xgent-modal-'+(++modalBackSeq);
+  modalBackStack.push({id,close:closeFn});
+  try{
+    const baseState=history.state&&typeof history.state==='object'?{...history.state}:{};
+    history.pushState({...baseState,xgentVisualModal:id},'',location.href);
+  }catch{}
+  return id;
+}
+function releaseFullscreenModal(id,popHistory=true){
+  if(!id)return;
+  const idx=modalBackStack.findIndex(item=>item.id===id);
+  if(idx>=0)modalBackStack.splice(idx,1);
+  if(popHistory){
+    try{
+      if(history.state&&history.state.xgentVisualModal===id){
+        modalBackPending++;
+        history.back();
+      }
+    }catch{}
+  }
+}
+window.addEventListener('popstate',()=>{
+  if(modalBackPending>0){modalBackPending--;return;}
+  if(!modalBackStack.length)return;
+  const activeId=history.state&&typeof history.state==='object'?history.state.xgentVisualModal:null;
+  while(modalBackStack.length&&modalBackStack[modalBackStack.length-1].id!==activeId){
+    const top=modalBackStack.pop();
+    try{top.close(true);}catch{}
+  }
+},true);
+window.__xgentFullscreenBack={push:pushFullscreenModal,release:releaseFullscreenModal};
 const csp="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'";
 const esc=value=>String(value).replace(/[&<>"']/g,char=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[char]));
 const base='<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="Content-Security-Policy" content="'+esc(csp)+'"><style>html,body{margin:0;min-height:0;box-sizing:border-box}body{font-family:system-ui,sans-serif}html[data-xgent-graphic],html[data-xgent-graphic] body{width:100%!important;height:100%!important;min-height:0!important;margin:0!important;padding:0!important;overflow:hidden!important}html[data-xgent-graphic] body>svg{display:block;width:100%!important;height:100%!important;max-width:none!important;max-height:none!important}html[data-xgent-embedded] svg[data-xgent-canvas]{display:block;width:100%!important;height:auto!important;max-width:100%!important}</style>';
@@ -117,7 +151,7 @@ function pageRuntime(token,draft){
         // A scrollbar or reserved gutter is not a smaller design canvas. Pin
         // the first natural width; later height changes must never deduct it.
         const gutter=Math.max(0,Math.min(64,innerWidth-document.documentElement.offsetWidth));
-        if(!compactWidth)compactWidth=measured+(measured>=document.documentElement.offsetWidth-2?gutter:0);
+        if(!compactWidth||(draft&&measured>compactWidth))compactWidth=measured+(measured>=document.documentElement.offsetWidth-2?gutter:0);
         width=compactWidth;compact=true;compactRoot=child;
         // A 100vh centered body is viewport filler, not the card's canvas.
         // Size from the complete card and its real outer spacing instead.
@@ -185,7 +219,9 @@ function pageRuntime(token,draft){
     const parsed=new DOMParser().parseFromString(data.source,'text/html');
     parsed.querySelectorAll('script,iframe,object,embed,base,link,meta').forEach(node=>node.remove());
     parsed.querySelectorAll('*').forEach(node=>{for(const attr of Array.from(node.attributes))if(/^on/i.test(attr.name)||/^\s*javascript:/i.test(attr.value))node.removeAttribute(attr.name);});
-    const head=document.createElement('div');for(const style of parsed.head.querySelectorAll('style'))head.append(style.cloneNode(true));patch(styles,head);
+    const head=document.createElement('div');for(const style of parsed.head.querySelectorAll('style'))head.append(style.cloneNode(true));
+    if(head.innerHTML!==styles.innerHTML){compactWidth=0;compactSignature='';lastSize='';}
+    patch(styles,head);
     attrs(document.body,parsed.body);patch(document.body,parsed.body);schedule();
     parent.postMessage({type:'xgent-visual-painted',token,visible:!!document.body.querySelector('svg,canvas,img,article,main,section,div,button,h1,p')||!!document.body.textContent.trim()},'*');
   });
@@ -226,11 +262,11 @@ export function syncVisualPage(entry,descriptor,recordId,mount=entry.body){
   let frame=document.createElement('iframe');frame.className='visual-page-frame';frame.setAttribute('sandbox','allow-scripts');frame.referrerPolicy='no-referrer';
   const resize=document.createElement('div');resize.className='visual-page-resize';resize.setAttribute('role','separator');resize.setAttribute('aria-orientation','vertical');resize.tabIndex=0;resize.title='按住右侧边缘拖拽等比例调整大小，双击恢复自动大小';resize.setAttribute('aria-label','拖拽等比例调整页面大小');
   viewport.replaceChildren(frame,panLayer,skeleton,sourceView);card.replaceChildren(bar,viewport,resize);if(!pending)mount.replaceChildren(card);
-  let controller,token='',revision=0,expanded=false,previousFocus,sourceMode=false;
+  let controller,token='',revision=0,expanded=false,previousFocus,sourceMode=false,modalHistoryId=null;
   let current,owner=recordId,source=null,complete=false,draftReady=false,draftStarted=false,timer,blobUrl,destroyed=false,renderedSource=null,downloadKey;
   let sourcePaint=0,sourceScroll=0,sourceAtEnd=true,autoScrollTop=null,printedSource='',highlightedSource=null,sentDraft=null,draftInFlight=false,copyTimer=null;
-  let graphic=null,declaredGraphic=null,viewportPage=false,stageMinHeight=0,contentWidth=null,contentHeight=160,compactPage=false,layoutWidth=560,layoutHeight=200,layoutQueued=false,lastLayout='',measured=false,resetMeasure=false;
-  let manualSize=null,sizeKey='',drag=null;
+  let graphic=null,declaredGraphic=null,viewportPage=false,stageMinHeight=0,contentWidth=null,contentHeight=160,compactPage=false,layoutWidth=560,layoutHeight=200,layoutQueued=false,lastLayout='',measured=false,completeMeasured=false,resetMeasure=false;
+  let manualSize=null,sizeKey='',drag=null,lockedScale=null,lockedWidthLimit=0,lockedHeightFloor=0;
   let svgZoom=1,svgPanX=0,svgPanY=0,panDrag=null;
   const isZoomableSvg=()=>current?.format==='svg';
   function applySvgZoom(){
@@ -279,7 +315,7 @@ export function syncVisualPage(entry,descriptor,recordId,mount=entry.body){
     }catch{}
   }
   function resetSizing(){
-    manualSize=null;saveSize();
+    manualSize=null;lockedScale=null;lockedWidthLimit=0;lockedHeightFloor=0;saveSize();
     // Keep the last complete canvas while refreshing its natural size. A new
     // 160px placeholder would briefly clip a live page during reset/re-measure.
     if(!graphic&&!viewportPage){resetMeasure=true;lastLayout='';}
@@ -291,23 +327,38 @@ export function syncVisualPage(entry,descriptor,recordId,mount=entry.body){
     const availableWidth=Math.max(1,host.clientWidth||mount.clientWidth||320);
     const sideSpace=0;
     const readingHeight=area?.clientHeight||innerHeight;
-    const maxHeight=Math.max(96,Math.min(440,readingHeight*.65));
+    const widthLimit=expanded?Math.max(1,card.clientWidth-2):Math.max(1,availableWidth-sideSpace-2);
+    const maxHeight=Math.max(96,Math.min(540,readingHeight*.75));
+    const cardMaxHeight=Math.max(96,Math.min(760,Math.max(680,readingHeight*.92)));
+    const svgAreaBudget=Math.max(widthLimit*widthLimit*.36,Math.min(widthLimit,320)*Math.min(widthLimit,320)*.72);
+    const htmlAreaBudget=Math.max(widthLimit*widthLimit*.76,widthLimit*Math.min(widthLimit*1.15,520));
     syncSizeKey();
+    if(complete&&completeMeasured&&compactPage&&!graphic&&!viewportPage&&!sourceMode&&!expanded){
+      if(!lockedHeightFloor||contentHeight>lockedHeightFloor||lockedHeightFloor-contentHeight>96){
+        lockedHeightFloor=contentHeight;
+      }
+    }
+    const stableHeight=(complete&&completeMeasured&&compactPage&&!graphic&&!viewportPage&&!expanded&&lockedHeightFloor>0)
+      ?Math.max(contentHeight,lockedHeightFloor)
+      :contentHeight;
     if(manualSize&&!sourceMode&&compactPage&&!graphic&&!viewportPage&&contentWidth&&
-       (Math.abs(manualSize.logicalWidth-contentWidth)>1||Math.abs(manualSize.logicalHeight-contentHeight)>1)){
+       (Math.abs(manualSize.logicalWidth-contentWidth)>1||Math.abs(manualSize.logicalHeight-stableHeight)>1)){
       // Old versions remembered an already clipped iframe as its logical size.
       // Keep the user's displayed width, but fit the complete measured canvas.
-      manualSize={...manualSize,logicalWidth:contentWidth,logicalHeight:contentHeight};saveSize();
+      manualSize={...manualSize,logicalWidth:contentWidth,logicalHeight:stableHeight};saveSize();
     }
-    const heightLimit=expanded?Math.max(1,card.clientHeight-bar.offsetHeight):manualSize&&!sourceMode?Math.max(96,readingHeight-56):maxHeight;
-    const widthLimit=expanded?Math.max(1,card.clientWidth-2):Math.max(1,availableWidth-sideSpace-2);
-    const preferred=expanded?1:.8;
+    const previewHeightLimit=(compactPage||viewportPage||graphic)?cardMaxHeight:maxHeight;
+    const heightLimit=expanded?Math.max(1,card.clientHeight-bar.offsetHeight):manualSize&&!sourceMode?Math.max(96,readingHeight-40,cardMaxHeight,Math.round(widthLimit*1.45)):previewHeightLimit;
+    const preferred=1;
+    const fitArea=(w,h,budget,maxScale)=>expanded
+      ?Math.min(maxScale,widthLimit/w,heightLimit/h)
+      :Math.min(maxScale,Math.sqrt(budget/Math.max(1,w*h)),widthLimit/w,heightLimit/h);
     let scale=preferred,displayWidth,displayHeight;
     if(!measured&&!graphic&&!viewportPage&&!sourceMode){
       // Measure the source at a stable CSS viewport before applying saved
       // display preferences, including old narrow/corrupted logical sizes.
       layoutWidth=Math.min(current?.width||800,1600);layoutHeight=current?.height||200;
-      scale=Math.min(preferred,widthLimit/layoutWidth,heightLimit/layoutHeight);
+      scale=fitArea(layoutWidth,layoutHeight,htmlAreaBudget,1);
       displayWidth=layoutWidth*scale;displayHeight=layoutHeight*scale;
     }else if(manualSize&&!sourceMode&&!expanded){
       layoutWidth=manualSize.logicalWidth;layoutHeight=manualSize.logicalHeight;
@@ -316,21 +367,32 @@ export function syncVisualPage(entry,descriptor,recordId,mount=entry.body){
     }else if(viewportPage&&!graphic){
       layoutWidth=expanded?widthLimit:Math.min(current?.width||800,1600);
       layoutHeight=expanded?Math.max(heightLimit,stageMinHeight):Math.max(current?.height||600,stageMinHeight);
-      scale=Math.min(preferred,widthLimit/layoutWidth,heightLimit/layoutHeight);
+      scale=fitArea(layoutWidth,layoutHeight,htmlAreaBudget,1);
       displayWidth=layoutWidth*scale;displayHeight=layoutHeight*scale;
     }else if(graphic){
       layoutWidth=graphic.width;layoutHeight=graphic.height;
-      // Pure vector SVGs scale sharply to any size: lift small viewBox drawings (e.g. 200x200)
-      // to a comfortable display size inline and fill the viewport cleanly when expanded.
-      const vectorTarget=!graphic.embedded
-        ?(expanded?Math.min(widthLimit/layoutWidth,heightLimit/layoutHeight):Math.max(preferred,320/Math.max(layoutWidth,layoutHeight)))
-        :preferred;
-      scale=Math.min(vectorTarget,widthLimit/layoutWidth,heightLimit/layoutHeight);
+      // Pure vector SVGs target a balanced visual area inline (up to 6x for small icons)
+      // and fill the viewport cleanly when expanded; embedded HTML SVGs stay <= 1x crisp.
+      scale=!graphic.embedded
+        ?(expanded?Math.min(widthLimit/layoutWidth,heightLimit/layoutHeight):fitArea(layoutWidth,layoutHeight,svgAreaBudget,6))
+        :fitArea(layoutWidth,layoutHeight,htmlAreaBudget,1);
       displayWidth=layoutWidth*scale;displayHeight=layoutHeight*scale;
     }else if(compactPage){
-      layoutWidth=contentWidth||layoutWidth;layoutHeight=contentHeight;
-      scale=Math.min(preferred,widthLimit/layoutWidth,heightLimit/layoutHeight);
-      displayWidth=layoutWidth*scale;displayHeight=layoutHeight*scale;
+      layoutWidth=contentWidth||layoutWidth;
+      if(complete&&completeMeasured&&!expanded){
+        if(lockedScale===null||Math.abs(widthLimit-lockedWidthLimit)>2){
+          lockedScale=fitArea(layoutWidth,stableHeight,htmlAreaBudget,1);
+          lockedWidthLimit=widthLimit;
+        }
+        layoutHeight=stableHeight;
+        const maxInteractiveHeight=Math.max(heightLimit,920);
+        scale=Math.min(lockedScale,widthLimit/layoutWidth,maxInteractiveHeight/layoutHeight);
+        displayWidth=layoutWidth*scale;displayHeight=layoutHeight*scale;
+      }else{
+        layoutHeight=contentHeight;
+        scale=fitArea(layoutWidth,layoutHeight,htmlAreaBudget,1);
+        displayWidth=layoutWidth*scale;displayHeight=layoutHeight*scale;
+      }
     }else{
       layoutWidth=Math.min(contentWidth||Math.min(current?.width||560,800),widthLimit/preferred);
       displayWidth=layoutWidth*scale;
@@ -348,11 +410,19 @@ export function syncVisualPage(entry,descriptor,recordId,mount=entry.body){
       card.style.width=cardWidth+'px';
       viewport.style.width=(sourceMode?cardWidth:displayWidth)+'px';
       viewport.style.height=(sourceMode?Math.min(maxHeight,Math.max(240,displayHeight)):displayHeight)+'px';
-    }else{card.style.width='';viewport.style.width='100%';viewport.style.height='';effectiveCardWidth=card.clientWidth||innerWidth;}
+      if(!sourceMode){resize.style.left=Math.round(displayWidth-5)+'px';resize.style.right='auto';}
+      else{resize.style.left='';resize.style.right='';}
+    }else{card.style.width='';viewport.style.width='100%';viewport.style.height='';resize.style.left='';resize.style.right='';effectiveCardWidth=card.clientWidth||innerWidth;}
     const compactThreshold=expanded?(isZoomableSvg()?580:460):0;
     card.classList.toggle('visual-page-compact-bar',expanded&&effectiveCardWidth<compactThreshold);
     const key=[layoutWidth,layoutHeight,scale,!!graphic,graphic?.embedded,compactPage].join(':');
     for(const child of viewport.querySelectorAll('iframe')){
+      if(child.classList.contains('visual-page-previous'))continue;
+      if(complete&&!completeMeasured&&!graphic&&!viewportPage&&!sourceMode){
+        const probeW=Math.min(current?.width||800,1600),probeH=Math.max(contentHeight||0,current?.height||600);
+        child.style.width=probeW+'px';child.style.height=probeH+'px';child.style.setProperty('--visual-scale',String(scale));
+        continue;
+      }
       child.style.width=layoutWidth+'px';child.style.height=layoutHeight+'px';child.style.setProperty('--visual-scale',String(scale));
     }
     applySvgZoom();
@@ -436,14 +506,26 @@ export function syncVisualPage(entry,descriptor,recordId,mount=entry.body){
     if(value){clearTimeout(timer);timer=null;cancelAnimationFrame(sourcePaint);sourcePaint=0;paintSource();}
     else{cancelAnimationFrame(sourcePaint);cancelAnimationFrame(sourceScroll);sourcePaint=sourceScroll=0;if(complete)renderComplete();else renderDraft();}
   }
-  function setExpanded(value){
-    expanded=value;card.classList.toggle('visual-page-expanded',value);card.setAttribute('role',value?'dialog':'region');
-    resize.hidden=value||sourceMode;
-    card.setAttribute('aria-modal',String(value));
-    if(!value)resetSvgZoom();
+  function setExpanded(value,fromHistory=false){
+    const next=!!value;
+    if(expanded===next)return;
+    expanded=next;card.classList.toggle('visual-page-expanded',next);card.setAttribute('role',next?'dialog':'region');
+    resize.hidden=next||sourceMode;
+    card.setAttribute('aria-modal',String(next));
+    if(!next)resetSvgZoom();
     syncActionButtons();
-    if(value){previousFocus=document.activeElement;expand.focus({preventScroll:true});}
-    else{previousFocus?.focus({preventScroll:true});if(requested(owner,current.index||0)){const url=new URL(location.href),params=new URLSearchParams(url.hash.split('?')[1]||'');params.delete('visual_full');url.hash='/chat?'+params;history.replaceState(null,'',url);}}
+    if(next){
+      previousFocus=document.activeElement;expand.focus({preventScroll:true});
+      if(fromHistory!==true&&!modalHistoryId){
+        modalHistoryId=pushFullscreenModal(viaBack=>setExpanded(false,viaBack===true));
+      }
+    }else{
+      const mid=modalHistoryId;modalHistoryId=null;
+      const hadDeepLink=requested(owner,current?.index||0);
+      if(mid)releaseFullscreenModal(mid,fromHistory!==true&&!hadDeepLink);
+      previousFocus?.focus({preventScroll:true});
+      if(hadDeepLink){const url=new URL(location.href),params=new URLSearchParams(url.hash.split('?')[1]||'');params.delete('visual_full');url.hash='/chat?'+params;history.replaceState(null,'',url);}
+    }
     scheduleLayout();
   }
   function showPreview(){card.classList.remove('visual-page-loading','visual-page-error');card.classList.add('visual-page-ready');card.setAttribute('aria-busy',String(!complete));}
@@ -465,17 +547,19 @@ export function syncVisualPage(entry,descriptor,recordId,mount=entry.body){
     if(sourceMode||destroyed)return;
     if(!draftStarted){
       draftStarted=true;draftReady=false;draftInFlight=false;sentDraft=null;token=crypto.randomUUID();
+      if(!graphic){frame.style.width=Math.min(current?.width||800,1600)+'px';frame.style.height=(current?.height||200)+'px';}
       frame.srcdoc='<!doctype html><html'+(graphic&&!graphic.embedded?' data-xgent-graphic':'')+'><head>'+base+compactStyle+'</head><body><script>('+pageRuntime.toString()+')('+JSON.stringify(token)+',true);</script></body></html>';
     }
     if(!timer)timer=setTimeout(flushDraft,120);
   }
   function renderComplete(){
     if(sourceMode||destroyed)return;
-    if(renderedSource===source)return;renderedSource=source;clearTimeout(timer);timer=null;draftReady=false;
+    if(renderedSource===source)return;renderedSource=source;clearTimeout(timer);timer=null;draftReady=false;completeMeasured=false;lockedScale=null;lockedWidthLimit=0;lockedHeightFloor=0;
     token=crypto.randomUUID();const activeToken=token;
     const bridge='<script>('+pageRuntime.toString()+')('+JSON.stringify(token)+',false);</script>';
     // Keep the last draft visible until the complete page is ready.
     const next=document.createElement('iframe');next.className='visual-page-frame visual-page-staging';next.title=current.title||'渲染页面';next.setAttribute('sandbox','allow-scripts');next.referrerPolicy='no-referrer';next.hidden=sourceMode;
+    if(!graphic){next.style.width=Math.min(current?.width||800,1600)+'px';next.style.height=Math.max(contentHeight||0,current?.height||600)+'px';}
     const old=frame;frame=next;viewport.insertBefore(next,old);old.className='visual-page-previous';
     next.onload=()=>{if(destroyed||token!==activeToken)return;requestAnimationFrame(()=>{if(destroyed||token!==activeToken)return;next.classList.remove('visual-page-staging');old.remove();showPreview();status.hidden=true;applySvgZoom();});};
     next.srcdoc='<!doctype html><html'+(graphic&&!graphic.embedded?' data-xgent-graphic':'')+'><head>'+base+compactStyle+bridge+'</head><body>'+source+'</body></html>';
@@ -509,18 +593,18 @@ export function syncVisualPage(entry,descriptor,recordId,mount=entry.body){
       if(typeof page.source==='string'){controller?.abort();revision++;accept(page);}
       else if(source===null)load();else updateDownload();
       syncActionButtons();
-      if(requested(owner,page.index||0))setExpanded(true);
+      if(requested(owner,page.index||0))setExpanded(true,true);
     },
     expand:()=>setExpanded(true),
-    destroy:()=>{destroyed=true;clearTimeout(timer);clearTimeout(copyTimer);cancelAnimationFrame(sourcePaint);cancelAnimationFrame(sourceScroll);layoutObserver.disconnect();window.removeEventListener('resize',scheduleLayout);document.removeEventListener('selectionchange',scheduleSource);controller?.abort();if(blobUrl)URL.revokeObjectURL(blobUrl);instances.delete(instance);card.remove();},
+    destroy:()=>{destroyed=true;if(modalHistoryId){releaseFullscreenModal(modalHistoryId,false);modalHistoryId=null;}clearTimeout(timer);clearTimeout(copyTimer);cancelAnimationFrame(sourcePaint);cancelAnimationFrame(sourceScroll);layoutObserver.disconnect();window.removeEventListener('resize',scheduleLayout);document.removeEventListener('selectionchange',scheduleSource);controller?.abort();if(blobUrl)URL.revokeObjectURL(blobUrl);instances.delete(instance);card.remove();},
     receive(data){
       if(data.token!==token)return;
       if(data.type==='xgent-visual-draft-ready'){draftReady=true;lastLayout='';scheduleLayout();flushDraft();}
       else if(data.type==='xgent-visual-ready'){lastLayout='';scheduleLayout();}
       else if(data.type==='xgent-visual-painted'){draftInFlight=false;if(data.visible)showPreview();if(sentDraft!==source&&!sourceMode)renderDraft();}
       else if(data.type==='xgent-visual-size'&&Number.isFinite(data.height)&&data.height>0&&!declaredGraphic){
-        if(sourceMode||!card.getClientRects().length)return;
-        measured=true;
+        if(sourceMode)return;
+        measured=true;if(complete)completeMeasured=true;
         const size=data.drawing;
         graphic=size&&Number.isFinite(size.width+size.height)&&size.width>0&&size.height>0?
           {width:Math.min(100000,size.width),height:Math.min(100000,size.height),embedded:size.embedded===true}:null;

@@ -1,26 +1,26 @@
 /* Six luminous architectural light & dark palettes — crisp surfaces paired with refined accent highlights (no heavy black blocks). */
 :root {
-  /* a · 晨雾靛蓝 (Default): Crisp architectural paper + refined indigo accent */
-  --bg: #fbfbfd;
+  /* a · 晨雾暖纸 (Default): Warm architectural alabaster paper + obsidian ink & restrained indigo */
+  --bg: #faf9f7;
   --surface: #ffffff;
-  --surface-2: #f4f5f9;
-  --surface-3: #e8eaf2;
-  --surface-hover: #eff1f7;
-  --sidebar-bg: #f4f5f8;
-  --settings-bg: #f7f8fb;
-  --text: #151822;
-  --text-2: #525866;
-  --text-3: #7b8190;
-  --line: #e6e8ef;
-  --line-2: #d4d7e3;
-  --btn-primary-bg: #4f46e5;
-  --btn-primary-hover: #4338ca;
+  --surface-2: #f3f2ee;
+  --surface-3: #eae8e2;
+  --surface-hover: #efede8;
+  --sidebar-bg: #f4f3ef;
+  --settings-bg: #f7f6f2;
+  --text: #1a1918;
+  --text-2: #57544f;
+  --text-3: #8a867e;
+  --line: #e9e6df;
+  --line-2: #dad6cd;
+  --btn-primary-bg: #1e1d1b;
+  --btn-primary-hover: #34322e;
   --btn-primary-fg: #ffffff;
-  --accent: #4f46e5;
-  --accent-hover: #4338ca;
+  --accent: #4338ca;
+  --accent-hover: #3730a3;
   --accent-2: #6366f1;
-  --accent-soft: #eef0ff;
-  --accent-ring: rgba(79,70,229,.16);
+  --accent-soft: #eff0fb;
+  --accent-ring: rgba(67,56,202,.13);
   --on-accent: #ffffff;
   --code-bg: #12141c;
   --code-header: #1a1d28;
@@ -31,21 +31,21 @@
   --scroll: rgba(71,80,104,.2);
 }
 :root[data-theme="dark"] {
-  --bg: #0c0d12;
-  --surface: #14161e;
-  --surface-2: #1b1e28;
-  --surface-3: #252936;
-  --surface-hover: #1f222e;
-  --sidebar-bg: #101118;
-  --settings-bg: #0e0f15;
-  --text: #f2f4f8;
-  --text-2: #a0a7b8;
-  --text-3: #707789;
-  --line: #232634;
-  --line-2: #32374a;
-  --btn-primary-bg: #6366f1;
-  --btn-primary-hover: #818cf8;
-  --btn-primary-fg: #ffffff;
+  --bg: #111215;
+  --surface: #181a1f;
+  --surface-2: #20232a;
+  --surface-3: #2a2e38;
+  --surface-hover: #242831;
+  --sidebar-bg: #0d0e11;
+  --settings-bg: #121317;
+  --text: #f1f2f5;
+  --text-2: #9ea4b2;
+  --text-3: #6e7482;
+  --line: #262933;
+  --line-2: #363b48;
+  --btn-primary-bg: #f1f2f5;
+  --btn-primary-hover: #ffffff;
+  --btn-primary-fg: #111215;
   --accent: #818cf8;
   --accent-hover: #a5b4fc;
   --accent-2: #60a5fa;
@@ -62,27 +62,27 @@
 }
 
 :root[data-palette="slate"]:not([data-theme="dark"]) {
-  /* b · 青石冷雾: Crisp Nordic cool stone + oceanic sky blue accent */
-  --bg: #f8fafc;
+  /* b · 青石雾白: Refined Nordic mineral alabaster + muted slate cobalt */
+  --bg: #f9fafb;
   --surface: #ffffff;
-  --surface-2: #eef3f8;
-  --surface-3: #e1eaf2;
-  --surface-hover: #e9f0f7;
-  --sidebar-bg: #f0f4f8;
-  --settings-bg: #f4f7fa;
-  --text: #0f172a;
-  --text-2: #475569;
-  --text-3: #64748b;
-  --line: #e2e8f0;
-  --line-2: #cbd5e1;
-  --btn-primary-bg: #0284c7;
-  --btn-primary-hover: #0369a1;
+  --surface-2: #f1f3f6;
+  --surface-3: #e5e9ef;
+  --surface-hover: #eceff4;
+  --sidebar-bg: #f3f5f8;
+  --settings-bg: #f6f8fa;
+  --text: #14181f;
+  --text-2: #525c6a;
+  --text-3: #848e9c;
+  --line: #e7ebf0;
+  --line-2: #d5dce4;
+  --btn-primary-bg: #181c24;
+  --btn-primary-hover: #2d3340;
   --btn-primary-fg: #ffffff;
-  --accent: #0284c7;
-  --accent-hover: #0369a1;
-  --accent-2: #0ea5e9;
-  --accent-soft: #e0f2fe;
-  --accent-ring: rgba(2,132,199,.18);
+  --accent: #2563eb;
+  --accent-hover: #1d4ed8;
+  --accent-2: #3b82f6;
+  --accent-soft: #eef4ff;
+  --accent-ring: rgba(37,99,235,.14);
   --on-accent: #ffffff;
   --code-bg: #0c131d;
   --code-header: #141e2c;

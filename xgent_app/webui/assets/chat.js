@@ -476,7 +476,8 @@ import {createChatActions} from './chat-actions.js';
     entry.footerMeta?.querySelectorAll('.token-hud').forEach(node=>node.remove());
     const slots=Array.from(entry.body.querySelectorAll('.visual-output-slot'));
     if(slots.length&&entry.body.moveBefore){
-      next.hidden=true;entry.bubble.append(next);
+      next.style.cssText='position:fixed;left:-99999px;top:0;visibility:hidden;pointer-events:none;width:'+(entry.body.clientWidth||760)+'px;';
+      entry.bubble.append(next);
       for(const slot of slots){const target=next.querySelector('[data-visual-index="'+slot.dataset.visualIndex+'"]');
         if(target){const title=slot.querySelector('.visual-page-loading strong'),updated=target.querySelector('strong');
           if(title&&updated)title.textContent=updated.textContent;
@@ -603,7 +604,8 @@ import {createChatActions} from './chat-actions.js';
     if(cardScrollIntent===intent)cardScrollIntent=null;
   }
   function updateEmptyState() {
-    emptyState.classList.toggle("hidden", !!log.querySelector(".msg-row:not(.presentation-hidden)"));
+    var loadingExisting = !!selectedConversationId && !chatHistory.isReady();
+    emptyState.classList.toggle("hidden", loadingExisting || !!log.querySelector(".msg-row:not(.presentation-hidden)"));
   }
 
   function flashCopied(btn, label) {

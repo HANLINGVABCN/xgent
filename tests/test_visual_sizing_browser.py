@@ -26,8 +26,8 @@ def test_svg_fits_its_canvas_without_internal_scroll_and_keeps_live_nodes(full_o
         def bounds():return card.evaluate('card=>{const box=card.getBoundingClientRect(),view=card.querySelector(".visual-page-viewport").getBoundingClientRect(),frame=card.querySelector("iframe").getBoundingClientRect();return {width:box.width,height:box.height,viewWidth:view.width,viewHeight:view.height,frameWidth:frame.width,frameHeight:frame.height,overflow:frame.left<view.left-1||frame.top<view.top-1||frame.right>view.right+1||frame.bottom>view.bottom+1};}')
         box=bounds();assert abs(box['viewWidth']/box['viewHeight']-w/h)<.02
         assert abs(box['viewWidth']-box['frameWidth'])<1 and abs(box['viewHeight']-box['frameHeight'])<1 and not box['overflow']
-        assert box['viewWidth']<=w*.8+1 and box['viewHeight']<=h*.8+1
-        assert box['viewHeight']<=440 and box['width']<=page.locator('.body').first.bounding_box()['width']+1
+        assert box['viewWidth']<=w*6+1 and box['viewHeight']<=h*6+1
+        assert box['viewHeight']<=761 and box['width']<=page.locator('.body').first.bounding_box()['width']+1
         assert frame.locator('html').evaluate('node=>node.scrollHeight<=innerHeight+1&&node.scrollWidth<=innerWidth+1')
         frame.locator('#canvas').evaluate('node=>window.originalSvgNode=node')
         source+=f'<circle id="live" cx="{w/2}" cy="{h/2}" r="20"/>'
@@ -66,7 +66,7 @@ def test_full_window_canvas_game_keeps_centered_menu_inside_viewport(full_output
         frame.get_by_role('button',name='启动协议 [START]',exact=True).wait_for()
         page.wait_for_function('()=>JSON.parse(localStorage.getItem("xgent-visual-sizes"))["global_memory:502:0"].logicalHeight>=600')
         assert frame.locator('body').evaluate('()=>[document.querySelector("h1"),document.querySelector("#start")].every(node=>{const r=node.getBoundingClientRect();return r.left>=0&&r.top>=0&&r.right<=innerWidth+1&&r.bottom<=innerHeight+1;})')
-        assert card.locator('.visual-page-viewport').bounding_box()['height']<=440
+        assert card.locator('.visual-page-viewport').bounding_box()['height']<=761
         frame.get_by_role('button',name='启动协议 [START]',exact=True).click()
         handle=card.get_by_role('separator',name='拖拽等比例调整页面大小',exact=True);handle.focus();page.keyboard.press('ArrowLeft')
         assert frame.locator('body').evaluate('()=>window.runs===1')
@@ -87,16 +87,16 @@ def test_drag_scales_the_whole_page_remembers_each_card_and_can_restore_auto(ful
         page.goto(base+'/#/chat?conversation=global_memory')
         cards=page.locator('.visual-page');first=cards.nth(0);second=cards.nth(1)
         page.wait_for_function('document.querySelectorAll(".visual-page-ready").length===2')
-        page.wait_for_function('Math.abs(document.querySelector(".visual-page-viewport").clientWidth-256)<2')
+        page.wait_for_function('Math.abs(document.querySelector(".visual-page-viewport").clientWidth-320)<2')
         frame=first.locator('.visual-page-frame').content_frame
         frame.get_by_role('button',name='交互按钮',exact=True).click()
         frame.locator('body').evaluate('()=>window.keepState=123')
         original=first.locator('.visual-page-viewport').bounding_box()
         logical=frame.locator('html').evaluate('()=>[innerWidth,innerHeight]')
         handle=first.get_by_role('separator',name='拖拽等比例调整页面大小',exact=True)
-        cardbox=first.bounding_box();handlebox=handle.bounding_box()
-        assert handlebox['x']<cardbox['x']+cardbox['width']<handlebox['x']+handlebox['width']
-        assert handlebox['height']>=cardbox['height']-24 and handle.locator('svg').count()==0
+        viewbox=first.locator('.visual-page-viewport').bounding_box();handlebox=handle.bounding_box()
+        assert handlebox['x']<viewbox['x']+viewbox['width']<handlebox['x']+handlebox['width']
+        assert handlebox['height']>=viewbox['height']-24 and handle.locator('svg').count()==0
         assert first.locator('.visual-page-resize-bar,.visual-page-resize-grip').count()==0
         def drag(dx,dy):
             box=handle.bounding_box();x=box['x']+box['width']/2;y=box['y']+box['height']/2
@@ -119,7 +119,7 @@ def test_drag_scales_the_whole_page_remembers_each_card_and_can_restore_auto(ful
         page.reload();page.wait_for_function('document.querySelectorAll(".visual-page-ready").length===2')
         page.wait_for_function('width=>Math.abs(document.querySelector(".visual-page-viewport").clientWidth-width)<2',arg=resized['width'])
         first.get_by_role('button',name='恢复自动大小',exact=True).click()
-        page.wait_for_function('Math.abs(document.querySelector(".visual-page-viewport").clientWidth-256)<2')
+        page.wait_for_function('Math.abs(document.querySelector(".visual-page-viewport").clientWidth-320)<2')
         assert not first.get_by_role('button',name='恢复自动大小',exact=True).is_visible()
         drag(70,54)
         grown=first.locator('.visual-page-viewport').bounding_box()
@@ -133,9 +133,9 @@ def test_drag_scales_the_whole_page_remembers_each_card_and_can_restore_auto(ful
         page.wait_for_function('width=>Math.abs(document.querySelector(".visual-page-viewport").clientWidth-width)<2',arg=grown['width'])
         page.screenshot(path=str(tmp_path/f'resizable-page-{width}.png'))
         handle.focus();page.keyboard.press('Home')
-        page.wait_for_function('Math.abs(document.querySelector(".visual-page-viewport").clientWidth-256)<2')
+        page.wait_for_function('Math.abs(document.querySelector(".visual-page-viewport").clientWidth-320)<2')
         handle.focus();page.keyboard.press('ArrowRight')
-        page.wait_for_function('document.querySelector(".visual-page-viewport").clientWidth>256')
+        page.wait_for_function('document.querySelector(".visual-page-viewport").clientWidth>320')
         assert abs(first.locator('.visual-page-viewport').bounding_box()['width']/first.locator('.visual-page-viewport').bounding_box()['height']-4/3)<.02
         browser.close()
 
@@ -154,12 +154,12 @@ def test_html_card_shrinks_to_content_but_long_page_keeps_readable_scroll(full_o
         emit('<article style="width:240px;height:200px;background:purple"><button>点击</button></article>',998)
         compact=page.locator('.visual-page').first
         compact.locator('.visual-page-frame').content_frame.get_by_role('button',name='点击',exact=True).wait_for()
-        page.wait_for_function('Math.abs(document.querySelector(".visual-page").getBoundingClientRect().width-194)<2')
-        assert abs(compact.locator('.visual-page-viewport').bounding_box()['height']-160)<2
+        page.wait_for_function('Math.abs(document.querySelector(".visual-page-viewport").getBoundingClientRect().width-240)<2')
+        assert abs(compact.locator('.visual-page-viewport').bounding_box()['height']-200)<2
         emit('<main style="font-size:18px;line-height:30px">'+''.join('<p>长网页内容 '+str(i)+'</p>' for i in range(100))+'</main>',999)
         long=page.locator('.visual-page').nth(1);frame=long.locator('.visual-page-frame').content_frame
         frame.get_by_text('长网页内容 99',exact=True).wait_for(state='attached')
-        assert long.locator('.visual-page-viewport').bounding_box()['height']<=440
+        assert long.locator('.visual-page-viewport').bounding_box()['height']<=541
         assert frame.locator('main').evaluate('node=>getComputedStyle(node).fontSize')=='18px'
         assert frame.locator('html').evaluate('node=>node.scrollHeight>innerHeight')
         browser.close()

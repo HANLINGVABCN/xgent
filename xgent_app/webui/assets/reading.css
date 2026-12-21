@@ -11,14 +11,15 @@
 .bubble.sys p { margin:0; }
 .bubble.sys .literal-diagnostic { margin:0; padding:0; border:0; background:none; color:inherit; font:var(--font-sm)/1.6 var(--font); white-space:pre-wrap; overflow-wrap:anywhere; }
 
-.bubble .message-footer { display:flex; align-items:flex-start; gap:8px; min-width:0; margin:6px 0 0; }
-.bubble.user .message-footer { margin-top:3px; justify-content:flex-end; }
-.bubble .footer-meta { flex:1; min-width:0; color:var(--text-3); font-size:var(--font-xs); line-height:17px; font-weight:400; font-variant-numeric:tabular-nums; overflow-wrap:anywhere; }
+.bubble .message-footer { display:flex; align-items:center; gap:10px; min-width:0; margin:10px 0 0; }
+.bubble.user .message-footer { margin-top:4px; justify-content:flex-end; }
+.bubble .footer-meta { flex:1; min-width:0; color:var(--text-3); opacity:.76; font-size:11.5px; line-height:1.65; font-weight:400; letter-spacing:.01em; font-variant-numeric:tabular-nums; overflow-wrap:anywhere; transition:opacity var(--t); }
+.bubble:hover .footer-meta,.bubble:focus-within .footer-meta { opacity:1; }
 .bubble .footer-meta:empty { display:none; }
-.bubble .footer-meta .reply-timestamp { display:inline; margin:0 11px 0 0; padding:0; color:inherit; font:inherit; }
-.bubble .footer-meta .token-hud { display:inline; margin:0; color:inherit; font:var(--font-xs)/1.55 var(--font); }
-.bubble .footer-meta .token-hud.is-interactive { cursor:pointer; border-radius:4px; padding:1px 4px; margin:-1px -4px; transition:background var(--t),color var(--t); }
-.bubble .footer-meta .token-hud.is-interactive:hover { background:var(--surface-hover); color:var(--text); }
+.bubble .footer-meta .reply-timestamp { display:inline; margin:0 10px 0 0; padding:0; color:inherit; font:inherit; }
+.bubble .footer-meta .token-hud { display:inline; margin:0; color:inherit; font:400 11.5px/1.65 var(--font); }
+.bubble .footer-meta .token-hud.is-interactive { cursor:pointer; border-radius:5px; padding:2px 5px; margin:-2px -5px; transition:background var(--t),color var(--t); }
+.bubble .footer-meta .token-hud.is-interactive:hover { background:var(--surface-hover); color:var(--text-2); }
 .wb-conv-usage-dialog { display:flex; flex-direction:column; gap:12px; min-width:min(520px,82vw); }
 .wb-conv-usage-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(120px,1fr)); gap:8px; }
 .wb-conv-usage-stat { display:flex; flex-direction:column; gap:3px; padding:9px 11px; border:1px solid var(--line); border-radius:9px; background:var(--surface-2); }
@@ -26,15 +27,15 @@
 .wb-conv-usage-stat strong { font-size:14.5px; font-weight:700; color:var(--text); font-variant-numeric:tabular-nums; }
 .usage-line { font-style:normal; font-variant-numeric:tabular-nums; overflow-wrap:anywhere; }
 .usage-line .usage-time,.usage-line .usage-model { color:var(--text-3); }
-.usage-line .usage-input,.usage-line .usage-output { color:var(--text-2); }
-.usage-line .usage-speed { color:var(--accent); font-weight:550; }
+.usage-line .usage-input,.usage-line .usage-output { color:var(--text-3); }
+.usage-line .usage-speed { color:var(--text-2); font-weight:500; }
 .footer-meta .usage-line .usage-model { display:none; }
 .bubble .footer-meta i { font-style:normal; }
 .bubble .footer-meta pre { margin:0; padding:0; background:none; border:0; color:inherit; font:inherit; }
 .bubble .footer-meta .ts { float:none; margin:0; font-size:var(--font-xs); line-height:17px; }
 .bubble.ai .footer-meta>.ts,.bubble.cmd .footer-meta>.ts,.bubble.sys .footer-meta>.ts { display:none; }
 .bubble.user .footer-meta { flex:0 1 auto; }
-.bubble .message-footer>.msg-actions { position:static; display:flex; align-items:center; flex:0 0 auto; gap:1px; margin:-3px -3px 0 0; padding:0; background:transparent; border:0; box-shadow:none; opacity:.42; transition:opacity var(--t); }
+.bubble .message-footer>.msg-actions { position:static; display:flex; align-items:center; flex:0 0 auto; gap:1px; margin:0 -3px 0 0; padding:0; background:transparent; border:0; box-shadow:none; opacity:.28; transition:opacity var(--t); }
 .bubble.sys .message-footer>.msg-actions { margin-left:auto; }
 .bubble:hover .message-footer>.msg-actions,.bubble .message-footer>.msg-actions:focus-within { opacity:1; }
 .bubble .message-footer .more-message-actions { display:none; }

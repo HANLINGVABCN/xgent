@@ -175,9 +175,7 @@ export function settingsNavigation({onSelect, onBack, onLogout}) {
     el('div', {class: 'wb-nav-sep wb-nav-sep-bottom', role: 'separator', 'aria-hidden': 'true'}),
     el('div', {class: 'wb-nav-util'},
       el('button', {type: 'button', class: 'wb-nav-item wb-settings-back', 'data-action': 'back-chat', 'aria-label': '返回对话', onclick: () => onBack?.()},
-        icon('M15 18l-6-6 6-6'), el('span', {}, '返回对话')),
-      el('button', {type: 'button', class: 'wb-nav-item', 'data-action': 'logout', 'aria-label': '退出登录', onclick: () => onLogout?.()},
-        icon('M10 4H4v16h6M14 8l4 4-4 4M8 12h10'), el('span', {}, '退出登录'))
+        icon('M15 18l-6-6 6-6'), el('span', {}, '返回对话'))
     )
   );
 

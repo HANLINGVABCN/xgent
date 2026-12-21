@@ -32,7 +32,7 @@ export function createChatMedia(ctx) {
   var lightboxDl = document.getElementById("lightbox-dl");
   var lightboxExt = document.getElementById("lightbox-ext");
   var lightboxZoomLabel = document.getElementById("lightbox-zoom-label");
-  var currentRotate = 0, currentZoom = 1, lightboxReturnFocus = null;
+  var currentRotate = 0, currentZoom = 1, lightboxReturnFocus = null, lightboxModalId = null;
 
   function applyLightboxTransform() {
     lightboxImg.style.transform = currentRotate || currentZoom !== 1
@@ -56,6 +56,9 @@ export function createChatMedia(ctx) {
     lightboxDl.download = name || "image.png";
     lightboxExt.href = url;
     lightbox.classList.add("open");
+    if (!lightboxModalId) {
+      lightboxModalId = window.__xgentFullscreenBack?.push(function (viaBack) { closeLightbox(viaBack === true); }) || null;
+    }
     document.getElementById("lightbox-close")?.focus({preventScroll: true});
   }
 
@@ -127,8 +130,11 @@ export function createChatMedia(ctx) {
     if (kind === 'video' || kind === 'audio') media.play().catch(() => {});
   }
 
-  function closeLightbox() {
+  function closeLightbox(fromHistory) {
     if (!lightbox.classList.contains("open")) return;
+    var mid = lightboxModalId;
+    lightboxModalId = null;
+    if (mid) window.__xgentFullscreenBack?.release(mid, fromHistory !== true);
     lightbox.classList.remove("open");
     lightboxImg.src = "";
     currentRotate = 0; currentZoom = 1;

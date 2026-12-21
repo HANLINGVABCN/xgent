@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+from pathlib import Path
 import urllib.request
 import pytest
 
@@ -419,4 +420,144 @@ def test_svg_card_shares_unified_shell_source_highlight_wrap_and_expanded_zoom(f
         bg_rgb = py_wrap.evaluate("el => getComputedStyle(el).backgroundColor")
         assert bg_rgb != "rgb(18, 20, 28)", f"light-mode code block should not stay dark black: {bg_rgb}"
         browser.close()
+
+
+def test_polish_assets_and_back_navigation_contracts():
+    assets = Path(__file__).resolve().parents[1] / "xgent_app" / "webui" / "assets"
+    chat_view = (assets / "chat-view.js").read_text(encoding="utf-8")
+    nav_js = (assets / "navigation.js").read_text(encoding="utf-8")
+    settings_js = (assets / "settings.js").read_text(encoding="utf-8")
+    vp_js = (assets / "visual-pages.js").read_text(encoding="utf-8")
+    rich_js = (assets / "chat-rich.js").read_text(encoding="utf-8")
+    media_js = (assets / "chat-media.js").read_text(encoding="utf-8")
+    chat_js = (assets / "chat.js").read_text(encoding="utf-8")
+    chat_history_js = (assets / "chat-history.js").read_text(encoding="utf-8")
+
+    for tag in ("DETAILS:1", "SUMMARY:1", "RUBY:1", "RT:1", "RP:1"):
+        assert tag in chat_view
+    assert 'c.tagName === "DETAILS" && a.name === "open"' in chat_view
+    assert "'data-action': 'logout'" not in nav_js
+    assert "退出登录" in settings_js
+    for sym in ("pushFullscreenModal", "releaseFullscreenModal", "__xgentFullscreenBack", "completeMeasured", "lockedScale", "fitArea"):
+        assert sym in vp_js
+    assert "__xgentFullscreenBack" in rich_js
+    assert "__xgentFullscreenBack" in media_js
+    assert "loadingExisting" in chat_js
+    assert "flushPending(); updateEmptyState();" in chat_history_js
+
+
+def test_details_fullscreen_back_and_streaming_html_recovery(full_output_server):
+    """Verify nested <details>, Back-button fullscreen exit, flush resize handle, and draft->complete width recovery."""
+    playwright = pytest.importorskip("playwright.sync_api")
+    from xgent_app.web_display import build_web_display
+
+    server = full_output_server[0]
+
+    async def history(limit):
+        return []
+
+    server.config.read_history = history
+    with playwright.sync_playwright() as p:
+        if not Path(p.chromium.executable_path).exists():
+            pytest.skip("Chromium unavailable")
+        browser, context, base = browser_session(server, p)
+        page = context.new_page()
+        page.set_viewport_size({"width": 1280, "height": 900})
+        page.goto(base + "/#/chat?conversation=global_memory")
+        page.wait_for_function('!document.getElementById("btn-send").disabled')
+
+        # 1. Nested <details>/<summary> + <ruby> + small narrow SVG (resize handle flush check) + Back-button fullscreen exit
+        details_and_svg = (
+            "<details>\n"
+            "<summary>📂 <b>外层折叠标题</b></summary>\n\n"
+            "外层正文 <ruby>汉字<rt>hàn zì</rt></ruby>\n\n"
+            "<details>\n"
+            "<summary>📦 <b>内层折叠标题</b></summary>\n\n"
+            "内层绝密内容\n\n"
+            "</details>\n\n"
+            "</details>\n\n"
+            "```xgent-svg 竖条测试\n"
+            '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 480"><rect width="120" height="480" fill="#2563eb"/></svg>\n'
+            "```"
+        )
+        server.outbox.put({
+            "type": "edit",
+            "message_id": 880,
+            "msg_type": "ai_reply",
+            "text": details_and_svg,
+            "web_display": build_web_display(details_and_svg, hide_unclosed=False, reply_message_id=880),
+        })
+        outer_details = page.locator(".bubble details").first
+        outer_details.wait_for(state="visible")
+        assert outer_details.evaluate("el => el.open") is False
+        outer_details.locator(":scope > summary").click()
+        assert outer_details.evaluate("el => el.open") is True
+        inner_details = outer_details.locator("details").first
+        assert inner_details.is_visible() and inner_details.evaluate("el => el.open") is False
+        inner_details.locator(":scope > summary").click()
+        assert inner_details.evaluate("el => el.open") is True
+        assert page.locator(".bubble ruby rt").inner_text() == "hàn zì"
+
+        # Resize handle stays flush against narrow viewport even when cardWidth > displayWidth
+        svg_card = page.locator(".visual-page").first
+        page.wait_for_function('document.querySelector(".visual-page")?.getAttribute("aria-busy")==="false"')
+        view_box = svg_card.locator(".visual-page-viewport").bounding_box()
+        handle_box = svg_card.locator(".visual-page-resize").bounding_box()
+        handle_center = handle_box["x"] + handle_box["width"] / 2
+        assert abs(handle_center - (view_box["x"] + view_box["width"])) <= 3
+
+        # Clicking SVG opens fullscreen; browser Back closes fullscreen in place without changing hash
+        hash_before = page.evaluate("location.hash")
+        svg_card.locator(".visual-svg-pan-layer").click()
+        page.wait_for_function('document.querySelector(".visual-page")?.classList.contains("visual-page-expanded")')
+        assert page.evaluate("location.hash") == hash_before
+        page.go_back()
+        page.wait_for_function('!document.querySelector(".visual-page")?.classList.contains("visual-page-expanded")')
+        assert page.evaluate("location.hash") == hash_before
+
+        # 2. Streaming responsive HTML draft -> complete with trailing prose must NOT collapse to a skinny strip
+        html_doc = (
+            "<!DOCTYPE html><html><head><style>"
+            "*{box-sizing:border-box;margin:0;padding:0}"
+            "body{background:#090402;color:#fbd38d;padding:16px;display:flex;justify-content:center}"
+            ".box{width:100%;max-width:940px;background:#150a04;border:2px solid #d69e2e;padding:18px}"
+            ".grid{display:grid;grid-template-columns:1fr 1fr 1fr;gap:12px;margin:12px 0}"
+            ".card{padding:10px;border:1px solid #975a16}"
+            "#cvs{width:100%;height:200px;display:block}"
+            "</style></head><body><div class='box'><h1>QUANTUM PANEL</h1>"
+            "<div class='grid'><div class='card'>A</div><div class='card'>B</div><div class='card'>C</div></div>"
+            "<canvas id='cvs'></canvas></div>"
+            "<script>const c=document.getElementById('cvs');window.__cvsW=c.offsetWidth;</script>"
+            "</body></html>"
+        )
+        # Emit incomplete early draft first (before body finishes)
+        partial = "```xgent-html 赛博面板\n" + html_doc[: html_doc.index("<h1>")] + "<h1>Q"
+        server.outbox.put({
+            "type": "edit",
+            "message_id": 881,
+            "msg_type": "ai_reply",
+            "text": partial,
+            "web_display": build_web_display(partial, hide_unclosed=True, reply_message_id=881),
+        })
+        html_card = page.locator(".visual-page").nth(1)
+        html_card.wait_for(state="visible")
+        page.wait_for_timeout(250)
+
+        # Now close fence and emit trailing prose (triggering repaintBubble while complete iframe loads)
+        full = "```xgent-html 赛博面板\n" + html_doc + "\n```\n\n收尾正文段落，验证流式尾段重绘不会压扁面板。"
+        server.outbox.put({
+            "type": "edit",
+            "message_id": 881,
+            "msg_type": "ai_reply",
+            "text": full,
+            "web_display": build_web_display(full, hide_unclosed=False, reply_message_id=881),
+        })
+        page.wait_for_function('document.querySelectorAll(".visual-page")[1]?.getAttribute("aria-busy")==="false"')
+        page.wait_for_function('document.querySelectorAll(".visual-page")[1]?.querySelector(".visual-page-viewport").getBoundingClientRect().width > 450')
+        final_box = html_card.locator(".visual-page-viewport").bounding_box()
+        assert final_box["width"] >= 480, f"complete streamed HTML should not collapse narrow: {final_box}"
+        cvs_w = html_card.locator(".visual-page-frame").content_frame.locator("body").evaluate("() => window.__cvsW")
+        assert cvs_w >= 600, f"canvas offsetWidth should measure at full probe width: {cvs_w}"
+        browser.close()
+
 

@@ -46,6 +46,7 @@ var ALLOWED = {
   B:1, STRONG:1, I:1, EM:1, U:1, INS:1, S:1, STRIKE:1, DEL:1, CODE:1, PRE:1, BR:1, A:1, BLOCKQUOTE:1,
   TABLE:1, THEAD:1, TBODY:1, TR:1, TH:1, TD:1, DIV:1, SPAN:1, P:1,
   H1:1, H2:1, H3:1, H4:1, H5:1, H6:1, UL:1, OL:1, LI:1, HR:1,
+  DETAILS:1, SUMMARY:1, RUBY:1, RT:1, RP:1,
   // Telegram 原生剧透 / 自定义 emoji：渲染器当前不产出，但模型可能原样输出。
   // 收进白名单后剧透文字才不会被“拆标签”直接摊开（配合 CSS 模糊 + 点击揭示）；
   // 自定义元素在 HTML 文档里 tagName 会大写化，故键名写成 TG-SPOILER/TG-EMOJI。
@@ -119,6 +120,7 @@ function sanitizeHtml(htmlStr) {
           // 保留：服务端 render_folded_html 用 <blockquote expandable> 标记
           // 「可展开折叠的协议代码块」（与电报原生 expandable 同源），网页据此做
           // 折叠交互（CSS blockquote[expandable] + bindContentClicks 里的点击切换）。
+        } else if (c.tagName === "DETAILS" && a.name === "open") {
         } else if (c.tagName === "SPAN" && a.name === "data-usage-version" && a.value === "2") {
         } else if (a.name === "class") {
           var classes = a.value.split(/\s+/).filter(function (name) {
@@ -149,7 +151,7 @@ function htmlWithLineBreaks(htmlStr) {
       // Formatting whitespace next to a block is not another visible blank
       // paragraph. Leave the original text node intact instead of adding BRs.
       if (/^\s*$/.test(c.nodeValue) && [c.previousSibling,c.nextSibling].some(function(s){
-        return s && /^(PRE|BLOCKQUOTE|DIV|TABLE|UL|OL|P|H[1-6]|HR)$/.test(s.tagName);
+        return s && /^(PRE|BLOCKQUOTE|DIV|TABLE|UL|OL|P|H[1-6]|HR|DETAILS|SUMMARY)$/.test(s.tagName);
       })) return;
       var frag = document.createDocumentFragment();
       c.nodeValue.split("\n").forEach(function (line, i) {

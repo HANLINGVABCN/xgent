@@ -653,7 +653,7 @@ export function createChatHistory(ctx) {
     btnSend.disabled = true;
     var requestGeneration = historyGen + 1;
     var request = loadHistory(replaceView).then(function () {
-      if (requestGeneration === historyGen) flushPending();
+      if (requestGeneration === historyGen) { flushPending(); updateEmptyState(); }
     }).catch(function (err) {
       if (requestGeneration !== historyGen) return;
       if (err.name === 'AbortError') return;
