@@ -525,8 +525,48 @@ class BotMemoryDB(ConversationStore):
         if default_session and not default_session.get('deleting'):
             with bind_conversation(ConversationScope('global_memory', default_session['generation'])):
                 await self._migrate_compression_seed()
+        await self._init_fts_index()
         self._initialized = True
         logger.info("📚 系统记忆数据库初始化完成")
+
+    async def _init_fts_index(self) -> None:
+        """初始化并回填全局搜索 FTS5 trigram 全文索引（按批提交，失败自动降级不影响启动）。"""
+        from xgent_app.conversation_search import (
+            ensure_fts_index,
+            sync_fts_backfill_batch,
+            sync_fts_dirty_batch,
+        )
+        try:
+            async with self._transaction() as conn:
+                ready = await ensure_fts_index(conn)
+            if not ready:
+                logger.info("ℹ️ 当前 SQLite 不支持 FTS5 trigram，全局搜索将使用兼容扫描模式")
+                return
+            await self.sync_search_index()
+        except Exception as e:
+            logger.warning(f"全局搜索 FTS5 索引初始化失败（已降级为兼容模式）: {e}")
+
+    async def sync_search_index(self, *, max_batches: Optional[int] = None) -> Dict[str, int]:
+        """按批把脏队列和未回填历史消息同步到 global_messages_fts。"""
+        from xgent_app.conversation_search import sync_fts_backfill_batch, sync_fts_dirty_batch
+        dirty_done = 0
+        backfill_done = 0
+        batches = 0
+        while max_batches is None or batches < max_batches:
+            async with self._transaction() as conn:
+                n = await sync_fts_dirty_batch(conn, batch_size=500)
+            if not n:
+                break
+            dirty_done += n
+            batches += 1
+        while max_batches is None or batches < max_batches:
+            async with self._transaction() as conn:
+                n = await sync_fts_backfill_batch(conn, batch_size=2000)
+            if not n:
+                break
+            backfill_done += n
+            batches += 1
+        return {'dirty': dirty_done, 'backfilled': backfill_done}
     
     # --- 全局消息记录（仅全局模式使用）---
     async def record_global_message(self, chat_id: int, user_id: int, msg_type: str,
@@ -595,14 +635,18 @@ class BotMemoryDB(ConversationStore):
     @staticmethod
     async def _insert_global_record(conn, chat_id, user_id, msg_type, role, content, timestamp, session_id, metadata):
         from xgent_app.conversation_branching import active_turn_id
+        from xgent_app.conversation_search import sync_fts_row
         from xgent_app.message_policy import stamp_record_metadata
         metadata = stamp_record_metadata(msg_type, role, metadata)
+        metadata_json = json.dumps(metadata, ensure_ascii=False) if metadata else None
         cursor = await conn.execute('''
             INSERT INTO global_messages (chat_id, user_id, msg_type, role, content, timestamp, session_id, metadata, turn_id)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
         ''', (chat_id, user_id, msg_type, role, content, timestamp, session_id,
-              json.dumps(metadata, ensure_ascii=False) if metadata else None, active_turn_id()))
-        return cursor.lastrowid
+              metadata_json, active_turn_id()))
+        row_id = cursor.lastrowid
+        await sync_fts_row(conn, row_id, msg_type, role, content, metadata_json, withdrawn=0)
+        return row_id
 
     # --- token 用量统计（独立表，/stats 数据源）---
     async def add_token_stat(self, model: str, usage: Dict[str, Any],
@@ -1199,6 +1243,8 @@ class BotMemoryDB(ConversationStore):
                 value[key] = item
             await conn.execute('UPDATE global_messages SET metadata=? WHERE id=?',
                                (json.dumps(value, ensure_ascii=False), row_id))
+            from xgent_app.conversation_search import sync_fts_dirty_batch
+            await sync_fts_dirty_batch(conn, batch_size=32)
             return True
 
     async def get_display_history(self, limit: int = 50) -> List[Dict]:
@@ -2352,6 +2398,10 @@ class BotMemoryDB(ConversationStore):
                     (ts - 7 * 86400,),
                 )
                 counts['mutations'] = max(0, int(res.rowcount or 0))
+            if 'global_messages_fts_dirty' in tables:
+                from xgent_app.conversation_search import sync_fts_backfill_batch, sync_fts_dirty_batch
+                await sync_fts_dirty_batch(conn, batch_size=500)
+                await sync_fts_backfill_batch(conn, batch_size=2000)
         return counts
 
     async def close(self):

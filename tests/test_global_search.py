@@ -135,5 +135,144 @@ class GlobalSearchTests(unittest.TestCase):
         self.assertEqual(list(self.conn.execute('SELECT name FROM sqlite_master')), schema)
 
 
+class GlobalSearchFts5Tests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        import aiosqlite
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.path = Path(self.temp.name) / 'fts_search.db'
+        self.conn = await aiosqlite.connect(str(self.path), isolation_level=None)
+        self.conn.row_factory = aiosqlite.Row
+        await self.conn.executescript('''
+            CREATE TABLE chat_sessions(id TEXT PRIMARY KEY, name TEXT, archived INTEGER DEFAULT 0,
+                deleting INTEGER DEFAULT 0, last_active REAL);
+            CREATE TABLE global_messages(id INTEGER PRIMARY KEY AUTOINCREMENT,session_id TEXT,
+                msg_type TEXT,role TEXT,content TEXT,metadata TEXT,timestamp REAL,
+                withdrawn INTEGER NOT NULL DEFAULT 0);
+            INSERT INTO chat_sessions VALUES('a','服务器部署',0,0,100);
+            INSERT INTO chat_sessions VALUES('b','中文归档测试',1,0,99);
+            INSERT INTO chat_sessions VALUES('c','已删除服务器',0,1,98);
+        ''')
+
+    async def asyncTearDown(self):
+        await self.conn.close()
+
+    async def _add_raw(self, text, cid='a', kind='user_text', role='user', meta=None, timestamp=100.0):
+        from xgent_app.message_policy import stamp_record_metadata
+        stamped = stamp_record_metadata(kind, role, meta)
+        cur = await self.conn.execute(
+            'INSERT INTO global_messages(session_id,msg_type,role,content,metadata,timestamp,withdrawn) '
+            'VALUES(?,?,?,?,?,?,0)',
+            (cid, kind, role, text, json.dumps(stamped, ensure_ascii=False), timestamp),
+        )
+        return cur.lastrowid
+
+    async def _sync_all(self):
+        from xgent_app.conversation_search import sync_fts_backfill_batch, sync_fts_dirty_batch
+        while await sync_fts_dirty_batch(self.conn, batch_size=500):
+            pass
+        while await sync_fts_backfill_batch(self.conn, batch_size=2000):
+            pass
+
+    def _search(self, q, **kwargs):
+        return _read(self.path, _options({'q': q, **kwargs}), threading.Event())
+
+    async def test_fts5_backfill_dirty_withdraw_delete_and_special_queries(self):
+        from xgent_app.conversation_search import _fts_plan, ensure_fts_index, sync_fts_row
+
+        # Legacy pre-existing rows before FTS5 creation
+        r1 = await self._add_raw('中文 STRASSE Café 100%_ready [brackets] " OR 1=1 -- AND NEAR/3 col:val', timestamp=101)
+        r2 = await self._add_raw('Unicode Straße 历史旧记录', cid='b', kind='ai_reply', role='assistant', timestamp=102)
+        r3 = await self._add_raw('工具输出 foo_bar_baz', kind='agent_result', role='assistant', timestamp=103)
+        r4 = await self._add_raw('将被撤回的关键字_withdraw_me', timestamp=104)
+        r5 = await self._add_raw('将被删除的关键字_delete_me', timestamp=105)
+
+        ready = await ensure_fts_index(self.conn)
+        self.assertTrue(ready)
+        await self._sync_all()
+
+        # Verify FTS5 plan is active and clean
+        ro = sqlite3.connect(self.path.resolve().as_uri() + '?mode=ro', uri=True)
+        ro.row_factory = sqlite3.Row
+        try:
+            plan_info = _fts_plan(ro, 'strasse', r5)
+            self.assertEqual(plan_info, (r5, 0))
+        finally:
+            ro.close()
+
+        # Special chars, Unicode casefold, operators, short (<3 char) fallback
+        for q in ('straße', 'STRASSE', 'CAFÉ', '100%_ready', '[brackets]', '" OR 1=1 --', 'AND NEAR/3', 'col:val', '中文'):
+            with self.subTest(query=q):
+                items = self._search(q)['items']
+                self.assertTrue(items, f'Expected hit for {q!r}')
+                self.assertIn(items[0]['match'], items[0]['snippet'])
+
+        self.assertEqual([i['message_key'] for i in self._search('foo_bar_baz', kind='tool')['items']], [f'history:{r3}'])
+        self.assertEqual([i['message_key'] for i in self._search('历史旧记录', archive='archived')['items']], [f'history:{r2}'])
+
+        # Raw SQL insert (bypasses sync_fts_row) -> dirty queue + tail catches it immediately
+        r6 = await self._add_raw('原始写入未同步关键词_raw_insert', timestamp=106)
+        self.assertEqual([i['message_key'] for i in self._search('原始写入未同步关键词_raw_insert')['items']], [f'history:{r6}'])
+
+        # Raw SQL update -> dirty queue immediately reflects new text and hides old text
+        await self.conn.execute('UPDATE global_messages SET content=? WHERE id=?', ('更新后的文本_updated_content', r6))
+        self.assertFalse(self._search('原始写入未同步关键词_raw_insert')['items'])
+        self.assertEqual([i['message_key'] for i in self._search('更新后的文本_updated_content')['items']], [f'history:{r6}'])
+
+        # Drain dirty queue -> still matches and dirty count returns to 0
+        await self._sync_all()
+        self.assertEqual([i['message_key'] for i in self._search('更新后的文本_updated_content')['items']], [f'history:{r6}'])
+
+        # Inline sync_fts_row path
+        from xgent_app.message_policy import stamp_record_metadata
+        meta7 = json.dumps(stamp_record_metadata('user_text', 'user'), ensure_ascii=False)
+        r7 = await self._add_raw('行内实时索引关键词_inline_sync', timestamp=107)
+        await sync_fts_row(self.conn, r7, 'user_text', 'user', '行内实时索引关键词_inline_sync', meta7)
+        self.assertEqual(
+            (await (await self.conn.execute('SELECT COUNT(*) FROM global_messages_fts_dirty')).fetchone())[0], 0
+        )
+        self.assertEqual(
+            (await (await self.conn.execute('SELECT indexed_max_id FROM global_messages_fts_state WHERE id=1')).fetchone())[0], r7
+        )
+        self.assertEqual([i['message_key'] for i in self._search('行内实时索引关键词_inline_sync')['items']], [f'history:{r7}'])
+
+        # Withdraw removes from results immediately and from FTS5 on sync
+        await self.conn.execute('UPDATE global_messages SET withdrawn=1 WHERE id=?', (r4,))
+        self.assertFalse(self._search('withdraw_me')['items'])
+        await self._sync_all()
+        self.assertEqual(
+            (await (await self.conn.execute('SELECT COUNT(*) FROM global_messages_fts WHERE rowid=?', (r4,))).fetchone())[0], 0
+        )
+
+        # Delete trigger immediately removes from FTS5
+        await self.conn.execute('DELETE FROM global_messages WHERE id=?', (r5,))
+        self.assertFalse(self._search('delete_me')['items'])
+        self.assertEqual(
+            (await (await self.conn.execute('SELECT COUNT(*) FROM global_messages_fts WHERE rowid=?', (r5,))).fetchone())[0], 0
+        )
+
+    async def test_fts5_fast_search_on_twenty_thousand_rows(self):
+        from xgent_app.conversation_search import ensure_fts_index
+        from xgent_app.message_policy import stamp_record_metadata
+
+        metadata = json.dumps(stamp_record_metadata('user_text', 'user'))
+        await self.conn.execute('BEGIN')
+        await self.conn.executemany(
+            "INSERT INTO global_messages(session_id,msg_type,role,content,timestamp,metadata,withdrawn) "
+            "VALUES('a','user_text','user',?,?,?,0)",
+            ((f'压力测试历史消息 #{i}：定位锚点内容', float(i), metadata) for i in range(20000)),
+        )
+        await self.conn.commit()
+        self.assertTrue(await ensure_fts_index(self.conn))
+        await self._sync_all()
+
+        start = time.monotonic()
+        res = self._search('历史消息 #18765：')
+        elapsed = time.monotonic() - start
+        self.assertEqual(len(res['items']), 1)
+        self.assertEqual(res['items'][0]['message_key'], 'history:18766')
+        self.assertLess(elapsed, 1.0)
+
+
 if __name__ == '__main__':
     unittest.main()
