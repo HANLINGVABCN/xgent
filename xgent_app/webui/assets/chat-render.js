@@ -138,15 +138,19 @@ export function createChatRender(ctx) {
         }
         wrap._codeText=rawCode;wrap._codeLang=lang;
 
+        var isPlainText = lang === "CODE" || /^(?:txt|text|plain|plaintext|log)$/i.test(lang);
+        var displayLang = lang === "CODE" ? "text" : lang.toLowerCase();
+
         var header = document.createElement("div");
         header.className = "code-header";
-        header.innerHTML = '<span class="code-lang">' + escapeHtml(lang.toUpperCase()) + '</span>' +
+        header.innerHTML = '<span class="code-lang">' + escapeHtml(displayLang) + '</span>' +
           '<div class="code-actions">' +
             '<button class="code-btn btn-wrap" type="button" title="切换自动换行">' + svgIcon("wrap") + '<span>换行</span></button>' +
             '<button class="code-btn btn-copy" type="button" title="复制代码">' + svgIcon("copy") + '<span>复制</span></button>' +
           '</div>';
 
         if (rawCode.length > 20000) pre.textContent = rawCode;
+        else if (isPlainText) pre.innerHTML = '<code>' + escapeHtml(rawCode) + '</code>';
         else pre.innerHTML = '<code>' + highlightCode(rawCode, lang) + '</code>';
         wrap.appendChild(header);
         wrap.appendChild(pre);

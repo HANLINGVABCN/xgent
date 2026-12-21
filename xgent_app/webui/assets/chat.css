@@ -136,20 +136,30 @@ body[data-page="settings"] #workspace-search-open,body[data-page="settings"] .he
 .bubble th.ta-right,.bubble td.ta-right { text-align:right; }
 .bubble th.ta-left,.bubble td.ta-left { text-align:left; }
 .bubble :not(pre)>code { padding:1.5px 5.5px; border:1px solid var(--line); border-radius:5px; background:var(--surface-2); color:var(--text); font:.85em/1.5 var(--mono); overflow-wrap:anywhere; }
-.bubble pre { max-width:100%; margin:.7em 0; padding:13px 15px; overflow:auto; border:1px solid var(--code-border); border-radius:10px; background:var(--code-bg); color:var(--code-fg); font:.86em/1.65 var(--mono); white-space:pre; tab-size:4; box-shadow:var(--shadow-1); }
+.bubble pre { max-width:100%; margin:.75em 0; padding:12px 15px; overflow:auto; border:1px solid var(--line); border-radius:12px; background:var(--surface-2); color:var(--text); font:.86em/1.62 var(--mono); white-space:pre; tab-size:4; box-shadow:none; }
 .bubble pre code { font:inherit; color:inherit; padding:0; border:0; background:transparent; }
 .bubble pre.wrapped { white-space:pre-wrap; overflow-wrap:anywhere; }
-.bubble .code-block-wrap { max-width:100%; margin:.9em 0; overflow:hidden; border:1px solid var(--code-border); border-radius:10px; background:var(--code-bg); color:var(--code-fg); box-shadow:var(--shadow-1); }
-.code-header { display:flex; align-items:center; gap:8px; min-height:34px; padding:4px 9px 4px 13px; border-bottom:1px solid var(--code-line); background:var(--code-header); }
+.bubble .code-block-wrap { max-width:100%; margin:.85em 0; overflow:hidden; border:1px solid var(--line); border-radius:12px; background:var(--surface-2); color:var(--text); box-shadow:none; }
+body.dark .bubble .code-block-wrap:not(.visual-page),body.dark .bubble pre { background:color-mix(in srgb,var(--surface-2) 82%,var(--bg)); border-color:var(--line); color:var(--text); }
+.code-header { display:flex; align-items:center; gap:8px; min-height:31px; padding:3px 8px 3px 14px; border-bottom:1px solid var(--code-line); background:var(--code-header); }
+.code-block-wrap:not(.visual-page)>.code-header { border-bottom:1px solid color-mix(in srgb,var(--line) 85%,transparent); background:color-mix(in srgb,var(--surface) 58%,var(--surface-2)); }
+body.dark .code-block-wrap:not(.visual-page)>.code-header { border-bottom-color:var(--line); background:color-mix(in srgb,var(--surface) 72%,var(--surface-2)); }
 .code-lang { color:color-mix(in srgb,var(--code-fg) 62%,transparent); font:500 var(--font-xs)/1.4 var(--mono); letter-spacing:.02em; }
+.code-block-wrap:not(.visual-page)>.code-header .code-lang { color:var(--text-3); font:500 11.5px/1.4 var(--mono); letter-spacing:.01em; }
 .code-actions { display:flex; gap:3px; margin-left:auto; }
-.code-btn { display:inline-flex; align-items:center; justify-content:center; width:27px; height:24px; min-height:0; padding:3px 4px; border:0; border-radius:5px; background:transparent; color:color-mix(in srgb,var(--code-fg) 68%,transparent); font:var(--font-xs)/1.4 var(--mono); transition:color var(--t),background var(--t); }
+.code-btn { display:inline-flex; align-items:center; justify-content:center; width:27px; height:24px; min-height:0; padding:3px 4px; border:0; border-radius:5px; background:transparent; color:color-mix(in srgb,var(--code-fg) 68%,transparent); font:var(--font-xs)/1.4 var(--mono); transition:color var(--t),background var(--t),opacity var(--t); }
 .code-btn .icon { width:13.5px; height:13.5px; }
 .code-block-wrap>.code-header .code-btn { width:auto; flex:0 0 auto; gap:4px; padding:3px 7px; white-space:nowrap; }
+.code-block-wrap:not(.visual-page)>.code-header .code-btn { color:var(--text-2); opacity:.72; font:500 11.5px/1.4 var(--font); border-radius:6px; }
+.code-block-wrap:not(.visual-page):hover>.code-header .code-btn,.code-block-wrap:not(.visual-page):focus-within>.code-header .code-btn { opacity:1; }
 .code-block-wrap>.code-header .code-btn span { flex:0 0 auto; }
 .code-btn:hover,.code-btn.active { color:var(--code-fg); background:#ffffff16; }
+.code-block-wrap:not(.visual-page)>.code-header .code-btn:hover,.code-block-wrap:not(.visual-page)>.code-header .code-btn.active { opacity:1; color:var(--text); background:color-mix(in srgb,var(--text) 7%,transparent); }
 .code-btn.copied,.code-btn.done { color:var(--ok); }
-.code-block-wrap pre { margin:0; padding:13px 15px; border:0; border-radius:0; background:transparent; box-shadow:none; }
+.code-block-wrap:not(.visual-page)>.code-header .code-btn.done.btn-wrap { opacity:1; color:var(--accent); background:var(--accent-soft); }
+.code-block-wrap:not(.visual-page)>.code-header .code-btn.done.btn-copy,.code-block-wrap:not(.visual-page)>.code-header .code-btn.copied { opacity:1; color:var(--ok); background:color-mix(in srgb,var(--ok) 12%,transparent); }
+.code-block-wrap pre { margin:0; padding:12px 15px; border:0; border-radius:0; background:transparent; box-shadow:none; }
+/* Dark-surface syntax defaults (used by shell execution blocks & dark-theme code cards) */
 .hl-kwd { color:#d2a8ff; }
 .hl-str { color:#a5d6ff; }
 .hl-num { color:#f2cc60; }
@@ -157,6 +167,16 @@ body[data-page="settings"] #workspace-search-open,body[data-page="settings"] .he
 .hl-fn { color:#79c0ff; }
 .hl-typ { color:#ffa657; }
 .hl-op { color:color-mix(in srgb,var(--code-fg) 76%,transparent); }
+/* Light-theme high-contrast syntax colors for ordinary Markdown code blocks */
+body:not(.dark) .code-block-wrap:not(.visual-page) .hl-kwd { color:#7c3aed; font-weight:550; }
+body:not(.dark) .code-block-wrap:not(.visual-page) .hl-str { color:#0550ae; }
+body:not(.dark) .code-block-wrap:not(.visual-page) .hl-num { color:#b45309; }
+body:not(.dark) .code-block-wrap:not(.visual-page) .hl-cmt { color:var(--text-3); font-style:italic; }
+body:not(.dark) .code-block-wrap:not(.visual-page) .hl-fn { color:#0369a1; }
+body:not(.dark) .code-block-wrap:not(.visual-page) .hl-typ { color:#c2410c; }
+body:not(.dark) .code-block-wrap:not(.visual-page) .hl-op { color:var(--text-2); }
+body.dark .code-block-wrap:not(.visual-page) .hl-cmt { color:var(--text-3); font-style:italic; }
+body.dark .code-block-wrap:not(.visual-page) .hl-op { color:var(--text-2); }
 .task-item { list-style:none; margin-left:-1.5em; }
 .task-checkbox { display:inline-block; width:14px; height:14px; margin-right:8px; border:1px solid var(--line-2); border-radius:4px; vertical-align:middle; }
 .task-checkbox.checked { background:var(--accent); border-color:var(--accent); }

@@ -315,7 +315,12 @@ export function syncVisualPage(entry,descriptor,recordId,mount=entry.body){
       displayWidth=layoutWidth*scale;displayHeight=layoutHeight*scale;
     }else if(graphic){
       layoutWidth=graphic.width;layoutHeight=graphic.height;
-      scale=Math.min(preferred,widthLimit/layoutWidth,heightLimit/layoutHeight);
+      // Pure vector SVGs scale sharply to any size: lift small viewBox drawings (e.g. 200x200)
+      // to a comfortable display size inline and fill the viewport cleanly when expanded.
+      const vectorTarget=!graphic.embedded
+        ?(expanded?Math.min(widthLimit/layoutWidth,heightLimit/layoutHeight):Math.max(preferred,320/Math.max(layoutWidth,layoutHeight)))
+        :preferred;
+      scale=Math.min(vectorTarget,widthLimit/layoutWidth,heightLimit/layoutHeight);
       displayWidth=layoutWidth*scale;displayHeight=layoutHeight*scale;
     }else if(compactPage){
       layoutWidth=contentWidth||layoutWidth;layoutHeight=contentHeight;
@@ -332,7 +337,7 @@ export function syncVisualPage(entry,descriptor,recordId,mount=entry.body){
     resetSize.hidden=!manualSize||expanded||sourceMode;resize.hidden=sourceMode||expanded;
     let effectiveCardWidth=availableWidth;
     if(!expanded){
-      const toolbarMinimum=164+(manualSize?28:0)+(retry.hidden?0:75);
+      const toolbarMinimum=260+(manualSize?28:0)+(retry.hidden?0:75);
       const cardWidth=sourceMode?Math.min(availableWidth,680):Math.min(availableWidth-sideSpace,Math.max(toolbarMinimum,displayWidth));
       effectiveCardWidth=cardWidth;
       card.style.width=cardWidth+'px';

@@ -378,5 +378,35 @@ def test_svg_card_shares_unified_shell_source_highlight_wrap_and_expanded_zoom(f
         page.keyboard.press("Escape")
         assert card.evaluate("el => el.classList.contains('visual-page-expanded')") is False
         assert card.locator(".visual-zoom-group").is_hidden()
+
+        # Small 200x200 vector SVG with width="100%" scales up to comfortable size (>=300px) and never clips title.
+        small_svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 200" width="100%" height="100%"><rect width="200" height="200" rx="20" fill="#FFF8DC"/><circle cx="100" cy="100" r="60" fill="#8B4513"/></svg>'
+        small_raw = "```xgent-svg SVG 矢量小图标\n" + small_svg + "\n```\n\n```\n普通纯文本内容 123 true\n```\n\n```python\ndef hello():\n    return 42\n```"
+        server.outbox.put({
+            "type": "edit",
+            "message_id": 778,
+            "msg_type": "ai_reply",
+            "text": small_raw,
+            "web_display": build_web_display(small_raw, hide_unclosed=True, reply_message_id=778),
+        })
+        small_card = page.locator('[data-visual-index="0"] .visual-page').nth(1)
+        small_card.wait_for(state="visible")
+        page.wait_for_function('document.querySelectorAll(\'[data-visual-index="0"] .visual-page\')[1]?.getAttribute("aria-busy")==="false"')
+        small_box = small_card.locator(".visual-page-viewport").bounding_box()
+        assert small_box["width"] >= 300 and small_box["height"] >= 300
+        assert small_card.locator(":scope > header strong").evaluate("el => el.scrollWidth <= el.clientWidth + 1")
+
+        # Verify theme-adaptive code blocks: light mode uses soft light surface, lowercase labels, no fake highlight on plain text.
+        page.evaluate('document.body.classList.remove("dark")')
+        code_wraps = page.locator('.code-block-wrap:not(.visual-page)')
+        assert code_wraps.count() >= 2
+        plain_wrap = code_wraps.nth(code_wraps.count() - 2)
+        py_wrap = code_wraps.nth(code_wraps.count() - 1)
+        assert plain_wrap.locator(".code-lang").inner_text() == "text"
+        assert plain_wrap.locator(".hl-kwd, .hl-num, .hl-cmt").count() == 0
+        assert py_wrap.locator(".code-lang").inner_text() == "python"
+        assert py_wrap.locator(".hl-kwd").count() >= 2
+        bg_rgb = py_wrap.evaluate("el => getComputedStyle(el).backgroundColor")
+        assert bg_rgb != "rgb(18, 20, 28)", f"light-mode code block should not stay dark black: {bg_rgb}"
         browser.close()
 
