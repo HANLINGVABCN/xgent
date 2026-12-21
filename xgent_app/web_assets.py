@@ -20,13 +20,40 @@ GZIP_MIN_BYTES = 1024
 GZIP_LEVEL = 6
 COMPRESSIBLE_TYPE_PREFIXES = ("text/", "application/json", "application/javascript", "image/svg+xml")
 
+_KATEX_WOFF2_FONTS = (
+    "KaTeX_AMS-Regular.woff2",
+    "KaTeX_Caligraphic-Bold.woff2",
+    "KaTeX_Caligraphic-Regular.woff2",
+    "KaTeX_Fraktur-Bold.woff2",
+    "KaTeX_Fraktur-Regular.woff2",
+    "KaTeX_Main-Bold.woff2",
+    "KaTeX_Main-BoldItalic.woff2",
+    "KaTeX_Main-Italic.woff2",
+    "KaTeX_Main-Regular.woff2",
+    "KaTeX_Math-BoldItalic.woff2",
+    "KaTeX_Math-Italic.woff2",
+    "KaTeX_SansSerif-Bold.woff2",
+    "KaTeX_SansSerif-Italic.woff2",
+    "KaTeX_SansSerif-Regular.woff2",
+    "KaTeX_Script-Regular.woff2",
+    "KaTeX_Size1-Regular.woff2",
+    "KaTeX_Size2-Regular.woff2",
+    "KaTeX_Size3-Regular.woff2",
+    "KaTeX_Size4-Regular.woff2",
+    "KaTeX_Typewriter-Regular.woff2",
+)
+
 # 允许直接访问的第三方静态资源白名单：路径 -> (磁盘文件名, Content-Type)。
 VENDOR_ASSETS: Dict[str, Tuple[str, str]] = {
     "/vendor/telegram-web-app.js": ("telegram-web-app.js", "application/javascript; charset=utf-8"),
     "/vendor/marked.umd.js": ("marked.umd.js", "application/javascript; charset=utf-8"),
+    "/vendor/katex.min.js": ("katex.min.js", "application/javascript; charset=utf-8"),
+    "/vendor/katex.min.css": ("katex.min.css", "text/css; charset=utf-8"),
+    "/vendor/mermaid.min.js": ("mermaid.min.js", "application/javascript; charset=utf-8"),
     "/vendor/xterm.min.js": ("xterm.min.js", "application/javascript; charset=utf-8"),
     "/vendor/xterm.min.css": ("xterm.min.css", "text/css; charset=utf-8"),
     "/vendor/addon-fit.min.js": ("addon-fit.min.js", "application/javascript; charset=utf-8"),
+    **{f"/vendor/fonts/{name}": (f"fonts/{name}", "font/woff2") for name in _KATEX_WOFF2_FONTS},
 }
 
 # 允许直接访问的 WebUI 前端资源白名单（禁止目录遍历）。
@@ -47,7 +74,7 @@ ALLOWED_WORKBENCH_ASSETS = {
     "visual-viewer.js", "visual-viewer.css", "workbench-mcp.js",
     "workbench-prompts.js", "workbench-tools.js",
     "chat-media.js", "chat-search.js", "chat-settings-legacy.js", "chat-branching.js",
-    "chat-render.js", "chat-uploads.js", "chat-queue.js",
+    "chat-render.js", "chat-rich.js", "chat-voice.js", "chat-uploads.js", "chat-queue.js",
     "chat-stream.js", "chat-history.js", "chat-actions.js",
 }
 

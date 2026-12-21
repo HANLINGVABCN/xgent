@@ -12,6 +12,7 @@ import {createChatSearch} from './chat-search.js';
 import {createLegacySettings} from './chat-settings-legacy.js';
 import {createChatBranching} from './chat-branching.js';
 import {createChatRender} from './chat-render.js';
+import {createChatVoice} from './chat-voice.js';
 import {createChatUploads} from './chat-uploads.js';
 import {createChatQueue} from './chat-queue.js';
 import {createChatStream} from './chat-stream.js';
@@ -72,6 +73,8 @@ import {createChatActions} from './chat-actions.js';
 
   var btnSend = document.getElementById("btn-send");
   var btnStop = document.getElementById("btn-stop");
+  var btnVoice = document.getElementById("btn-voice");
+  var voiceStatus = document.getElementById("voice-status");
   var btnAttach = document.getElementById("btn-attach");
   var fileInput = document.getElementById("file-input");
   var serverUploadInput = document.getElementById('server-upload-input');
@@ -256,6 +259,21 @@ import {createChatActions} from './chat-actions.js';
   var paintProtocolBody = chatRender.paintProtocolBody;
   var enhanceBubbleContent = chatRender.enhanceBubbleContent;
   var bindContentClicks = chatRender.bindContentClicks;
+
+  var chatVoice = createChatVoice({
+    input: input,
+    btnVoice: btnVoice,
+    statusEl: voiceStatus,
+    toast: toast,
+    syncSendState: function () { syncSendState(); },
+    saveDraft: function (val) {
+      try {
+        if (val) sessionStorage.setItem(draftKey(), val);
+        else sessionStorage.removeItem(draftKey());
+      } catch (e) {}
+    },
+    triggerHaptic: triggerHaptic
+  });
 
   var chatUploads = createChatUploads({
     input: input,
@@ -454,7 +472,7 @@ import {createChatActions} from './chat-actions.js';
       var index=oldCode.findIndex(wrap=>wrap._codeText===text && wrap._codeLang===lang);
       if(index>=0)pre.replaceWith(oldCode.splice(index,1)[0]);
     });
-    enhanceBubbleContent(next);
+    enhanceBubbleContent(next, entry.role);
     entry.footerMeta?.querySelectorAll('.token-hud').forEach(node=>node.remove());
     const slots=Array.from(entry.body.querySelectorAll('.visual-output-slot'));
     if(slots.length&&entry.body.moveBefore){
@@ -749,7 +767,7 @@ import {createChatActions} from './chat-actions.js';
       var pill = document.createElement("div");
       pill.className = "token-pill";
       pill.innerHTML = renderText(text, parseMode);
-      enhanceBubbleContent(pill);
+      enhanceBubbleContent(pill, 'token');
       row.appendChild(pill);
       targetLog.appendChild(row);
       if (stick) scrollDown();
@@ -782,7 +800,7 @@ import {createChatActions} from './chat-actions.js';
     var body = document.createElement("div");
     body.className = "body";
     body.innerHTML = renderBubbleBody(role, text, parseMode, webDisplay);
-    enhanceBubbleContent(body);
+    enhanceBubbleContent(body, role);
 
     var ts = document.createElement("span");
     ts.className = "ts";
@@ -1566,6 +1584,7 @@ import {createChatActions} from './chat-actions.js';
   }
 
   function send() {
+    if (chatVoice.isRecording()) chatVoice.stop(false);
     var hasFiles = chatUploads.hasPendingFiles();
     var qEnabled = chatQueue.isEnabled();
     if(!selectedConversationId&&!hasFiles){const text=input.value.trim();if(text&&!btnSend.disabled)sendQueuedText(text);return;}
@@ -1616,6 +1635,7 @@ import {createChatActions} from './chat-actions.js';
   }
   chatHistory.installListeners();
   chatActions.installListeners();
+  chatVoice.installListeners();
   chatActions.checkLoginSession();
 
   btnSend.addEventListener("click", send);
@@ -1674,7 +1694,11 @@ import {createChatActions} from './chat-actions.js';
       return;
     }
     if (e.key === "Escape") {
-      if (chatMedia.isLightboxOpen()) {
+      if (chatRender.isRichModalOpen()) {
+        chatRender.closeRichModal();
+      } else if (chatVoice.isRecording()) {
+        chatVoice.stop(true);
+      } else if (chatMedia.isLightboxOpen()) {
         closeLightbox();
       } else if (chatSearch.isSearchOpen()) {
         closeSearch();

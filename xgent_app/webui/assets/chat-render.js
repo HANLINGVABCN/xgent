@@ -1,5 +1,6 @@
 import {svgIcon,escapeHtml,highlightCode} from './chat-view.js';
 import {enhanceCommandBlock} from './command-output.js';
+import {createChatRich} from './chat-rich.js';
 
 export function createChatRender(ctx) {
   var api = ctx.api;
@@ -8,6 +9,7 @@ export function createChatRender(ctx) {
   var flashCopied = ctx.flashCopied;
   var saveFoldState = ctx.saveFoldState;
   var triggerHaptic = ctx.triggerHaptic;
+  var chatRich = createChatRich({ toast: toast, copyText: copyText, flashCopied: flashCopied });
 
   function paintProtocolBody(bq) {
     if(bq._commandUI){bq._commandUI.restore();return;}
@@ -113,7 +115,7 @@ export function createChatRender(ctx) {
     });
   }
 
-  function enhanceBubbleContent(container) {
+  function enhanceBubbleContent(container, role) {
     enhanceProtocolBlocks(container);
     var pres = container.querySelectorAll("pre");
     Array.prototype.forEach.call(pres, function (pre) {
@@ -149,9 +151,13 @@ export function createChatRender(ctx) {
         wrap.appendChild(header);
         wrap.appendChild(pre);
       }
+      if (wrap && String(wrap._codeLang || "").toLowerCase() === "mermaid") {
+        chatRich.enhanceMermaidBlock(wrap, role);
+      }
       // 点击行为统一走 log 上的事件委托（bindContentClicks），这里只负责建壳 +
       // 高亮。旧实现每次渲染都重绑一遍，而流式 edit 帧每批 token 都重建整棵子树。
     });
+    chatRich.enhanceMath(container, role);
   }
 
   // 代码块按钮 + 行内代码复制，统一委托到聊天容器上。
@@ -194,6 +200,7 @@ export function createChatRender(ctx) {
                                                       .catch(function () { toast("复制失败，请手动选中"); });
           return;
         }
+        if (chatRich.handleRichClick(btn, wrap)) return;
         if (!pre) return;
         if (btn.classList.contains("btn-copy")) {
           var codeEl = pre.querySelector("code") || pre;
@@ -251,6 +258,8 @@ export function createChatRender(ctx) {
     enhanceExecutionBlock: enhanceExecutionBlock,
     enhanceProtocolBlocks: enhanceProtocolBlocks,
     enhanceBubbleContent: enhanceBubbleContent,
-    bindContentClicks: bindContentClicks
+    bindContentClicks: bindContentClicks,
+    isRichModalOpen: chatRich.isModalOpen,
+    closeRichModal: chatRich.closeModal
   };
 }

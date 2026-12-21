@@ -1,0 +1,307 @@
+/* Browser-native Web Speech API voice dictation (zero config, verbatim transcript). */
+
+const VOICE_LANG_STORAGE_KEY = 'xgent-voice-lang';
+const SUPPORTED_LANGS = [
+  { code: 'zh-CN', label: '中文' },
+  { code: 'en-US', label: 'EN' },
+];
+
+function getSpeechRecognitionCtor() {
+  return window.SpeechRecognition || window.webkitSpeechRecognition || null;
+}
+
+function readSavedLang() {
+  try {
+    const saved = localStorage.getItem(VOICE_LANG_STORAGE_KEY);
+    if (SUPPORTED_LANGS.some(item => item.code === saved)) return saved;
+  } catch (e) {}
+  return 'zh-CN';
+}
+
+function saveLang(code) {
+  try { localStorage.setItem(VOICE_LANG_STORAGE_KEY, code); } catch (e) {}
+}
+
+function langLabel(code) {
+  const found = SUPPORTED_LANGS.find(item => item.code === code);
+  return found ? found.label : code;
+}
+
+function friendlySpeechError(code) {
+  switch (code) {
+    case 'not-allowed':
+    case 'service-not-allowed':
+      return '未授予麦克风权限，请在浏览器地址栏允许麦克风访问。';
+    case 'audio-capture':
+      return '未检测到可用麦克风设备，请检查系统录音设置。';
+    case 'network':
+      return '浏览器内置语音服务连接失败（Chrome 需可访问 Google 语音服务，或改用 Edge）。';
+    case 'no-speech':
+      return '未检测到语音输入，请靠近麦克风说话。';
+    case 'language-not-supported':
+      return '当前浏览器不支持所选语音识别语言。';
+    default:
+      return '语音识别已中断：' + (code || '未知错误');
+  }
+}
+
+export function createChatVoice(ctx) {
+  const input = ctx.input;
+  const btnVoice = ctx.btnVoice;
+  const statusEl = ctx.statusEl;
+  const toast = ctx.toast || function () {};
+  const syncSendState = ctx.syncSendState || function () {};
+  const saveDraft = ctx.saveDraft || function () {};
+  const triggerHaptic = ctx.triggerHaptic || function () {};
+
+  let recognition = null;
+  let recording = false;
+  let manualStop = false;
+  let restartForLang = false;
+  let internalWrite = false;
+  let currentLang = readSavedLang();
+
+  // 光标锚点：将语音转写原样插入当前光标处，不改动光标前后用户已有内容。
+  let anchorPrefix = '';
+  let anchorSuffix = '';
+  let committed = '';
+  let interim = '';
+
+  function syncButtonUI() {
+    if (!btnVoice) return;
+    btnVoice.classList.toggle('recording', recording);
+    btnVoice.setAttribute('aria-pressed', String(recording));
+    btnVoice.title = recording
+      ? '停止语音输入 (Esc)'
+      : '语音输入（浏览器内置识别 · ' + langLabel(currentLang) + '）';
+  }
+
+  function renderStatusBar() {
+    if (!statusEl) return;
+    if (!recording) {
+      statusEl.hidden = true;
+      statusEl.replaceChildren();
+      return;
+    }
+    statusEl.hidden = false;
+    let dot = statusEl.querySelector('.voice-dot');
+    let textNode = statusEl.querySelector('.voice-text');
+    let langBtn = statusEl.querySelector('.voice-lang-btn');
+    let stopBtn = statusEl.querySelector('.voice-stop-btn');
+    if (!dot) {
+      statusEl.replaceChildren();
+      dot = document.createElement('span');
+      dot.className = 'voice-dot';
+      dot.setAttribute('aria-hidden', 'true');
+
+      textNode = document.createElement('span');
+      textNode.className = 'voice-text';
+
+      const controls = document.createElement('span');
+      controls.className = 'voice-controls';
+
+      langBtn = document.createElement('button');
+      langBtn.type = 'button';
+      langBtn.className = 'voice-mini-btn voice-lang-btn';
+      langBtn.title = '切换语音识别语言（中文 / 英文）';
+      langBtn.addEventListener('click', toggleLang);
+
+      stopBtn = document.createElement('button');
+      stopBtn.type = 'button';
+      stopBtn.className = 'voice-mini-btn voice-stop-btn';
+      stopBtn.textContent = '停止';
+      stopBtn.addEventListener('click', () => stop(true));
+
+      controls.append(langBtn, stopBtn);
+      statusEl.append(dot, textNode, controls);
+    }
+    const preview = interim.trim();
+    textNode.textContent = preview ? '正在听写：' + preview : '正在听写（' + langLabel(currentLang) + '）… 直接说话即可逐字填入';
+    langBtn.textContent = langLabel(currentLang);
+  }
+
+  function applyTranscriptToInput(nextCommitted, nextInterim) {
+    committed = nextCommitted;
+    interim = nextInterim;
+    const inserted = committed + interim;
+    const nextValue = anchorPrefix + inserted + anchorSuffix;
+    const caret = anchorPrefix.length + inserted.length;
+    internalWrite = true;
+    try {
+      input.value = nextValue;
+      try { input.setSelectionRange(caret, caret); } catch (e) {}
+      syncSendState();
+      saveDraft(nextValue);
+    } finally {
+      internalWrite = false;
+    }
+    renderStatusBar();
+  }
+
+  function captureAnchor() {
+    const val = input.value || '';
+    const start = typeof input.selectionStart === 'number' ? input.selectionStart : val.length;
+    const end = typeof input.selectionEnd === 'number' ? input.selectionEnd : start;
+    anchorPrefix = val.slice(0, start);
+    anchorSuffix = val.slice(end);
+    committed = '';
+    interim = '';
+  }
+
+  function start() {
+    if (recording) return;
+    const Ctor = getSpeechRecognitionCtor();
+    if (!Ctor) {
+      toast('当前浏览器不支持内置语音识别，建议使用 Chrome 或 Edge。', true);
+      return;
+    }
+    if (window.isSecureContext === false) {
+      toast('浏览器要求在 HTTPS（如 CF 隧道）或 localhost 下才能使用语音输入。', true);
+      return;
+    }
+
+    captureAnchor();
+    manualStop = false;
+    restartForLang = false;
+
+    const rec = new Ctor();
+    rec.continuous = true;
+    rec.interimResults = true;
+    rec.maxAlternatives = 1;
+    rec.lang = currentLang;
+
+    rec.onstart = function () {
+      if (recognition !== rec) return;
+      recording = true;
+      syncButtonUI();
+      renderStatusBar();
+      triggerHaptic();
+    };
+
+    rec.onresult = function (event) {
+      if (recognition !== rec) return;
+      let finalChunk = '';
+      let interimChunk = '';
+      for (let i = 0; i < event.results.length; i++) {
+        const res = event.results[i];
+        const transcript = res && res[0] && typeof res[0].transcript === 'string' ? res[0].transcript : '';
+        if (!transcript) continue;
+        if (res.isFinal) finalChunk += transcript;
+        else interimChunk += transcript;
+      }
+      applyTranscriptToInput(finalChunk, interimChunk);
+    };
+
+    rec.onerror = function (event) {
+      if (recognition !== rec) return;
+      const errCode = event && event.error ? String(event.error) : '';
+      if (errCode === 'aborted' && (manualStop || restartForLang)) return;
+      if (errCode === 'no-speech') {
+        if (statusEl && !statusEl.hidden) {
+          const textNode = statusEl.querySelector('.voice-text');
+          if (textNode) textNode.textContent = '未检测到声音，请继续说话或点击停止';
+        }
+        return;
+      }
+      toast(friendlySpeechError(errCode), true);
+    };
+
+    rec.onend = function () {
+      if (recognition !== rec) return;
+      recognition = null;
+      // 结束时将已有未定稿文本保留在输入框内，避免丢失最后半句话。
+      if (interim) {
+        applyTranscriptToInput(committed + interim, '');
+      }
+      recording = false;
+      syncButtonUI();
+      renderStatusBar();
+      if (restartForLang) {
+        restartForLang = false;
+        start();
+      }
+    };
+
+    recognition = rec;
+    try {
+      rec.start();
+    } catch (err) {
+      recognition = null;
+      recording = false;
+      syncButtonUI();
+      renderStatusBar();
+      toast('无法启动语音识别：' + (err && err.message ? err.message : '请重试'), true);
+    }
+  }
+
+  function stop(focusInput) {
+    if (!recognition && !recording) return;
+    manualStop = true;
+    restartForLang = false;
+    const rec = recognition;
+    // 立即冻结当前可见文本，防止点击发送时丢失未定稿尾字。
+    if (interim) {
+      applyTranscriptToInput(committed + interim, '');
+    }
+    recording = false;
+    recognition = null;
+    syncButtonUI();
+    renderStatusBar();
+    if (rec) {
+      try { rec.stop(); } catch (e) {}
+    }
+    if (focusInput && input) input.focus({ preventScroll: true });
+  }
+
+  function toggle() {
+    if (recording || recognition) stop(true);
+    else start();
+  }
+
+  function toggleLang() {
+    const idx = SUPPORTED_LANGS.findIndex(item => item.code === currentLang);
+    const next = SUPPORTED_LANGS[(idx + 1) % SUPPORTED_LANGS.length];
+    currentLang = next.code;
+    saveLang(currentLang);
+    syncButtonUI();
+    if (recording && recognition) {
+      restartForLang = true;
+      manualStop = false;
+      const rec = recognition;
+      if (interim) applyTranscriptToInput(committed + interim, '');
+      try { rec.stop(); } catch (e) { restartForLang = false; }
+    } else {
+      toast('语音识别语言已切换为：' + next.label);
+    }
+  }
+
+  function installListeners() {
+    if (!btnVoice) return;
+    syncButtonUI();
+    btnVoice.addEventListener('click', toggle);
+    // 右键麦克风也可快速切换中/英文识别，不占额外工具栏宽度。
+    btnVoice.addEventListener('contextmenu', function (e) {
+      e.preventDefault();
+      toggleLang();
+    });
+    // 如果用户在听写过程中手动敲键盘改动了输入框，同步刷新锚点防止覆写手动修改。
+    input.addEventListener('input', function () {
+      if (!recording || internalWrite) return;
+      captureAnchor();
+    });
+    window.addEventListener('xgent-conversation-changed', function () {
+      if (recording || recognition) stop(false);
+    });
+    window.addEventListener('xgent-auth-expired', function () {
+      if (recording || recognition) stop(false);
+    });
+  }
+
+  return {
+    start: start,
+    stop: stop,
+    toggle: toggle,
+    isRecording: function () { return recording; },
+    installListeners: installListeners,
+  };
+}

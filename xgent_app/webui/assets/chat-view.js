@@ -122,7 +122,7 @@ function sanitizeHtml(htmlStr) {
         } else if (c.tagName === "SPAN" && a.name === "data-usage-version" && a.value === "2") {
         } else if (a.name === "class") {
           var classes = a.value.split(/\s+/).filter(function (name) {
-            return /^(language-[a-zA-Z0-9_+#.-]+|ta-(left|center|right)|task-item|task-checkbox|checked|table-wrap|file-delivery-note|file-write-result|stop-notice|usage-(line|time|input|output|elapsed|speed|model))$/.test(name);
+            return /^(language-[a-zA-Z0-9_+#.-]+|ta-(left|center|right)|task-item|task-checkbox|checked|table-wrap|file-delivery-note|file-write-result|stop-notice|usage-(line|time|input|output|elapsed|speed|model)|xg-math-(src|inline|display))$/.test(name);
           });
           if (classes.length) c.setAttribute("class", classes.join(" "));
           else c.removeAttribute("class");
@@ -169,11 +169,241 @@ if (window.marked && marked.use) {
   marked.use({ gfm: true, breaks: true });
 }
 
-function renderMarkdown(src) {
-  if (window.marked && marked.parse) {
-    try { return marked.parse(src); } catch (e) { /* 落到下面的纯文本兜底 */ }
+// 判断单 $ 表达式是否更像货币/普通文本（例如 "$5 到 $10"、"$100"），避免误判为数学公式。
+function isLikelyInlineMath(body) {
+  if (!body || !body.trim()) return false;
+  if (/^\s|\s$/.test(body)) return false;
+  if (body.indexOf("\n") >= 0) return false;
+  // 若包含汉字但既无反斜杠命令也无常见数学运算符，通常是中文货币句（如 "$5美元和$10"）。
+  if (/[\u4e00-\u9fff]/.test(body) && !/[\\^_=+\-*/<>()[\]{}|]/.test(body)) return false;
+  // 以数字开头且含空格但不含数学符号（如 "$5 to $10"），判定为货币而非公式。
+  if (/^\d/.test(body) && /\s/.test(body) && !/[\\^_=+\-*/<>()[\]{}|]/.test(body)) return false;
+  return true;
+}
+
+function isEscaped(src, idx) {
+  var backslashes = 0;
+  for (var i = idx - 1; i >= 0 && src.charCodeAt(i) === 92; i--) backslashes++;
+  return (backslashes & 1) === 1;
+}
+
+// 在纯文本段中切分数学公式片段（支持 $$...$$、\[...\]、\(...\)、$...$）。
+// 供 Markdown 预处理与 HTML 文本节点兜底共用，确保规则完全一致。
+function splitMathSegments(text) {
+  var out = [];
+  var i = 0, n = text.length, plainStart = 0;
+  function pushPlain(end) {
+    if (end > plainStart) out.push({ kind: "text", text: text.slice(plainStart, end) });
   }
-  return escapeHtml(src).replace(/\n/g, "<br>");
+  while (i < n) {
+    var ch = text.charAt(i);
+    if (ch === "\\" && !isEscaped(text, i) && i + 1 < n) {
+      var next = text.charAt(i + 1);
+      if (next === "[" || next === "(") {
+        var closeSeq = next === "[" ? "\\]" : "\\)";
+        var endIdx = i + 2;
+        var found = -1;
+        while (endIdx < n) {
+          var cand = text.indexOf(closeSeq, endIdx);
+          if (cand < 0) break;
+          if (!isEscaped(text, cand)) { found = cand; break; }
+          endIdx = cand + 2;
+        }
+        if (found > i + 2) {
+          var inner = text.slice(i + 2, found);
+          if (inner.trim() && (next === "[" || inner.indexOf("\n\n") < 0)) {
+            pushPlain(i);
+            out.push({ kind: "math", display: next === "[", tex: inner.trim() });
+            i = found + 2;
+            plainStart = i;
+            continue;
+          }
+        }
+      }
+      i++;
+      continue;
+    }
+    if (ch === "$" && !isEscaped(text, i)) {
+      if (text.charAt(i + 1) === "$") {
+        // 块级公式 $$...$$
+        var searchFrom = i + 2;
+        var closeAt = -1;
+        while (searchFrom < n) {
+          var pos = text.indexOf("$$", searchFrom);
+          if (pos < 0) break;
+          if (!isEscaped(text, pos)) { closeAt = pos; break; }
+          searchFrom = pos + 2;
+        }
+        if (closeAt > i + 2) {
+          var blockTex = text.slice(i + 2, closeAt);
+          if (blockTex.trim()) {
+            pushPlain(i);
+            out.push({ kind: "math", display: true, tex: blockTex.trim() });
+            i = closeAt + 2;
+            plainStart = i;
+            continue;
+          }
+        }
+        i += 2;
+        continue;
+      }
+      // 行内公式 $...$
+      var prevCh = i > 0 ? text.charAt(i - 1) : "";
+      if (!/[0-9$]/.test(prevCh)) {
+        var j = i + 1;
+        var inlineClose = -1;
+        while (j < n) {
+          var c2 = text.charAt(j);
+          if (c2 === "\n") break;
+          if (c2 === "$" && !isEscaped(text, j)) {
+            var afterCh = j + 1 < n ? text.charAt(j + 1) : "";
+            if (!/[0-9$]/.test(afterCh)) { inlineClose = j; break; }
+          }
+          j++;
+        }
+        if (inlineClose > i + 1) {
+          var inlineTex = text.slice(i + 1, inlineClose);
+          if (isLikelyInlineMath(inlineTex)) {
+            pushPlain(i);
+            out.push({ kind: "math", display: false, tex: inlineTex });
+            i = inlineClose + 1;
+            plainStart = i;
+            continue;
+          }
+        }
+      }
+    }
+    i++;
+  }
+  pushPlain(n);
+  return out;
+}
+
+// 在交给 marked 解析前保护数学公式：跳过围栏代码块与行内反引号，避免 marked 将
+// LaTeX 中的 _、*、\\、\n 误解析为斜体或 <br>。
+function protectMarkdownMath(src) {
+  if (!src || (src.indexOf("$") < 0 && src.indexOf("\\(") < 0 && src.indexOf("\\[") < 0)) {
+    return { text: src, items: [] };
+  }
+  var items = [];
+  var out = [];
+  var i = 0, n = src.length;
+  var bufStart = 0;
+
+  function flushText(end) {
+    if (end <= bufStart) return;
+    var chunk = src.slice(bufStart, end);
+    if (chunk.indexOf("$") < 0 && chunk.indexOf("\\(") < 0 && chunk.indexOf("\\[") < 0) {
+      out.push(chunk);
+      return;
+    }
+    var segs = splitMathSegments(chunk);
+    for (var s = 0; s < segs.length; s++) {
+      if (segs[s].kind === "text") {
+        out.push(segs[s].text);
+      } else {
+        var idx = items.length;
+        items.push(segs[s]);
+        out.push(segs[s].display ? "\n\nXGENTMATHBLOCK" + idx + "END\n\n" : "XGENTMATHINLINE" + idx + "END");
+      }
+    }
+  }
+
+  while (i < n) {
+    // 跳过行首围栏代码块（``` 或 ~~~）
+    if (i === 0 || src.charCodeAt(i - 1) === 10) {
+      var lineStart = i;
+      var spaces = 0;
+      while (lineStart + spaces < n && src.charCodeAt(lineStart + spaces) === 32 && spaces < 3) spaces++;
+      var fCh = src.charAt(lineStart + spaces);
+      if (fCh === "`" || fCh === "~") {
+        var fLen = 0;
+        while (lineStart + spaces + fLen < n && src.charAt(lineStart + spaces + fLen) === fCh) fLen++;
+        if (fLen >= 3) {
+          flushText(i);
+          var endLine = src.indexOf("\n", lineStart + spaces + fLen);
+          var scan = endLine < 0 ? n : endLine + 1;
+          var fenceEnd = n;
+          while (scan < n) {
+            var nextNl = src.indexOf("\n", scan);
+            var lineEnd = nextNl < 0 ? n : nextNl;
+            var rawLine = src.slice(scan, lineEnd);
+            var trimmed = rawLine.replace(/^ {0,3}/, "");
+            if (trimmed.length >= fLen && trimmed.slice(0, fLen) === fCh.repeat(fLen) && new RegExp("^" + fCh + "{" + fLen + ",}\\s*$").test(trimmed)) {
+              fenceEnd = nextNl < 0 ? n : nextNl + 1;
+              break;
+            }
+            scan = nextNl < 0 ? n : nextNl + 1;
+          }
+          out.push(src.slice(i, fenceEnd));
+          i = fenceEnd;
+          bufStart = i;
+          continue;
+        }
+      }
+    }
+    // 跳过行内代码 `...`
+    if (src.charAt(i) === "`" && !isEscaped(src, i)) {
+      var ticks = 0;
+      while (i + ticks < n && src.charAt(i + ticks) === "`") ticks++;
+      var closeTicks = src.indexOf("`".repeat(ticks), i + ticks);
+      if (closeTicks >= 0) {
+        // 确保闭合反引号数精确匹配
+        var k = i + ticks;
+        var matched = -1;
+        while (k < n) {
+          if (src.charAt(k) === "`") {
+            var run = 0;
+            while (k + run < n && src.charAt(k + run) === "`") run++;
+            if (run === ticks) { matched = k + run; break; }
+            k += run;
+            continue;
+          }
+          k++;
+        }
+        if (matched > 0) {
+          flushText(i);
+          out.push(src.slice(i, matched));
+          i = matched;
+          bufStart = i;
+          continue;
+        }
+      }
+      i += ticks;
+      continue;
+    }
+    i++;
+  }
+  flushText(n);
+  return { text: out.join(""), items: items };
+}
+
+function restoreMarkdownMath(htmlStr, items) {
+  if (!items || !items.length) return htmlStr;
+  return htmlStr
+    .replace(/<p>\s*XGENTMATHBLOCK(\d+)END\s*<\/p>/g, function (_, idx) {
+      var item = items[Number(idx)];
+      return item ? '<div class="xg-math-src xg-math-display">' + escapeHtml(item.tex) + "</div>" : "";
+    })
+    .replace(/XGENTMATHBLOCK(\d+)END/g, function (_, idx) {
+      var item = items[Number(idx)];
+      return item ? '<div class="xg-math-src xg-math-display">' + escapeHtml(item.tex) + "</div>" : "";
+    })
+    .replace(/XGENTMATHINLINE(\d+)END/g, function (_, idx) {
+      var item = items[Number(idx)];
+      return item ? '<span class="xg-math-src xg-math-inline">' + escapeHtml(item.tex) + "</span>" : "";
+    });
+}
+
+function renderMarkdown(src) {
+  var protectedMath = protectMarkdownMath(src);
+  var rendered;
+  if (window.marked && marked.parse) {
+    try { rendered = marked.parse(protectedMath.text); } catch (e) { rendered = escapeHtml(protectedMath.text).replace(/\n/g, "<br>"); }
+  } else {
+    rendered = escapeHtml(protectedMath.text).replace(/\n/g, "<br>");
+  }
+  return restoreMarkdownMath(rendered, protectedMath.items);
 }
 
 function renderText(text, parseMode) {
@@ -218,4 +448,4 @@ function renderBubbleBody(role, text, parseMode, webDisplay) {
 }
 
 
-export {svgIcon,escapeHtml,highlightCode,sanitizeHtml,htmlWithLineBreaks,renderMarkdown,renderText,renderBubbleBody};
+export {svgIcon,escapeHtml,highlightCode,sanitizeHtml,htmlWithLineBreaks,splitMathSegments,renderMarkdown,renderText,renderBubbleBody};
