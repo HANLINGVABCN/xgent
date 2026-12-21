@@ -477,22 +477,35 @@ tg-spoiler.revealed { color:inherit; background:transparent; }
 .bubble .xg-math-display > .katex-display { margin:0; }
 .bubble .katex { font-size:1.05em; color:inherit; }
 
-/* Mermaid diagrams */
-.mermaid-wrap .mermaid-stage { display:flex; justify-content:center; align-items:center; padding:16px 14px; overflow-x:auto; background:var(--surface); color:var(--text); cursor:zoom-in; }
+/* Mermaid diagrams — aligned with .visual-page card chrome, keeping zoom/pan modal */
+.bubble .code-block-wrap.visual-page.mermaid-wrap { width:100%; max-width:100%; margin:10px 0; border:1px solid var(--line); border-radius:10px; background:var(--surface); color:var(--text); box-shadow:none; }
+.mermaid-wrap > header { background:var(--surface); color:var(--text); }
+.mermaid-wrap > header .code-btn { display:inline-flex; align-items:center; justify-content:center; gap:4px; width:auto; height:auto; min-height:24px; padding:2px 6px; border:1px solid var(--line); border-radius:6px; background:var(--surface); color:var(--text-2); font:500 11px/18px var(--font); }
+.mermaid-wrap > header .code-btn .icon { width:13px; height:13px; }
+.mermaid-wrap > header .code-btn.visual-page-icon { display:grid; place-items:center; width:26px; height:24px; min-height:24px; padding:3px; border-color:transparent; background:transparent; }
+.mermaid-wrap > header .code-btn:hover { color:var(--accent); background:var(--accent-soft); }
+.mermaid-wrap > header .code-btn.visual-page-icon[aria-pressed="true"] { color:var(--accent); background:var(--accent-soft); }
+.mermaid-wrap > header .code-btn.copied,.mermaid-wrap > header .code-btn.done { color:var(--ok); border-color:color-mix(in srgb,var(--ok) 45%,var(--line)); }
+.mermaid-wrap > header .code-btn[hidden] { display:none; }
+.mermaid-wrap .mermaid-viewport { height:auto; min-height:0; overflow:hidden; background:var(--surface-2); border-radius:0 0 9px 9px; }
+.mermaid-wrap .mermaid-stage { display:flex; justify-content:center; align-items:center; padding:18px 16px; overflow-x:auto; background:var(--surface-2); color:var(--text); cursor:zoom-in; }
+.mermaid-wrap .mermaid-stage[hidden] { display:none; }
 .mermaid-wrap .mermaid-stage svg { display:block; max-width:100%; height:auto; }
-.mermaid-wrap .mermaid-note { padding:6px 13px; border-bottom:1px solid var(--code-line); background:color-mix(in srgb,var(--code-header) 70%,transparent); color:color-mix(in srgb,var(--code-fg) 62%,transparent); font-size:var(--font-xs); }
-.mermaid-modal { width:min(94vw,1160px); height:min(88dvh,820px); max-width:none; max-height:none; margin:auto; padding:0; border:1px solid var(--line); border-radius:14px; background:var(--surface); color:var(--text); box-shadow:var(--shadow-3,0 24px 64px rgba(0,0,0,.35)); overflow:hidden; }
+.bubble .mermaid-wrap pre.visual-page-source.mermaid-source { height:auto; max-height:360px; padding:14px 16px; background:var(--surface-2); color:var(--text); contain:none; }
+.bubble .mermaid-wrap pre.visual-page-source.mermaid-source[hidden] { display:none; }
+.mermaid-modal { width:min(94vw,1160px); height:min(88dvh,820px); max-width:none; max-height:none; margin:auto; padding:0; border:1px solid var(--line); border-radius:10px; background:var(--surface); color:var(--text); box-shadow:var(--shadow-float,0 24px 64px rgba(0,0,0,.35)); overflow:hidden; }
 .mermaid-modal[open] { display:flex; flex-direction:column; }
-.mermaid-modal::backdrop { background:rgba(0,0,0,.62); backdrop-filter:blur(4px); }
-.mermaid-modal-bar { display:flex; align-items:center; justify-content:space-between; gap:10px; padding:10px 14px; border-bottom:1px solid var(--line); background:var(--surface-2); flex:0 0 auto; }
-.mermaid-modal-title { font-size:var(--font-sm); font-weight:600; color:var(--text); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
-.mermaid-modal-tools { display:flex; align-items:center; gap:4px; flex-wrap:wrap; }
-.mermaid-modal-btn { display:inline-flex; align-items:center; justify-content:center; gap:4px; min-width:28px; height:28px; padding:0 8px; border:1px solid var(--line); border-radius:7px; background:var(--surface); color:var(--text-2); font-size:var(--font-xs); cursor:pointer; transition:background var(--t),color var(--t); }
+.mermaid-modal::backdrop { background:rgba(12,17,30,.68); }
+.mermaid-modal-bar { display:flex; align-items:center; justify-content:space-between; gap:8px; min-height:36px; padding:5px 12px; border-bottom:1px solid var(--line); background:var(--surface); flex:0 0 auto; }
+.mermaid-modal-title { font-size:12.5px; font-weight:550; color:var(--text); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.mermaid-modal-tools { display:flex; align-items:center; gap:5px; flex-wrap:wrap; }
+.mermaid-modal-btn { display:inline-flex; align-items:center; justify-content:center; gap:4px; min-width:26px; height:24px; padding:0 7px; border:1px solid var(--line); border-radius:6px; background:var(--surface); color:var(--text-2); font-size:11px; line-height:18px; cursor:pointer; transition:background var(--t),color var(--t); }
 .mermaid-modal-btn .icon { width:13.5px; height:13.5px; }
-.mermaid-modal-btn:hover { background:var(--surface-3); color:var(--text); }
+.mermaid-modal-btn:hover { color:var(--accent); background:var(--accent-soft); }
+.mermaid-modal-btn.mermaid-modal-close { width:26px; padding:0; border-color:transparent; background:transparent; }
 .mermaid-modal-btn.copied { color:var(--ok); }
-.mermaid-modal-zoom { min-width:44px; text-align:center; font:500 var(--font-xs)/1 var(--mono); color:var(--text-2); }
-.mermaid-modal-viewport { flex:1 1 auto; display:flex; align-items:center; justify-content:center; overflow:hidden; padding:24px; background:var(--bg); cursor:grab; touch-action:none; }
+.mermaid-modal-zoom { min-width:42px; text-align:center; font:500 11px/1 var(--mono); color:var(--text-2); }
+.mermaid-modal-viewport { flex:1 1 auto; display:flex; align-items:center; justify-content:center; overflow:hidden; padding:24px; background:var(--surface-2); cursor:grab; touch-action:none; }
 .mermaid-modal-viewport.dragging { cursor:grabbing; }
 .mermaid-modal-canvas { transform-origin:center center; transition:transform .06s linear; }
 .mermaid-modal-viewport.dragging .mermaid-modal-canvas { transition:none; }
