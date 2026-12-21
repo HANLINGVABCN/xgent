@@ -64,7 +64,10 @@ async def actual_tui(cli, scenario='routing'):
                     await asyncio.sleep(delay)
                 async def wait_for(predicate, timeout=6):
                     for _ in range(int(timeout/.05)):
-                        if predicate():
+                        result = predicate()
+                        if asyncio.iscoroutine(result):
+                            result = await result
+                        if result:
                             return
                         await asyncio.sleep(.05)
                     raise AssertionError('Timed out: ' + str(screen.model.render_rows())[:500])
@@ -214,40 +217,55 @@ async def actual_tui(cli, scenario='routing'):
                     elif scenario == 'management':
                         from prompt_toolkit.formatted_text import to_formatted_text
                         async def click(label):
-                            for control in app.layout.find_all_controls():
-                                value = getattr(control, 'text', '')
-                                try:
-                                    text = ''.join(part[1] for part in to_formatted_text(value))
-                                except Exception:
-                                    continue
-                                if text.strip().strip('<>').strip() == label:
-                                    app.layout.focus(control)
-                                    await keys('\r', .4)
-                                    return
-                            raise AssertionError('Button not found: ' + label)
+                            target = None
+                            async def _find():
+                                nonlocal target
+                                for control in app.layout.find_all_controls():
+                                    value = getattr(control, 'text', '')
+                                    try:
+                                        text = ''.join(part[1] for part in to_formatted_text(value))
+                                    except Exception:
+                                        continue
+                                    if text.strip().strip('<>').strip() == label:
+                                        target = control
+                                        return True
+                                return False
+                            await wait_for(_find)
+                            app.layout.focus(target)
+                            await keys('\r', .4)
+                            return
                         await keys('管理时保留草稿')
                         await keys('\x1bOS', .3)
                         await keys('\x1b[Z', .2)
                         await keys('终端 B\r', .2)
                         await click('管理')
                         await click('重命名')
-                        assert app.current_buffer.name == 'conversation-name'
+                        await wait_for(lambda: app.current_buffer.name == 'conversation-name')
                         await keys('\x01\x0b\r', .3)
                         assert app.current_buffer.name == 'conversation-name' and app.current_buffer.text == ''
                         await keys('已改名的终端 B\r', .5)
-                        assert (await db.get_session(b))['name'] == '已改名的终端 B'
+                        async def _name_updated():
+                            row = await db.get_session(b)
+                            return bool(row and row['name'] == '已改名的终端 B')
+                        await wait_for(_name_updated)
                         assert work.selected == a
                         await click('管理')
                         await click('重置上下文')
                         generation = (await db.get_session(b))['generation']
                         await click('确认重置')
-                        assert (await db.get_session(b))['generation'] != generation
+                        async def _gen_changed():
+                            row = await db.get_session(b)
+                            return bool(row and row['generation'] != generation)
+                        await wait_for(_gen_changed)
                         with bind_conversation(await manager.resolve(b, selector='terminal')):
                             assert 'B 的独立历史' in str(await db.get_display_history(0))
                             assert not await db.get_conversation_messages()
                         await click('管理')
                         await click('归档')
-                        assert (await db.get_session(b))['archived']
+                        async def _archived():
+                            row = await db.get_session(b)
+                            return bool(row and row['archived'])
+                        await wait_for(_archived)
                         await click('已归档')
                         await click('管理')
                         await click('永久删除')
