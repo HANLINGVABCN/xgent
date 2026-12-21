@@ -65,6 +65,71 @@ from xgent_app.ui_history import (
     replay_ui_context, ui_operation, validated_button, without_ui_history,
 )
 from xgent_app.web_media import build_media_presentation, current_media_presentation, media_presentation_scope
+from xgent_app.global_recorder import GlobalRecorderMixin
+from xgent_app.artifact_manager import ArtifactManagerMixin
+from xgent_app.updater import (
+    apply_project_update_impl as _apply_project_update_impl,
+    backup_local_custom_dirs_impl as _backup_local_custom_dirs_impl,
+    build_update_download_request_impl as _build_update_download_request_impl,
+    clear_search_api_key_impl as _clear_search_api_key_impl,
+    clear_update_github_token_impl as _clear_update_github_token_impl,
+    clear_web_password_impl as _clear_web_password_impl,
+    download_and_apply_project_update_impl as _download_and_apply_project_update_impl,
+    format_update_download_error_impl as _format_update_download_error_impl,
+    get_update_source_label_impl as _get_update_source_label_impl,
+    github_api_status as _github_api_status,
+    github_repo_api_url,
+    is_test_update_source_impl as _is_test_update_source_impl,
+    mask_search_api_key,
+    mask_update_github_token,
+    mask_web_password,
+    persist_search_api_key_impl as _persist_search_api_key_impl,
+    persist_update_github_token_impl as _persist_update_github_token_impl,
+    persist_web_password_impl as _persist_web_password_impl,
+    read_web_password_hash_impl as _read_web_password_hash_impl,
+    set_update_source_impl as _set_update_source_impl,
+    should_apply_update_file_impl as _should_apply_update_file_impl,
+    should_send_github_update_token,
+    update_env_values_impl as _update_env_values_impl,
+    verify_update_github_token_impl as _verify_update_github_token_impl,
+)
+from xgent_app.media_pipeline import (
+    DATA_MEDIA_MARKDOWN_RE,
+    DATA_MEDIA_URL_RE,
+    EXTERNAL_MEDIA_SPEAKER,
+    INLINE_MEDIA_PREFIXES,
+    MEDIA_GENERATION_TIMEOUT,
+    _MEDIA_AUTOSAVE_NOTICE_RE,
+    append_external_media_notices_to_response_impl as _append_external_media_notices_to_response_impl,
+    append_media_autosave_notices_impl as _append_media_autosave_notices_impl,
+    artifact_caption_impl as _artifact_caption_impl,
+    build_external_media_output_impl as _build_external_media_output_impl,
+    build_external_media_prompt,
+    build_generated_media_reply_text_impl as _build_generated_media_reply_text_impl,
+    build_media_artifact,
+    build_media_autosave_notice,
+    build_media_autosave_notice_text_impl as _build_media_autosave_notice_text_impl,
+    build_media_continuation_message_impl as _build_media_continuation_message_impl,
+    build_media_reply_text_impl as _build_media_reply_text_impl,
+    build_media_result_notice_impl as _build_media_result_notice_impl,
+    contains_inline_generated_media,
+    extension_for_mime as _extension_for_mime,
+    extract_inline_generated_media_impl as _extract_inline_generated_media_impl,
+    fit_media_caption,
+    generate_media_with_provider_impl as _generate_media_with_provider_impl,
+    generated_image_metadata_impl as _generated_image_metadata_impl,
+    has_media_artifacts,
+    image_content_fingerprint as _image_content_fingerprint,
+    make_generated_reply_persistence_impl as _make_generated_reply_persistence_impl,
+    media_caption_body as _media_caption_body,
+    media_kind_from_mime,
+    run_default_media_generation_impl as _run_default_media_generation_impl,
+    run_media_protocol_impl as _run_media_protocol_impl,
+    save_inline_generated_media_impl as _save_inline_generated_media_impl,
+    send_generated_media_artifacts_impl as _send_generated_media_artifacts_impl,
+    send_generated_media_artifacts_inner_impl as _send_generated_media_artifacts_inner_impl,
+    send_generated_media_file_to_user,
+)
 # 记录来源标记：写进每条 global_messages 的 metadata.src。
 # CLI 与服务端是两个进程、只共享数据库；服务端的网页观察者（idle.py 的
 # _web_external_record_watcher）靠它区分"本进程写的（SSE 已直发，跳过）"和
@@ -137,804 +202,91 @@ configure_ui_history(
 )
 
 
-class GlobalRecorder:
+class GlobalRecorder(GlobalRecorderMixin):
     """始终记录所有操作（无论什么模式）"""
 
-    @staticmethod
-    async def record(msg_type: str, role: str, content: str,
-                     chat_id: Optional[int] = None, user_id: Optional[int] = None,
-                     session_id: Optional[str] = None, metadata: Optional[Dict[str, Any]] = None,
-                     stop_event: Optional[asyncio.Event] = None):
-        """记录消息到全局表 - 始终记录。
+    _ns = globals()
 
-        普通记录失败只记日志；附件关联是完整上下文的必要条件，必须写入成功。
-        """
-        from xgent_app.message_policy import stamp_record_metadata
-        stamped_metadata = stamp_record_metadata(msg_type, role, metadata)
-        from xgent_app.presentation import record_presentation, current_turn
-        presentation = record_presentation(msg_type, content)
-        if presentation is not None:
-            stamped_metadata.setdefault('presentation', presentation)
-        turn = current_turn()
-        if msg_type == MessageType.AGENT_RESULT and turn and turn.active_operation:
-            progress = turn.operation_messages.get(turn.active_operation.get('sequence'))
-            if progress is not None and not progress.finalized:
-                outbox = getattr(progress.bot, 'outbox', None) or get_web_outbox()
-                if outbox is not None:
-                    stamped_metadata.setdefault('web_live', {'epoch': outbox.snapshot()['epoch'],
-                                                            'message_ids': [progress.message_id]})
-        stamped_metadata.setdefault('src', _RECORDER_SOURCE_ID)
-        if current_scope().run_id:
-            stamped_metadata.setdefault('run_id', current_scope().run_id)
-        if turn is not None:
-            stamped_metadata.setdefault('reply_group_id', turn.reply_group_id)
-        if current_scope().telegram_delivery is False:
-            stamped_metadata['telegram_route_enabled'] = False
-        if current_scope().origin == 'telegram':
-            from xgent_app.telegram_records import source_bot_id
-            stamped_metadata.setdefault('telegram_source_bot_id', source_bot_id())
-        ui_generation = active_ui_generation()
-        if ui_generation is not None:
-            stamped_metadata.setdefault('ui_generation', ui_generation)
-        rowid = None
-        try:
-            db = await BotMemoryDB.get_instance()
-            rowid = await db.record_global_message(
-                chat_id=chat_id or BotConfig.AUTHORIZED_USER_ID,
-                user_id=user_id or 0,
-                msg_type=msg_type,
-                role=role,
-                content=content,
-                session_id=session_id or current_scope().conversation_id,
-                metadata=stamped_metadata,
-                **({'stop_event': stop_event} if stop_event is not None else {}),
-            )
-        except Exception as e:
-            if isinstance(e, (UiHistoryError, ConversationError)):
-                raise
-            if 'compression_job_id' in stamped_metadata:
-                raise CompressionError(f"恢复回复写入失败：{e}") from e
-            if 'attachments' in stamped_metadata or 'model_context' in stamped_metadata:
-                raise AttachmentContextError(f"附件关联写入失败，未调用模型：{e}") from e
-            logger.error(f"全局消息记录失败（已忽略，不中断主流程）: {e}")
-
-        from xgent_app.tool_context import active_tool_result
-        tool_scope = active_tool_result.get()
-        if tool_scope is not None and msg_type in {
-            MessageType.AGENT_RESULT, MessageType.MEDIA_REPLY,
-            MessageType.USER_FILE, MessageType.USER_PHOTO,
-        }:
-            if rowid is None:
-                raise AttachmentContextError('工具结果留存失败，未调用下一轮模型。')
-            tool_scope.row_ids.append(rowid)
-        turn = current_turn()
-        if turn is not None and rowid is not None:
-            if msg_type==MessageType.AGENT_RESULT and turn.active_operation and stamped_metadata.get('presentation',{}).get('operation'):
-                turn.active_operation['result_record_id']=rowid
-            if not hasattr(turn, 'record_ids'):
-                turn.record_ids = {}
-            if not hasattr(turn, 'record_contents'):
-                turn.record_contents = {}
-            turn.record_ids[msg_type] = rowid
-            turn.record_contents[msg_type] = str(content)
-        if turn is not None and msg_type in {MessageType.AI_REPLY, MessageType.MEDIA_REPLY, MessageType.AGENT_RESULT, 'presentation_note', MessageType.RUNTIME_ERROR}:
-            turn.last_record_id = rowid
-        if msg_type == MessageType.AI_REPLY:
-            if turn is not None:
-                turn.saved_reply(rowid)
-            return rowid
-        try:
-            write_model_trace("operation", {
-                "msg_type": msg_type,
-                "role": role,
-                "chat_id": chat_id or BotConfig.AUTHORIZED_USER_ID,
-                "user_id": user_id or 0,
-                "session_id": session_id or current_scope().conversation_id,
-                "content": content,
-                "metadata": metadata,
-            })
-        except Exception as e:
-            logger.error(f"trace 记录失败（已忽略，不中断主流程）: {e}")
-        return rowid
-
-    @staticmethod
-    async def record_error(error, chat_id=None, *, source='runtime', detail=None, display_metadata=None):
-        """Persist user-visible failures before delivery; don't record them as AI replies.
-
-        Same exception propagation is recorded once per chat. Its normalized text
-        is reused by outer transport handlers. Raw/omitted details never enter the row.
-        """
-        from xgent_app.error_reporting import error_text, error_context
-        context = error_context()
-        chat_id = chat_id or (context[0] if context else BotConfig.AUTHORIZED_USER_ID)
-        saved = getattr(error, '_xgent_error_record', None)
-        if isinstance(saved, tuple) and saved[0] == chat_id:
-            return saved[1]
-        raw = detail if detail is not None else (format_provider_exception(error) if isinstance(error, BaseException) else str(error))
-        text = error_text(redact_sensitive_text(str(raw)))
-        if not text.startswith('⚠️ '):
-            text = '⚠️ ' + text
-        metadata = {**(display_metadata or {}), 'error_source': source, 'error_type': type(error).__name__ if isinstance(error, BaseException) else 'reported_error',
-                    'display': {'content': text, 'parse_mode': None}}
-        if source in {'model_stream', 'model_background', 'model_nonstream', 'model_empty', 'model_timeout'}:
-            from xgent_app.conversations import reply_generation_snapshot
-            metadata['model_error'] = True
-            generation = reply_generation_snapshot()
-            if generation:
-                metadata.setdefault('ai_generation', generation)
-        if source in {'web_menu', 'workbench'}:
-            metadata['ui_only'] = True
-        if context and context[0] == chat_id:
-            metadata['ui_generation'] = context[1]
-        try:
-            row_id = await GlobalRecorder.record(MessageType.RUNTIME_ERROR, 'user', text,
-                                                  chat_id=chat_id, metadata=metadata)
-            if row_id is not None and isinstance(error, BaseException):
-                try: error._xgent_error_record = (chat_id, text, row_id)
-                except Exception: pass
-        except UiHistoryError:
-            # A concurrent clear must not put an old failed turn into new memory,
-            # including a second report in the outer transport after scope exit.
-            if isinstance(error, BaseException):
-                try: error._xgent_error_record = (chat_id, text, None)
-                except Exception: pass
-        except Exception as record_exc:
-            logger.error('错误记录写入失败: %s', redact_sensitive_text(str(record_exc)))
-        return text
-
-    @staticmethod
-    async def record_user_message(content: str, msg_type: str = MessageType.USER_TEXT,
-                                   chat_id: Optional[int] = None,
-                                   metadata: Optional[Dict[str, Any]] = None):
-        """记录用户消息。metadata 可带 origin=cli-chat（CLI 对话文本）：
-        服务端跨端观察者据此把这句话镜像到 Telegram，状态机输入不带
-        标记、不镜像——与 Telegram 端"配置过程不进聊天流"的语义一致。"""
-        return await GlobalRecorder.record(
-            msg_type=msg_type,
-            role='user',
-            content=content,
-            chat_id=chat_id,
-            user_id=BotConfig.AUTHORIZED_USER_ID,
-            metadata=metadata
-        )
-
-    @staticmethod
-    async def record_attachment_message(content: str, msg_type: str, chat_id: int,
-                                        attachments: List[Dict[str, Any]],
-                                        generation: Optional[int] = None,
-                                        metadata: Optional[Dict[str, Any]] = None):
-        if not attachments:
-            raise AttachmentContextError("附件列表为空，未调用模型。")
-        metadata = dict(metadata or {})
-        metadata.setdefault('attachment_received_at_ns', time.time_ns())
-        if generation is None:
-            db = await BotMemoryDB.get_instance()
-            generation = await db.get_attachment_generation()
-        row_id = await GlobalRecorder.record_user_message(
-            content, msg_type, chat_id, metadata={
-                **metadata, 'attachments': attachments,
-                'attachment_generation': generation,
-            },
-        )
-        if row_id is None:
-            raise AttachmentContextError("附件关联未成功保存，未调用模型。")
-        from xgent_app.attachment_versions import confirm_upload_received
-        confirm_upload_received()
-        if current_scope().origin == 'telegram':
-            # Native user media must reach Web before its AI reply. Use the same
-            # durable descriptor as history, not a raw model file-index string.
-            try:
-                outbox = get_web_outbox() or globals().get('_web_external_outbox')
-                if outbox is not None:
-                    db = await BotMemoryDB.get_instance()
-                    row = await db.get_display_message(row_id)
-                    if row is not None:
-                        message = await asyncio.to_thread(build_history_message, row,
-                            ArtifactManager.ROOT_DIR, AgentExecutor.WORK_DIR)
-                        if generation == await db.get_attachment_generation():
-                            frame = {**message, 'type': 'record_snapshot', 'record_id': row_id,
-                                     'text': message['content'], 'ui_generation': generation}
-                            frame.pop('content', None)
-                            outbox.put(frame)
-            except Exception:
-                logger.warning('Telegram 用户附件网页同步失败，历史记录仍可读取', exc_info=True)
-        return row_id
-    
-    @staticmethod
-    async def record_ai_reply(content: str, chat_id: Optional[int] = None,
-                              metadata: Optional[Dict[str, Any]] = None,
-                              stop_event: Optional[asyncio.Event] = None,
-                              provider: Optional[str] = None,
-                              model: Optional[str] = None):
-        """Keep a display snapshot separate from the original model-visible text."""
-        metadata = {'generated_media_processed': True, **(metadata or {})}
-        from xgent_app.tool_calls import current_session
-        session = current_session()
-        if session is not None:
-            metadata.setdefault('agent_call_mode', session.mode)
-        if metadata.get('native_calls'):
-            from xgent_app.native_rendering import segments
-            pieces = segments(content, metadata['native_calls'])
-            metadata.setdefault('display', {'content': '\n'.join(markdown_to_telegram_html(s['text'])
-                if s['kind'] == 'markdown' else s['text'] for s in pieces), 'parse_mode': 'HTML'})
-            metadata.setdefault('web_display', {'version': 1, 'segments': pieces, 'presentation_mode': 'folded'})
-        if provider or model:
-            metadata.setdefault('ai_generation', {
-                'provider': str(provider or ''), 'model': str(model or ''),
-                'generated_at': time.time(),
-            })
-        if 'display' not in metadata:
-            display = (_folded_display_html(content) if _should_hide_protocol_blocks()
-                       else markdown_to_telegram_html(content))
-            metadata['display'] = {'content': display, 'parse_mode': 'HTML'}
-        if 'web_display' not in metadata:
-            from xgent_app.web_display import build_web_display
-            metadata['web_display'] = build_web_display(content, fold=True, mode=_presentation_mode(),
-                presentation={'agent_call_mode': metadata.get('agent_call_mode')})
-        return await GlobalRecorder.record(
-            msg_type=MessageType.AI_REPLY,
-            role='assistant',
-            content=content,
-            chat_id=chat_id,
-            metadata=metadata,
-            **({'stop_event': stop_event} if stop_event is not None else {}),
-        )
-
-    @staticmethod
-    async def record_token_usage(content: str, chat_id: Optional[int] = None,
-                                 usage: Optional[Dict[str, Any]] = None,
-                                 model: Optional[str] = None, *, parent_record_id: Optional[int] = None,
-                                 associate_reply: bool = True, elapsed_seconds: Optional[float] = None):
-        """记录 token 用量提示。须在 record_ai_reply 之后调用，保证 timestamp 晚于正文，
-        刷新后顺序为「输出 + tokens」而非反序。usage/model 存进 metadata 供 token 统计。"""
-        metadata = None
-        if usage or model:
-            metadata = {}
-            if model:
-                metadata['model'] = model
-            if usage:
-                meta_usage = {}
-                for _k in ('input_tokens', 'output_tokens', 'cached_tokens',
-                           'reasoning_tokens', 'visible_output_tokens', 'total_tokens'):
-                    _v = usage.get(_k)
-                    if _v is not None:
-                        meta_usage[_k] = _v
-                if meta_usage:
-                    metadata['usage'] = meta_usage
-        from xgent_app.presentation import current_turn
-        parent = None
-        if associate_reply and (current_turn() is None or current_turn().active_reply is None):
-            db = await BotMemoryDB.get_instance()
-            cursor=await (await db._get_conn()).execute(
-                "SELECT * FROM global_messages WHERE session_id=? AND msg_type='ai_reply' AND withdrawn=0 "
-                + ('AND id=?' if parent_record_id is not None else 'ORDER BY id DESC LIMIT 1'),
-                (current_scope().conversation_id,parent_record_id) if parent_record_id is not None else (current_scope().conversation_id,))
-            parent=await cursor.fetchone();await cursor.close()
-            if parent:
-                metadata=dict(metadata or {})
-                metadata['presentation']={'version':1,'kind':'token_usage','reply_record_id':parent['id']}
-        rowid = await GlobalRecorder.record(
-            msg_type=MessageType.TOKEN_USAGE,
-            role='assistant',
-            content=content,
-            chat_id=chat_id,
-            metadata=metadata
-        )
-        if rowid is not None and parent is not None and metadata.get('usage'):
-            from xgent_app.presentation import metadata_dict
-            saved = dict(parent)
-            parent_meta = metadata_dict(saved.get('metadata'))
-            facts = parent_meta.setdefault('presentation', {'version':1,'kind':'ai_reply','mode':'folded'})
-            facts.update(usage=metadata['usage'],model=metadata.get('model') or '')
-            if elapsed_seconds is not None:
-                facts['elapsed_seconds'] = elapsed_seconds
-            await db.backfill_attachment_metadata(saved['id'],saved.get('metadata'),parent_meta)
-        # 双写：global_messages 行只作聊天历史显示；统计以独立表为准，
-        # 清空对话记忆不会再丢用量数据。旁路失败只记日志，不中断对话。
-        if metadata and (metadata.get('model') or metadata.get('usage')):
-            try:
-                db = await BotMemoryDB.get_instance()
-                await db.add_token_stat(
-                    model=metadata.get('model') or '',
-                    usage=metadata.get('usage') or {},
-                    ts=time.time(),
-                    source_rowid=rowid,
-                )
-            except Exception as e:
-                logger.error(f"token 用量统计写入失败（已忽略，不中断主流程）: {e}")
-        return rowid
-
-    @staticmethod
-    async def record_media_reply(content: str, chat_id: Optional[int] = None,
-                                 metadata: Optional[Dict[str, Any]] = None):
-        """记录外部媒体模块回复，避免和聊天AI混成同一个说话人。"""
-        return await GlobalRecorder.record(
-            msg_type=MessageType.MEDIA_REPLY,
-            role='media_module',
-            content=content,
-            chat_id=chat_id,
-            metadata={'generated_media_processed': True, **(metadata or {})},
-        )
-    
-    @staticmethod
-    async def record_system_op(operation: str, details: Optional[Dict[str, Any]] = None, chat_id: Optional[int] = None):
-        """记录系统操作"""
-        await GlobalRecorder.record(
-            msg_type=MessageType.SYSTEM_OP,
-            role='system',
-            content=operation,
-            chat_id=chat_id,
-            metadata={'ui_audit': True, **(details or {})}
-        )
-
-    @staticmethod
-    async def record_system_message(content: str, chat_id: Optional[int] = None,
-                                     metadata: Optional[Dict[str, Any]] = None):
-        """记录系统消息到 AI 可见的上下文（操作结果/确认信息）。
-
-        与 record_system_op 的区别：record_system_op 记录操作本身（如"导出全部数据"），
-        record_system_message 记录操作结果（如"✅ 已成功导出..."），让 AI 能看到用户已完成
-        的操作结果，避免重复询问。
-        """
-        return await GlobalRecorder.record(
-            msg_type=MessageType.SYSTEM_OP,
-            role='system',
-            content=content,
-            chat_id=chat_id,
-            metadata=metadata,
-        )
-    
-    @staticmethod
-    async def record_button_click(button_data: str, chat_id: Optional[int] = None):
-        """记录按钮点击"""
-        await GlobalRecorder.record(
-            msg_type=MessageType.BUTTON_CLICK,
-            role='user',
-            content=f"点击按钮: {button_data}",
-            chat_id=chat_id,
-            user_id=BotConfig.AUTHORIZED_USER_ID
-        )
 
 # --- ☆ 工具函数 ☆ ---
 def safe_text(text: Any) -> str:
     return html.escape(str(text)) if text else ""
 
-def should_apply_update_file(rel_path: str, overwrite_local_custom_files: bool = True) -> bool:
-    rel_path = rel_path.replace("\\", "/").strip("/")
-    if not rel_path or rel_path.startswith("../") or "/../" in rel_path:
-        return False
 
-    parts = [part for part in rel_path.split("/") if part]
-    if not parts:
-        return False
-    # 私有 skill 永不覆盖：无论保留/覆盖模式，skill-private/ 下的文件都跳过。
-    # 这些是每个部署实例的自定义 skill，更新里也不会含它们，但显式跳过更安全。
-    if parts[0] == "skill-private":
-        return False
-    if not overwrite_local_custom_files and parts[0] in UPDATE_LOCAL_CUSTOM_DIRS:
-        return False
-    if parts[0] in UPDATE_SKIP_NAMES:
-        return False
-    if any(part in UPDATE_SKIP_NAMES for part in parts):
-        return False
-    if any(rel_path.endswith(suffix) for suffix in UPDATE_SKIP_SUFFIXES):
-        return False
-    return True
+def should_apply_update_file(rel_path: str, overwrite_local_custom_files: bool = True) -> bool:
+    return _should_apply_update_file_impl(globals(), rel_path, overwrite_local_custom_files=overwrite_local_custom_files)
+
 
 def backup_local_custom_dirs() -> Optional[str]:
-    existing_dirs = [
-        (dir_name, os.path.join(PROJECT_ROOT, dir_name))
-        for dir_name in UPDATE_LOCAL_CUSTOM_DIRS
-        if os.path.isdir(os.path.join(PROJECT_ROOT, dir_name))
-    ]
-    if not existing_dirs:
-        return None
+    return _backup_local_custom_dirs_impl(globals())
 
-    os.makedirs(UPDATE_BACKUP_DIR, exist_ok=True)
-    backup_dir = os.path.join(
-        UPDATE_BACKUP_DIR,
-        "custom_" + datetime.now().strftime("%Y%m%d_%H%M%S")
-    )
-    if os.path.exists(backup_dir):
-        backup_dir = f"{backup_dir}_{uuid.uuid4().hex[:6]}"
-
-    os.makedirs(backup_dir, exist_ok=False)
-    for dir_name, source_dir in existing_dirs:
-        shutil.copytree(source_dir, os.path.join(backup_dir, dir_name))
-    return to_display_path(backup_dir)
 
 def update_env_values(values: Dict[str, str]):
-    env_path = str(DATA_PATHS.env)
-    existing_lines: List[str] = []
-    if os.path.exists(env_path):
-        with open(env_path, "r", encoding="utf-8", errors="ignore") as f:
-            existing_lines = f.read().splitlines()
+    return _update_env_values_impl(globals(), values)
 
-    keys = set(values)
-    next_lines = []
-    for line in existing_lines:
-        stripped = line.lstrip()
-        if not stripped or stripped.startswith("#") or "=" not in stripped:
-            next_lines.append(line)
-            continue
-        key = stripped.split("=", 1)[0].strip()
-        if key not in keys:
-            next_lines.append(line)
-
-    if next_lines and next_lines[-1].strip():
-        next_lines.append("")
-    for key, value in values.items():
-        clean_value = str(value or "").replace("\r", "").replace("\n", "").strip()
-        next_lines.append(f"{key}={clean_value}")
-
-    tmp_path = env_path + ".tmp"
-    with open(tmp_path, "w", encoding="utf-8", newline="\n") as f:
-        f.write("\n".join(next_lines).rstrip() + "\n")
-    with contextlib.suppress(Exception):
-        os.chmod(tmp_path, 0o600)
-    os.replace(tmp_path, env_path)
 
 def set_update_source(update_url: str):
-    update_url = str(update_url or "").replace("\r", "").replace("\n", "").strip()
-    BotConfig.UPDATE_ZIP_URL = update_url or BotConfig.DEFAULT_UPDATE_ZIP_URL
-    os.environ["UPDATE_ZIP_URL"] = BotConfig.UPDATE_ZIP_URL
+    return _set_update_source_impl(globals(), update_url)
+
 
 def is_test_update_source(update_url: str) -> bool:
-    return str(update_url or "").strip() == BotConfig.TEST_UPDATE_ZIP_URL
+    return _is_test_update_source_impl(globals(), update_url)
+
 
 def get_update_source_label(update_url: str) -> str:
-    if is_test_update_source(update_url):
-        return "原 XGent 测试项目"
-    if str(update_url or "").strip() == BotConfig.NORMAL_UPDATE_ZIP_URL:
-        return "XGent 私人项目"
-    return "自定义更新源"
+    return _get_update_source_label_impl(globals(), update_url)
+
 
 def persist_update_github_token(token: str, update_url: Optional[str] = None):
-    token = str(token or "").replace("\r", "").replace("\n", "").strip()
-    if not token:
-        raise ValueError("GitHub Token 不能为空")
-    if update_url:
-        set_update_source(update_url)
-    BotConfig.UPDATE_GITHUB_TOKEN = token
-    os.environ["UPDATE_GITHUB_TOKEN"] = token
-    update_env_values({
-        "UPDATE_GITHUB_TOKEN": token,
-    })
+    return _persist_update_github_token_impl(globals(), token, update_url=update_url)
+
 
 def persist_search_api_key(api_key: str):
-    """把 Tavily Key 写入 .env 并立即生效，无需重启。"""
-    api_key = str(api_key or "").replace("\r", "").replace("\n", "").strip()
-    if not api_key:
-        raise ValueError("搜索 API Key 不能为空")
-    BotConfig.TAVILY_API_KEY = api_key
-    os.environ["TAVILY_API_KEY"] = api_key
-    update_env_values({"TAVILY_API_KEY": api_key})
+    return _persist_search_api_key_impl(globals(), api_key)
 
 
 def clear_search_api_key():
-    """清除已保存的搜索 Key，search-x 会回到未配置提示。"""
-    BotConfig.TAVILY_API_KEY = ""
-    os.environ.pop("TAVILY_API_KEY", None)
-    update_env_values({"TAVILY_API_KEY": ""})
-
-
-def mask_search_api_key(api_key: str) -> str:
-    """只显示尾部 4 位，避免完整 Key 出现在聊天记录里。"""
-    api_key = str(api_key or "").strip()
-    if not api_key:
-        return "未配置"
-    if len(api_key) <= 8:
-        return "*" * len(api_key)
-    return f"{api_key[:6]}...{api_key[-4:]}"
+    return _clear_search_api_key_impl(globals())
 
 
 def clear_update_github_token():
-    """清除已保存的 GitHub Token。"""
-    BotConfig.UPDATE_GITHUB_TOKEN = ""
-    os.environ.pop("UPDATE_GITHUB_TOKEN", None)
-    update_env_values({"UPDATE_GITHUB_TOKEN": ""})
+    return _clear_update_github_token_impl(globals())
 
-
-# --- ☆ Web Chat 密码 ☆ ---
-# 存 PBKDF2 哈希进 SQLite config，不存 .env 明文：
-# xgent_memory.db 在 UPDATE_SKIP_NAMES 里，/update 不会覆盖它。
 
 async def persist_web_password(password: str) -> str:
-    """哈希后落库，返回哈希串。"""
-    password = str(password or "").strip()
-    if not password:
-        raise ValueError("密码不能为空")
-    if len(password) < 6:
-        raise ValueError("密码至少 6 位")
-    digest = web_auth.hash_password(password)
-    await UserDataManager.save_config(WEB_PASSWORD_CONFIG_KEY, digest)
-    UserDataManager.set('_web_has_password', True)
-    return digest
+    return await _persist_web_password_impl(globals(), password)
 
 
 async def read_web_password_hash(fresh: bool = False) -> str:
-    """按需读库。哈希不进 UserDataManager 内存快照，避免被顺手打进日志。
-
-    ``fresh=True`` 时绕过 BotMemoryDB 的进程内配置缓存。默认那条路径只在第一次
-    调用时真的读库，之后拿的是缓存——跨进程改密码（CLI / install.sh 写库）在本
-    进程看不见，正是"密码改了但网页还认旧密码"的那半个根因。
-    """
-    db = await BotMemoryDB.get_instance()
-    if fresh:
-        return str(await db.get_config_fresh(WEB_PASSWORD_CONFIG_KEY, '') or '')
-    return str(await db.get_config(WEB_PASSWORD_CONFIG_KEY, '') or '')
+    return await _read_web_password_hash_impl(globals(), fresh=fresh)
 
 
 async def clear_web_password() -> None:
-    await UserDataManager.save_config(WEB_PASSWORD_CONFIG_KEY, '')
-    UserDataManager.set('_web_has_password', False)
-
-
-def mask_web_password(password_hash: str) -> str:
-    return web_auth.mask_password_hash(password_hash)
-
-
-def mask_update_github_token(token: str) -> str:
-    """只显示首尾，避免完整 Token 出现在聊天记录里。"""
-    token = str(token or "").strip()
-    if not token:
-        return "未配置"
-    if len(token) <= 12:
-        return "*" * len(token)
-    return f"{token[:10]}...{token[-4:]}"
-
-
-def _github_api_status(url: str, token: str) -> int:
-    """对 GitHub API 发一次 GET，只返回状态码。"""
-    request = urllib.request.Request(url, headers={
-        "User-Agent": "xgent-telegram-updater",
-        "Accept": "application/vnd.github+json",
-        "Authorization": f"Bearer {token}",
-        "X-GitHub-Api-Version": "2022-11-28",
-    })
-    try:
-        with urllib.request.urlopen(request, timeout=20) as response:
-            return int(response.status)
-    except urllib.error.HTTPError as e:
-        return int(e.code)
+    return await _clear_web_password_impl(globals())
 
 
 def verify_update_github_token(token: str, update_url: str) -> Dict[str, Any]:
-    """分两步验证 Token，区分「Token 本身无效」和「没授权这个仓库」。
+    return _verify_update_github_token_impl(globals(), token, update_url)
 
-    GitHub 对无权限的私有仓库返回 404 而不是 403（避免泄露仓库存在），
-    所以必须先验证身份再验证仓库，否则无法给出可操作的提示。
-    """
-    token = str(token or "").strip()
-    if not token:
-        return {"ok": False, "reason": "empty", "message": "Token 为空。"}
-
-    if "\\" in token:
-        return {
-            "ok": False,
-            "reason": "escaped",
-            "message": (
-                "Token 里含有反斜杠 <code>\\</code>，说明被转义过。\n"
-                "请重新发送一次原始 Token。"
-            ),
-        }
-
-    try:
-        user_status = _github_api_status("https://api.github.com/user", token)
-    except Exception as e:
-        return {
-            "ok": False,
-            "reason": "network",
-            "message": f"无法连接 GitHub：{str(e)[:150]}",
-        }
-
-    if user_status == 401:
-        return {
-            "ok": False,
-            "reason": "invalid_token",
-            "message": (
-                "Token 无效或已过期（GitHub 返回 401）。\n\n"
-                "请到 GitHub → Settings → Developer settings → "
-                "Personal access tokens 重新生成，注意复制完整、不要漏字符。"
-            ),
-        }
-    if user_status != 200:
-        return {
-            "ok": False,
-            "reason": "unexpected",
-            "message": f"验证身份时 GitHub 返回 HTTP {user_status}。",
-        }
-
-    repo_api = github_repo_api_url(update_url)
-    if not repo_api:
-        return {"ok": True, "reason": "user_only", "message": "Token 有效。"}
-
-    try:
-        repo_status = _github_api_status(repo_api, token)
-    except Exception as e:
-        return {
-            "ok": False,
-            "reason": "network",
-            "message": f"无法连接 GitHub：{str(e)[:150]}",
-        }
-
-    if repo_status == 200:
-        return {"ok": True, "reason": "ok", "message": "Token 有效，且可以访问该仓库。"}
-
-    if repo_status in (403, 404):
-        return {
-            "ok": False,
-            "reason": "no_repo_access",
-            "message": (
-                "Token 本身有效，但<b>访问不到这个仓库</b>。\n\n"
-                "生成 Fine-grained Token 时必须同时满足：\n"
-                "1️⃣ <b>Repository access</b> → 选 <code>Only select repositories</code> "
-                "→ 勾上目标仓库\n"
-                "2️⃣ <b>Permissions</b> → <code>Repository permissions</code> → "
-                "<code>Contents</code> → 设为 <b>Read-only</b>\n\n"
-                "第 2 条默认是 No access，最容易漏掉。"
-            ),
-        }
-
-    return {
-        "ok": False,
-        "reason": "unexpected",
-        "message": f"访问仓库时 GitHub 返回 HTTP {repo_status}。",
-    }
-
-
-def github_repo_api_url(update_url: str) -> str:
-    """从 zipball 地址推出仓库 API 地址，用于权限校验。"""
-    match = re.match(
-        r"https://api\.github\.com/repos/([^/]+)/([^/]+)/zipball",
-        str(update_url or "").strip(),
-    )
-    if not match:
-        return ""
-    return f"https://api.github.com/repos/{match.group(1)}/{match.group(2)}"
-
-
-def should_send_github_update_token(update_url: str) -> bool:
-    host = (urllib.parse.urlparse(update_url).hostname or "").lower()
-    return host == "github.com" or host == "api.github.com" or host.endswith(".github.com")
 
 def build_update_download_request(update_url=None, token=None) -> urllib.request.Request:
-    update_url = update_url or BotConfig.UPDATE_ZIP_URL
-    token = BotConfig.UPDATE_GITHUB_TOKEN if token is None else token
-    headers = {
-        "User-Agent": "xgent-telegram-updater",
-        "Accept": "application/vnd.github+json",
-    }
-    if token and should_send_github_update_token(update_url):
-        headers["Authorization"] = f"Bearer {token}"
-        headers["X-GitHub-Api-Version"] = "2022-11-28"
-    return urllib.request.Request(update_url, headers=headers)
+    return _build_update_download_request_impl(globals(), update_url=update_url, token=token)
+
 
 def format_update_download_error(e: urllib.error.HTTPError) -> str:
-    if e.code in {401, 403, 404}:
-        auth_hint = (
-            "已读取 UPDATE_GITHUB_TOKEN，但访问被拒绝。"
-            "多半是 Token 没授权这个仓库：生成 Fine-grained Token 时要选 "
-            "Only select repositories 勾上目标仓库，并把 Contents 设为 Read-only。"
-            "可在「更多设置 → 凭据配置 → GitHub Token → 验证 Token」查看具体原因。"
-            if BotConfig.UPDATE_GITHUB_TOKEN
-            else "如果仓库是私有仓库，请在「更多设置 → 凭据配置 → GitHub Token」设置 Token。"
-        )
-        return f"更新源访问失败（HTTP {e.code}）。{auth_hint}"
-    return f"下载更新包失败（HTTP {e.code}）。"
+    return _format_update_download_error_impl(globals(), e)
+
 
 def download_and_apply_project_update(overwrite_local_custom_files: bool = True, *, update_url=None, token=None) -> Dict[str, Any]:
-    from xgent_app.conversations import ExecutionFileLock
-    lock = ExecutionFileLock(os.path.join(PROJECT_ROOT, '.project-update'))
-    if not lock.acquire():
-        raise RuntimeError('另一个更新正在进行，请等待完成。')
-    try:
-        return _apply_project_update(overwrite_local_custom_files, update_url=update_url, token=token)
-    finally:
-        lock.release()
+    return _download_and_apply_project_update_impl(
+        globals(), overwrite_local_custom_files, update_url=update_url, token=token,
+    )
 
 
 def _apply_project_update(overwrite_local_custom_files: bool = True, *, update_url=None, token=None) -> Dict[str, Any]:
-    """Download the configured zipball and overwrite tracked project files in-place."""
-    copied_files: List[str] = []
-    skipped_local_custom_files = 0
-    backup_path = backup_local_custom_dirs() if overwrite_local_custom_files else None
-
-    with tempfile.TemporaryDirectory(prefix="xgent-telegram-update-") as tmp_dir:
-        zip_path = os.path.join(tmp_dir, "source.zip")
-        request = build_update_download_request(update_url, token)
-
-        # 下载时限制最大体积，防止 zip 炸弹
-        MAX_UPDATE_DOWNLOAD_SIZE = 200 * 1024 * 1024  # 200 MB
-        try:
-            with urllib.request.urlopen(request, timeout=90) as response:
-                total_downloaded = 0
-                with open(zip_path, "wb") as out_file:
-                    while True:
-                        chunk = response.read(65536)
-                        if not chunk:
-                            break
-                        total_downloaded += len(chunk)
-                        if total_downloaded > MAX_UPDATE_DOWNLOAD_SIZE:
-                            raise RuntimeError("更新包体积超出限制（>200MB），可能为异常文件，已中止下载。")
-                        out_file.write(chunk)
-        except urllib.error.HTTPError as e:
-            raise RuntimeError(format_update_download_error(e)) from e
-
-        # 解压时校验总解压大小，防止 zip 炸弹
-        MAX_UPDATE_DECOMPRESSED_SIZE = 500 * 1024 * 1024  # 500 MB
-        total_decompressed = 0
-
-        code_revision = None
-        with zipfile.ZipFile(zip_path) as archive:
-            comment = archive.comment.decode('ascii', 'ignore').strip()
-            if re.fullmatch(r'[a-f0-9]{40}', comment):
-                code_revision = comment
-            roots = {member.filename.split('/')[0] for member in archive.infolist()}
-            if not code_revision and len(roots) == 1:
-                match = re.search(r'-([a-f0-9]{7,40})$', next(iter(roots)))
-                if match:
-                    code_revision = match[1]
-            for member in archive.infolist():
-                if member.is_dir():
-                    continue
-
-                # 单文件大小检查
-                if member.file_size > 100 * 1024 * 1024:  # 单文件 > 100MB
-                    continue
-
-                member_name = member.filename.replace("\\", "/")
-                parts = [part for part in member_name.split("/") if part]
-                if len(parts) < 2:
-                    continue
-
-                rel_path = "/".join(parts[1:])
-                if rel_path.split("/", 1)[0] in UPDATE_LOCAL_CUSTOM_DIRS and not overwrite_local_custom_files:
-                    skipped_local_custom_files += 1
-                    continue
-                if not should_apply_update_file(
-                    rel_path,
-                    overwrite_local_custom_files=overwrite_local_custom_files
-                ):
-                    continue
-
-                target_path = os.path.abspath(os.path.join(PROJECT_ROOT, *rel_path.split("/")))
-                if not target_path.startswith(PROJECT_ROOT + os.sep):
-                    continue
-
-                os.makedirs(os.path.dirname(target_path), exist_ok=True)
-                with archive.open(member) as src, open(target_path, "wb") as dst:
-                    while True:
-                        chunk = src.read(65536)
-                        if not chunk:
-                            break
-                        total_decompressed += len(chunk)
-                        if total_decompressed > MAX_UPDATE_DECOMPRESSED_SIZE:
-                            raise RuntimeError("更新包解压后体积超出限制（>500MB），可能为 zip 炸弹，已中止。")
-                        dst.write(chunk)
-
-                mode = (member.external_attr >> 16) & 0o777
-                if mode:
-                    with contextlib.suppress(Exception):
-                        os.chmod(target_path, mode)
-                elif rel_path.endswith(".sh"):
-                    with contextlib.suppress(Exception):
-                        os.chmod(target_path, os.stat(target_path).st_mode | 0o755)
-
-                copied_files.append(rel_path)
-        if code_revision:
-            with open(os.path.join(PROJECT_ROOT, '.xgent-version'), 'w', encoding='utf-8') as handle:
-                handle.write(code_revision)
-
-    return {
-        "source": update_url or BotConfig.UPDATE_ZIP_URL,
-        "count": len(copied_files),
-        "files": copied_files[:30],
-        "truncated": len(copied_files) > 30,
-        "overwrite_local_custom_files": overwrite_local_custom_files,
-        "backup_path": backup_path,
-        "skipped_local_custom_files": skipped_local_custom_files,
-    }
+    return _apply_project_update_impl(
+        globals(), overwrite_local_custom_files, update_url=update_url, token=token,
+    )
 
 def to_display_path(path: str) -> str:
     return os.path.abspath(path).replace('\\', '/')
@@ -1648,195 +1000,13 @@ async def publish_saved_reply(context, row_id, reply=None):
         logger.warning('网页回复定稿同步失败，历史记录仍可读取', exc_info=True)
 
 
-class ArtifactManager:
+class ArtifactManager(ArtifactManagerMixin):
+    _ns = globals()
     ROOT_DIR = str(DATA_PATHS.storage)
     UPLOAD_DIR = os.path.join(ROOT_DIR, 'uploads')
     GENERATED_MEDIA_DIR = os.path.join(ROOT_DIR, 'generated_media')
     MAX_INLINE_TEXT_BYTES = 120 * 1024
     MAX_INLINE_TEXT_CHARS = 12000
-
-    @staticmethod
-    def _safe_name(name: str, fallback: str = "artifact") -> str:
-        cleaned = os.path.basename(name or fallback).strip()
-        if not cleaned:
-            cleaned = fallback
-
-        stem, ext = os.path.splitext(cleaned)
-        safe_stem = ''.join(ch if ch.isalnum() or ch in ('-', '_') else '_' for ch in stem).strip('._')
-        safe_ext = ''.join(ch if ch.isalnum() or ch in ('.',) else '' for ch in ext)[:16]
-
-        if not safe_stem:
-            safe_stem = fallback
-        if not safe_ext and ext:
-            safe_ext = ".bin"
-
-        return f"{safe_stem[:48]}{safe_ext[:16]}"
-
-    @classmethod
-    def _build_relative_path(cls, category_root: str, original_name: str, fallback_prefix: str) -> Tuple[str, str]:
-        now = datetime.now()
-        dated_dir = os.path.join(category_root, now.strftime("%Y-%m-%d"))
-        safe_name = cls._safe_name(original_name, fallback=fallback_prefix)
-        stem, ext = os.path.splitext(safe_name)
-        unique_name = f"{now.strftime('%H%M%S')}_{uuid.uuid4().hex[:8]}_{stem}{ext or '.txt'}"
-        abs_dir = os.path.join(cls.ROOT_DIR, dated_dir)
-        os.makedirs(abs_dir, exist_ok=True)
-        abs_path = os.path.join(abs_dir, unique_name)
-        display_path = to_display_path(abs_path)
-        return abs_path, display_path
-
-    @classmethod
-    def save_binary_upload(cls, original_name: str, content: bytes) -> Dict[str, Any]:
-        abs_path, rel_path = cls._build_relative_path('uploads', original_name, 'upload')
-        with open(abs_path, 'wb') as f:
-            f.write(content)
-
-        mime_type, _ = mimetypes.guess_type(original_name or "")
-        return {
-            'abs_path': abs_path,
-            'rel_path': rel_path,
-            'mime_type': mime_type or 'application/octet-stream',
-            'size': len(content),
-        }
-
-    @classmethod
-    def adopt_upload(cls, original_name: str, source_path: str, caption='', *,
-                     source_message_id=None, order=0, backup=True, path_only=False):
-        from xgent_app.file_ingress import fingerprint, inspect_file
-        from xgent_app.attachment_versions import AttachmentVersions
-        from pathlib import Path
-        abs_path, rel_path = cls._build_relative_path('uploads', original_name, 'upload')
-        reference = None
-        try:
-            shutil.copyfile(source_path, abs_path)
-            size, digest = fingerprint(abs_path)
-            info = inspect_file(abs_path, original_name)
-            root = Path(cls.UPLOAD_DIR).resolve()
-            relative = Path(abs_path).resolve().relative_to(root).as_posix()
-            reference = {'version': 1, 'id': hashlib.sha256(relative.encode()).hexdigest(),
-                         'path': relative, 'name': original_name, 'size': size, 'sha256': digest,
-                         'caption': caption, 'context_prefix': '', 'order': order, 'managed_ingress': True, **info}
-            if path_only:
-                reference['path_only'] = True
-            if source_message_id is not None:
-                reference['source_message_id'] = source_message_id
-            if backup:
-                reference['versions'] = AttachmentVersions(root, reference).observe_file(original=True)
-            return {'attachment': reference, 'saved_file': {'abs_path': abs_path, 'rel_path': rel_path},
-                    'index_text': cls.build_index_message('文件', original_name, rel_path, caption),
-                    'caption': caption, 'is_document': info['kind'] != 'image'}
-        except BaseException:
-            if reference is not None:
-                from xgent_app.file_ingress import cleanup_payloads
-                cleanup_payloads([{'attachment': reference}], cls.UPLOAD_DIR)
-            else:
-                Path(abs_path).unlink(missing_ok=True)
-            raise
-
-    @classmethod
-    def attachment_reference(cls, saved: Dict[str, Any], name: str, content: bytes,
-                             caption: str = "", context_prefix: str = "",
-                             order: int = 0, mime_type: Optional[str] = None,
-                             *, expected_image: bool = False, expected_binary: bool = False,
-                             source_message_id: Optional[int] = None) -> Dict[str, Any]:
-        return create_attachment_reference(
-            saved, cls.UPLOAD_DIR, name, content, caption, context_prefix,
-            order, mime_type, expected_image=expected_image,
-            expected_binary=expected_binary,
-            source_message_id=source_message_id,
-        )
-
-    @classmethod
-    def save_export(cls, original_name: str, content: bytes) -> Dict[str, Any]:
-        """导出产物（/export 的记忆 zip 等）落盘。
-
-        与 uploads/generated_media 分开存放：导出文件是"服务器生成、要长期
-        留在磁盘上给用户回取"的产物，路径会写进系统消息让 AI 也看得到，
-        不和用户上传的临时附件混在一个目录里。
-        """
-        abs_path, rel_path = cls._build_relative_path('exports', original_name, 'export')
-        with open(abs_path, 'wb') as f:
-            f.write(content)
-
-        mime_type, _ = mimetypes.guess_type(original_name or "")
-        return {
-            'abs_path': abs_path,
-            'rel_path': rel_path,
-            'mime_type': mime_type or 'application/octet-stream',
-            'size': len(content),
-        }
-
-    @classmethod
-    def save_generated_media(cls, original_name: str, content: bytes, mime_type: str) -> Dict[str, Any]:
-        abs_path, rel_path = cls._build_relative_path('generated_media', original_name, 'generated_media')
-        with open(abs_path, 'wb') as f:
-            f.write(content)
-
-        return {
-            'abs_path': abs_path,
-            'rel_path': rel_path,
-            'mime_type': mime_type or 'application/octet-stream',
-            'size': len(content),
-        }
-
-    @classmethod
-    def get_generated_media_root(cls) -> str:
-        os.makedirs(cls.GENERATED_MEDIA_DIR, exist_ok=True)
-        return cls.GENERATED_MEDIA_DIR
-
-    @classmethod
-    def try_decode_text(cls, content: bytes) -> Optional[str]:
-        if len(content) > cls.MAX_INLINE_TEXT_BYTES:
-            return None
-
-        for encoding in ('utf-8', 'gbk'):
-            try:
-                text = content.decode(encoding)
-                return text
-            except UnicodeDecodeError:
-                continue
-        return None
-
-    @classmethod
-    def clip_inline_text(cls, text: str) -> Tuple[str, bool]:
-        if len(text) <= cls.MAX_INLINE_TEXT_CHARS:
-            return text, False
-        return text[:cls.MAX_INLINE_TEXT_CHARS], True
-
-    @staticmethod
-    def shorten_text(text: str, limit: int = 120) -> str:
-        compact = ' '.join((text or '').split())
-        if len(compact) <= limit:
-            return compact
-        return compact[:limit].rstrip() + "..."
-
-    @staticmethod
-    def build_saved_notice(kind: str, rel_path: str, extra: str = "") -> str:
-        base = f"{kind}已保存到 {rel_path}"
-        if extra:
-            base += f"。{extra}"
-        return base
-
-    @staticmethod
-    def build_index_message(kind: str, name: str, rel_path: str, note: str = "") -> str:
-        message = f"[{kind}] {name}，已保存到 {rel_path}"
-        if note:
-            message += f"。说明：{note}"
-        return message
-
-EXTERNAL_MEDIA_SPEAKER = "外部媒体模块"
-MEDIA_GENERATION_TIMEOUT = 180
-
-
-def build_external_media_prompt(kind: str, prompt: str) -> str:
-    return (
-        f"你是{EXTERNAL_MEDIA_SPEAKER}，不是当前聊天助手本人。"
-        f"你的任务是根据用户提示直接生成{kind}，可以附带简短中文说明。"
-        "你和聊天模块使用同一套模型接口；如果模型原生支持媒体输出，请直接输出媒体。"
-        "请通过接口原生图片字段返回媒体，不要手写图片编码或示例。"
-        "不要只返回提示词，不要要求用户再调用其他工具。\n\n"
-        f"请根据下面提示直接生成{kind}。\n\n{prompt}"
-    )
 
 
 async def generate_media_with_provider(provider_name: str, provider_data: Dict[str, Any],
@@ -1844,578 +1014,94 @@ async def generate_media_with_provider(provider_name: str, provider_data: Dict[s
                                        kind: str = "图片", input_files=None,
                                        *, stop_requested=None,
                                        conversation_generation: Optional[int] = None) -> Dict[str, Any]:
-    parts, input_metadata = [], []
-    try:
-        api_format = provider_data.get('api_format', 'openai')
-        base_url = str(provider_data.get('base_url', ''))
-        limits = ModelClient.request_limits(provider_name, base_url, model_name)
-        parts, input_metadata = await load_media_files(
-            input_files or (), api_format, limits, stop_requested,
-        )
-        instruction = build_external_media_prompt(kind, prompt)
-        history = ConversationRequest([{
-            'role': 'user',
-            'content': [*parts, {'type': 'text', 'text': instruction}] if parts else instruction,
-        }], limits, "")
-        history.explicit_media = True
-        max_tokens = reserved_output_tokens(limits, None)
-
-        async def require_active_media_request():
-            if conversation_generation is not None:
-                db = await BotMemoryDB.get_instance()
-                if conversation_generation != await db.get_attachment_generation():
-                    raise asyncio.CancelledError
-            if stop_requested is not None and stop_requested():
-                raise asyncio.CancelledError
-
-        history.before_request = require_active_media_request
-        await require_active_media_request()
-        response, error = await asyncio.wait_for(
-            ModelClient.think_and_reply(
-                provider_name,
-                get_next_api_key(provider_name, str(provider_data.get('api_key', ''))),
-                base_url,
-                model_name,
-                "",
-                history,
-                max_tokens=max_tokens,
-                api_format=api_format,
-            ),
-            timeout=MEDIA_GENERATION_TIMEOUT
-        )
-    except asyncio.TimeoutError:
-        return {
-            'success': False,
-            'error': f'{EXTERNAL_MEDIA_SPEAKER}执行超时 ({MEDIA_GENERATION_TIMEOUT}秒)',
-        }
-    except (MediaInputError, AttachmentContextError, OSError, ValueError) as exc:
-        return {
-            'success': False,
-            'error': redact_media_data(exc, parts),
-        }
-
-    if error:
-        return {
-            'success': False,
-            'error': redact_media_data(error, parts),
-            'text': redact_media_data(response, parts),
-        }
-
-    if not response:
-        return {
-            'success': False,
-            'error': f'{EXTERNAL_MEDIA_SPEAKER}没有返回内容',
-        }
-
-    processed_text, artifacts = extract_inline_generated_media(response, append_notices=False)
-    for artifact in artifacts:
-        artifact['source'] = 'external_media_module'
-        artifact['provider_name'] = provider_name
-        artifact['model_name'] = model_name
-        artifact['prompt'] = redact_media_data(prompt)
-
-    result: Dict[str, Any] = {
-        'success': bool(artifacts),
-        'text': redact_media_data(processed_text, parts),
-        'raw_response': response,
-        'artifacts': artifacts,
-        'input_files': input_metadata,
-    }
-    if artifacts:
-        first_artifact = artifacts[0]
-        result['file_path'] = first_artifact.get('path')
-        result['mime_type'] = first_artifact.get('mime_type')
-    else:
-        result['error'] = f'{EXTERNAL_MEDIA_SPEAKER}没有返回可保存的{kind}内容'
-
-    return result
+    return await _generate_media_with_provider_impl(
+        globals(), provider_name, provider_data, model_name, prompt,
+        kind=kind, input_files=input_files, stop_requested=stop_requested,
+        conversation_generation=conversation_generation,
+    )
 
 
 async def run_default_media_generation(prompt: str, input_files=None,
                                        *, conversation_generation: Optional[int] = None) -> Dict[str, Any]:
-    provider_name, provider_data = get_model_target_provider('media')
-    model_name = get_model_target_name('media')
-
-    if not provider_name or not provider_data or not model_name:
-        return {
-            'success': False,
-            'error': '还没有设置默认媒体模型，请先到【默认模型】里选择媒体模型。',
-        }
-
-    if conversation_generation is None:
-        db = await BotMemoryDB.get_instance()
-        conversation_generation = await db.get_attachment_generation()
-    result = await generate_media_with_provider(
-        provider_name, provider_data, model_name, prompt, kind="媒体", input_files=input_files,
-        stop_requested=is_stop_requested, conversation_generation=conversation_generation,
+    return await _run_default_media_generation_impl(
+        globals(), prompt, input_files=input_files, conversation_generation=conversation_generation,
     )
-    result['provider_name'] = provider_name
-    result['model_name'] = model_name
-    result['api_format'] = provider_data.get('api_format', 'openai')
-    return result
 
 
 async def run_media_protocol(body: str, *, conversation_generation: Optional[int] = None) -> Dict[str, Any]:
-    try:
-        request = parse_media_request(body)
-    except MediaInputError as exc:
-        return {'success': False, 'error': redact_media_data(exc)}
-    result = await run_default_media_generation(
-        request.prompt, input_files=request.files, conversation_generation=conversation_generation,
-    )
-    result['prompt'] = redact_media_data(request.prompt)
-    return result
-
-
-async def send_generated_media_file_to_user(context: ContextTypes.DEFAULT_TYPE, chat_id: int,
-                                            media_path: str, mime_type: str, caption: Optional[str]):
-    caption = fit_media_caption(caption)
-    send_as_photo = (
-        mime_type in {'image/png', 'image/jpeg', 'image/jpg'} and
-        os.path.getsize(media_path) <= 10 * 1024 * 1024
-    )
-    with open(media_path, 'rb') as f:
-        if send_as_photo:
-            await context.bot.send_photo(chat_id=chat_id, photo=f, caption=caption)
-        else:
-            await context.bot.send_document(
-                chat_id=chat_id,
-                document=f,
-                filename=os.path.basename(media_path),
-                caption=caption
-            )
-
-
-DATA_MEDIA_MARKDOWN_RE = re.compile(
-    r'!\[[^\]]*]\(\s*data:((?:image|video|audio)/[a-zA-Z0-9.+-]+);base64,([A-Za-z0-9+/_=-]+)\s*\)',
-    re.IGNORECASE
-)
-DATA_MEDIA_URL_RE = re.compile(
-    r'data:((?:image|video|audio)/[a-zA-Z0-9.+-]+);base64,([A-Za-z0-9+/_=-]+)',
-    re.IGNORECASE
-)
-INLINE_MEDIA_PREFIXES = ('data:image/', 'data:video/', 'data:audio/')
-
-
-def contains_inline_generated_media(text: str) -> bool:
-    lowered = (text or '').lower()
-    return any(prefix in lowered for prefix in INLINE_MEDIA_PREFIXES)
-
-
-def media_kind_from_mime(mime_type: str) -> str:
-    if (mime_type or '').startswith('image/'):
-        return "图片"
-    if (mime_type or '').startswith('video/'):
-        return "视频"
-    if (mime_type or '').startswith('audio/'):
-        return "音频"
-    return "媒体"
-
-
-def build_media_autosave_notice(kind: str, display_path: str) -> str:
-    if kind == "图片":
-        return (
-            f"【系统自动生成：本图片已自动存入 {display_path}，"
-            "原图自动进入当前未清空对话的每轮上下文，无需再次read】"
-        )
-    capability_hint = {
-        "图片": "无识图能力时请勿read以免报错",
-        "视频": "无识视频能力时请勿read以免报错",
-        "音频": "无识音频能力时请勿read以免报错",
-    }.get(kind, "无识别该媒体能力时请勿read以免报错")
-    return f"【系统自动生成：本{kind}已自动存入 {display_path}，需要时请read以返回上下文，{capability_hint}】"
+    return await _run_media_protocol_impl(globals(), body, conversation_generation=conversation_generation)
 
 
 def build_media_autosave_notice_text(artifacts: List[Dict[str, Any]], existing_text: str = "") -> str:
-    notices = [
-        build_media_autosave_notice(
-            str(artifact.get('kind') or media_kind_from_mime(str(artifact.get('mime_type') or ''))),
-            to_display_path(str(artifact.get('path') or artifact.get('rel_path') or ''))
-        )
-        for artifact in artifacts
-        if artifact.get('path') or artifact.get('rel_path')
-    ]
-    if existing_text:
-        notices = [notice for notice in notices if notice not in existing_text]
-    return "\n".join(notices)
+    return _build_media_autosave_notice_text_impl(globals(), artifacts, existing_text=existing_text)
 
 
 def append_media_autosave_notices(text: str, artifacts: List[Dict[str, Any]]) -> str:
-    suffix = build_media_autosave_notice_text(artifacts, text or '')
-    if not suffix:
-        return text
-    base = (text or '').rstrip()
-    return f"{base}\n\n{suffix}" if base else suffix
+    return _append_media_autosave_notices_impl(globals(), text, artifacts)
 
 
 def build_generated_media_reply_text(text: str, artifacts: List[Dict[str, Any]],
                                      fallback: str = "") -> str:
-    base = (text or '').strip() or fallback
-    return append_media_autosave_notices(base, artifacts)
+    return _build_generated_media_reply_text_impl(globals(), text, artifacts, fallback=fallback)
 
 
 def append_external_media_notices_to_response(response: str,
                                               artifacts: Optional[List[Dict[str, Any]]] = None) -> str:
-    if not artifacts:
-        return response
-    return build_generated_media_reply_text(response, artifacts)
-
-
-def has_media_artifacts(artifacts: Optional[List[Dict[str, Any]]]) -> bool:
-    return bool(artifacts)
-
-
-def fit_media_caption(caption: Optional[str], limit: int = 1000) -> Optional[str]:
-    if not caption:
-        return caption
-    text = caption.strip()
-    if len(text) <= limit:
-        return text
-
-    notice_matches = list(re.finditer(r'【系统自动生成：本(?:图片|视频|音频|媒体).*?】', text))
-    if notice_matches:
-        notice = notice_matches[-1].group(0)
-        if len(notice) + 8 < limit:
-            head_limit = limit - len(notice) - 6
-            return text[:head_limit].rstrip() + "\n...\n" + notice
-
-    return text[:limit - 3].rstrip() + "..."
-
-
-def _extension_for_mime(mime_type: str) -> str:
-    ext = mimetypes.guess_extension(mime_type or '')
-    if ext == '.jpe':
-        ext = '.jpg'
-    return ext or '.bin'
-
-
-def _image_content_fingerprint(media_bytes: bytes, mime_type: str) -> str:
-    if mime_type.startswith('image/'):
-        try:
-            from PIL import Image
-            with Image.open(io.BytesIO(media_bytes)) as image:
-                if image.width * image.height <= 16_000_000:
-                    return 'pixels:' + hashlib.sha256(image.convert('RGBA').tobytes()).hexdigest()
-        except Exception:
-            pass
-    return 'raw:' + hashlib.sha256(media_bytes).hexdigest()
+    return _append_external_media_notices_to_response_impl(globals(), response, artifacts=artifacts)
 
 
 def _save_inline_generated_media(mime_type: str, data_b64: str = "", *, decoded=None) -> Dict[str, Any]:
-    mime_type = mime_type.lower()
-    compact_b64 = ''.join((data_b64 or '').split())
-    padding = '=' * (-len(compact_b64) % 4)
-    media_bytes = decoded if decoded is not None else base64.b64decode(compact_b64 + padding, altchars=b'-_', validate=True)
-    if mime_type.startswith('image/'):
-        mime_type = inspect_payload(
-            media_bytes, "generated_image", mime_type, expected_image=True,
-        )['mime_type']
-    kind = media_kind_from_mime(mime_type)
-    filename_prefix = {
-        "图片": "assistant_image",
-        "视频": "assistant_video",
-        "音频": "assistant_audio",
-    }.get(kind, "assistant_media")
-    saved = ArtifactManager.save_generated_media(
-        f"{filename_prefix}{_extension_for_mime(mime_type)}",
-        media_bytes,
-        mime_type
-    )
-    return {
-        'kind': kind,
-        'path': saved['abs_path'],
-        'rel_path': saved['rel_path'],
-        'mime_type': saved['mime_type'],
-        'size': saved['size'],
-        'source': 'chat_native_media',
-    }
+    return _save_inline_generated_media_impl(globals(), mime_type, data_b64=data_b64, decoded=decoded)
 
 
 def extract_inline_generated_media(response: str, append_notices: bool = True,
                                     *, partial: bool = False) -> Tuple[str, List[Dict[str, Any]]]:
-    """Save inline data-url media and remove raw media payloads from the text reply."""
-    if getattr(response, 'media', None):
-        artifacts, failures, seen = [], [], set()
-        for part in response.media:
-            try:
-                data = part['data']; decoded = base64.b64decode(data + '=' * (-len(data) % 4), altchars=b'-_', validate=True)
-                fingerprint = _image_content_fingerprint(decoded, part['mime_type'])
-                if fingerprint in seen:
-                    continue
-                saved = _save_inline_generated_media(part['mime_type'], decoded=decoded)
-                saved['source_field'] = part.get('source_field')
-                artifacts.append(saved); seen.add(fingerprint)
-            except OSError:
-                failures.append('一份图片保存失败，请检查磁盘空间与写入权限。')
-            except Exception:
-                failures.append('一份图片数据无效，未保存该图片。')
-        text = DATA_MEDIA_MARKDOWN_RE.sub('', str(response))
-        text = DATA_MEDIA_URL_RE.sub('', text).strip()
-        if failures:
-            text = (text + '\n' + ('部分图片生成失败：' if artifacts else '图片生成失败：') + failures[0]).strip()
-        return (build_generated_media_reply_text(text, artifacts) if append_notices else text), artifacts
-    if not response or not contains_inline_generated_media(response):
-        return response, []
-
-    artifacts: List[Dict[str, Any]] = []
-    # 网关（vertex906-gemini 画图系）会把同一张图在一条 response 里重复返回两份
-    # PNG：像素完全相同，但 C2PA 来源水印每次编码字节不同，base64/整字节去重
-    # 都合并不了。这里在落盘这道总关口按「图像内容指纹」去重——PNG 取 IDAT 解压
-    # 后的图像数据哈希（跳过水印元数据），同图不同水印能合并；其他格式退化成整
-    # 字节哈希。保证同一张图只存盘、只回灌、只发一次，与上游提取路径解耦。
-    seen_fingerprints: set = set()
-
-    def replace_match(match: re.Match) -> str:
-        # Inline-code explanations and fenced examples are prose, not media.
-        prefix = response[:match.start()]
-        if prefix.count('```') % 2 or (prefix.rsplit('\n', 1)[-1].count('`') % 2):
-            return '[图片编码示例]'
-        mime_type = (match.group(1) or match.group(3)).lower()
-        data_b64 = match.group(2) or match.group(4)
-        try:
-            compact_b64 = ''.join((data_b64 or '').split())
-            padding = '=' * (-len(compact_b64) % 4)
-            media_bytes = base64.b64decode(compact_b64 + padding, altchars=b'-_', validate=True)
-            fingerprint = _image_content_fingerprint(media_bytes, mime_type)
-            if fingerprint in seen_fingerprints:
-                return ""
-            artifact = _save_inline_generated_media(mime_type, decoded=media_bytes)
-            seen_fingerprints.add(fingerprint)
-            artifacts.append(artifact)
-            return ""
-        except Exception as e:
-            logger.error(f"保存模型内联媒体失败: {e}")
-            if partial:
-                return "[媒体未完整接收或无法解析，未作为成功生成的图片保留]"
-            return "[一份图片数据无法解析，未保存该图片]"
-
-    # A single pass preserves ordering when Markdown and bare data URLs are mixed.
-    combined_pattern = re.compile(
-        DATA_MEDIA_MARKDOWN_RE.pattern + "|" + DATA_MEDIA_URL_RE.pattern, re.IGNORECASE,
-    )
-    processed = combined_pattern.sub(replace_match, response)
-    processed = re.sub(
-        r'data:(?:image|video|audio)/[^\s)]*',
-        "[媒体数据不完整，未保存]", processed, flags=re.IGNORECASE,
-    )
-    processed = re.sub(r'\n{3,}', '\n\n', processed).strip()
-    if append_notices:
-        processed = build_generated_media_reply_text(processed, artifacts)
-    return processed.strip(), artifacts
-
-
-_MEDIA_AUTOSAVE_NOTICE_RE = re.compile(r'【系统自动生成：本(?:图片|视频|音频|媒体).*?】')
-
-
-def _media_caption_body(caption: Optional[str]) -> str:
-    """从 caption 里剥掉所有存盘路径说明，只留正文（模型回复/状态信息）。"""
-    if not caption:
-        return ""
-    body = _MEDIA_AUTOSAVE_NOTICE_RE.sub('', caption or '')
-    return re.sub(r'\n{3,}', '\n\n', body).strip()
+    return _extract_inline_generated_media_impl(globals(), response, append_notices=append_notices, partial=partial)
 
 
 def _artifact_caption(body_text: str, artifact: Dict[str, Any], *, first: bool) -> str:
-    """给单张图拼 caption：第一张带正文 + 自己路径，后续图只带自己路径。"""
-    notice = build_media_autosave_notice(
-        str(artifact.get('kind') or media_kind_from_mime(str(artifact.get('mime_type') or ''))),
-        to_display_path(str(artifact.get('path') or artifact.get('rel_path') or ''))
-    ) if (artifact.get('path') or artifact.get('rel_path')) else ''
-    if first:
-        base = body_text or ''
-        return f"{base}\n\n{notice}".strip() if notice else base
-    return notice
+    return _artifact_caption_impl(globals(), body_text, artifact, first=first)
 
 
 async def send_generated_media_artifacts(context: ContextTypes.DEFAULT_TYPE, chat_id: int,
                                          artifacts: List[Dict[str, Any]],
                                          caption: Optional[str] = None):
-    presentation = current_media_presentation() or build_media_presentation(
-        caption or build_generated_media_reply_text('', artifacts), artifacts,
-    )
-    with media_presentation_scope(presentation):
-        await _send_generated_media_artifacts(context, chat_id, artifacts, caption)
+    return await _send_generated_media_artifacts_impl(globals(), context, chat_id, artifacts, caption=caption)
 
 
 async def _send_generated_media_artifacts(context: ContextTypes.DEFAULT_TYPE, chat_id: int,
-                                         artifacts: List[Dict[str, Any]],
-                                         caption: Optional[str] = None):
-    # 多张图时每张图只挂它自己的存盘路径说明，而不是全部图的全套路径——
-    # 否则两张图每条消息下面都列两个路径，看着像重复。正文（"这里是根据
-    # 您的描述生成的图片："之类）只在第一张上保留，避免后续图重复刷正文。
-    body_text = _media_caption_body(caption)
-    sender = getattr(context.bot, 'send_generated_group', None)
-    from xgent_app.telegram_native import request_capable
-    target = getattr(getattr(context.bot, 'original', context.bot), 'real_bot', None)
-    if callable(sender) and request_capable(target):
-        await sender(chat_id, artifacts, body_text)
-        return
-    for index, artifact in enumerate(artifacts):
-        path = str(artifact.get('path') or '')
-        mime_type = str(artifact.get('mime_type') or 'application/octet-stream')
-        if not path or not os.path.exists(path):
-            if mime_type.startswith('image/'):
-                raise AttachmentContextError(f"生成图片原件缺失，未发送：{path or '(无路径)'}")
-            continue
-        per_caption = to_display_path(str(artifact.get('path') or ''))
-        media_caption = fit_media_caption(per_caption)
-        if mime_type.startswith('image/'):
-            await send_generated_media_file_to_user(context, chat_id, path, mime_type, media_caption)
-        else:
-            with open(path, 'rb') as f:
-                await context.bot.send_document(
-                    chat_id=chat_id,
-                    document=f,
-                    filename=os.path.basename(path),
-                    caption=media_caption
-                )
-    if body_text:
-        await safe_send_message(context, chat_id, body_text)
-
-
-def build_media_artifact(kind: str, path: str, mime_type: str,
-                         source: str, provider_name: str = "", model_name: str = "",
-                         prompt: str = "") -> Dict[str, Any]:
-    return {
-        'kind': kind or media_kind_from_mime(mime_type),
-        'path': path,
-        'mime_type': mime_type or 'application/octet-stream',
-        'source': source,
-        'provider_name': provider_name,
-        'model_name': model_name,
-        'prompt': prompt,
-    }
+                                          artifacts: List[Dict[str, Any]],
+                                          caption: Optional[str] = None):
+    return await _send_generated_media_artifacts_inner_impl(globals(), context, chat_id, artifacts, caption=caption)
 
 
 def build_media_reply_text(speaker: str, body: str, artifacts: List[Dict[str, Any]]) -> str:
-    speaker_line = f"说话人: {speaker}" if speaker else ""
-    text = "\n".join(part for part in (speaker_line, (body or '').strip()) if part)
-    return build_generated_media_reply_text(text, artifacts)
+    return _build_media_reply_text_impl(globals(), speaker, body, artifacts)
 
 
 def build_external_media_output(result: Dict[str, Any], prompt: str) -> Tuple[str, List[Dict[str, Any]]]:
-    prompt = redact_media_data(result.get('prompt', prompt))
-    provider_name = str(result.get('provider_name') or '未设置')
-    model_name = str(result.get('model_name') or '未设置')
-    if result.get('success'):
-        raw_artifacts = result.get('artifacts')
-        artifacts = [
-            dict(artifact)
-            for artifact in raw_artifacts
-            if isinstance(artifact, dict)
-        ] if isinstance(raw_artifacts, list) else []
-        media_path = str(result.get('file_path') or '')
-        mime_type = str(result.get('mime_type') or 'image/png')
-        if not artifacts and media_path:
-            artifacts = [
-                build_media_artifact(
-                    media_kind_from_mime(mime_type),
-                    media_path,
-                    mime_type,
-                    source="external_media_module",
-                    provider_name=provider_name,
-                    model_name=model_name,
-                    prompt=prompt
-                )
-            ]
-        for artifact in artifacts:
-            artifact.setdefault('kind', media_kind_from_mime(str(artifact.get('mime_type') or 'image/png')))
-            artifact.setdefault('source', 'external_media_module')
-            artifact.setdefault('provider_name', provider_name)
-            artifact.setdefault('model_name', model_name)
-            artifact.setdefault('prompt', prompt)
-        module_text = str(result.get('text') or '').strip()
-        return build_generated_media_reply_text(module_text, artifacts, fallback="已生成媒体"), artifacts
-
-    error_text = redact_media_data(result.get('error') or '未知错误')
-    module_text = redact_media_data(result.get('text')).strip()
-    module_reply_text = f"\n媒体模块回复:\n{module_text}" if module_text else ""
-    body = (
-        f"状态: 媒体生成失败\n"
-        f"提供商: {provider_name}\n"
-        f"模型: {model_name}\n"
-        f"原始提示词: {prompt}\n"
-        f"错误: {error_text}"
-        f"{module_reply_text}"
-    )
-    return build_media_reply_text(EXTERNAL_MEDIA_SPEAKER, body, []), []
+    return _build_external_media_output_impl(globals(), result, prompt)
 
 
 def build_media_result_notice(result: Dict[str, Any], prompt: str) -> str:
-    text, _ = build_external_media_output(result, prompt)
-    return text
+    return _build_media_result_notice_impl(globals(), result, prompt)
 
 
 async def build_media_continuation_message(result: Dict[str, Any], prompt: str) -> Dict[str, Any]:
-    """Only the notice is transient; original images come from durable context."""
-    notice = result.get('persisted_notice') or build_media_result_notice(result, prompt)
-    return await build_media_context_message_async(result, notice)
+    return await _build_media_continuation_message_impl(globals(), result, prompt)
 
 
 async def generated_image_metadata(artifacts: List[Dict[str, Any]],
                                     generation: int) -> Optional[Dict[str, Any]]:
-    received_at = time.time_ns()
-    references = await asyncio.to_thread(
-        create_generated_image_references, artifacts, ArtifactManager.GENERATED_MEDIA_DIR,
-    )
-    display_media = [
-        display_media_reference(str(artifact['path']), mime_type=artifact.get('mime_type'))
-        for artifact in artifacts if artifact.get('path')
-    ]
-    if not references and not display_media:
-        return None
-    metadata = {
-        'display_media': display_media,
-        'attachment_generation': generation,
-        'attachment_received_at_ns': received_at,
-        'generated_media': {'version': 1, 'items': [{key: artifact.get(key) for key in
-            ('path', 'mime_type', 'size', 'source_field') if artifact.get(key) is not None} for artifact in artifacts]},
-    }
-    if references:
-        metadata['attachments'] = references
-    return metadata
+    return await _generated_image_metadata_impl(globals(), artifacts, generation)
 
 
 def make_generated_reply_persistence(db, conversation_id, chat_id: int,
                                      generation: int, provider_name: str,
                                      model_name: str, *, record_prefix: str = "") -> GeneratedMediaReply:
-    from xgent_app.conversations import set_reply_generation
-    set_reply_generation(provider_name, model_name)
-    async def persist(text, artifacts, stopped):
-        for artifact in artifacts:
-            artifact.update(
-                source='chat_native_media', provider_name=provider_name,
-                model_name=model_name,
-            )
-        metadata = await generated_image_metadata(artifacts, generation)
-        if reply.pages:metadata={**(metadata or {}),'rendered_pages':reply.pages}
-        content = record_prefix + text
-        if stopped:
-            content = (content.rstrip() + "\n\n⏹️ 当前回复已被用户手动停止").strip()
-        metadata = {**(metadata or {}), **live_reply_metadata(reply)}
-        row_id = await GlobalRecorder.record_ai_reply(
-            content, chat_id, metadata=metadata, provider=provider_name, model=model_name,
-        )
-        reply.record_id = row_id
-        if row_id is None:
-            raise AttachmentContextError("生成图片关联未成功保存，未调用后续模型。")
-        reply.recorded = True
-        if conversation_id is not None:
-            try:
-                await db.add_chat_message(
-                    conversation_id, 'assistant', content, attachment_generation=generation,
-                )
-            except Exception as exc:
-                raise AttachmentContextError(f"生成图片回复同步失败：{exc}") from exc
-
-    def extract_reply(raw,**options):
-        text,artifacts=extract_inline_generated_media(raw,**options)
-        from xgent_app.visual_pages import save_reply_pages
-        reply.pages=save_reply_pages(text,ArtifactManager.save_generated_media)
-        return text,artifacts
-    reply = GeneratedMediaReply(extract_reply, persist)
-    reply.presentation_model = model_name
-    return reply
+    return _make_generated_reply_persistence_impl(
+        globals(), db, conversation_id, chat_id, generation, provider_name, model_name, record_prefix=record_prefix,
+    )
 
 
 def get_current_provider() -> Tuple[Optional[str], Optional[Dict]]:
