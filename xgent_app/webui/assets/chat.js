@@ -1,17 +1,20 @@
-import {svgIcon,escapeHtml,highlightCode,sanitizeHtml,htmlWithLineBreaks,renderMarkdown,renderText,renderBubbleBody} from './chat-view.js';
+import {svgIcon,escapeHtml,sanitizeHtml,htmlWithLineBreaks,renderMarkdown,renderText,renderBubbleBody} from './chat-view.js';
 import {syncAskForm} from './ask-form.js';
 import {installCommandSeries} from './command-series.js';
 import {decorateBrandAuthor} from './branding.js';
 import {initializeTheme} from './theme.js';
 import {preventAutofill} from './input-policy.js';
 import {syncVisualPage,syncReplyPages} from './visual-pages.js';
-import {enhanceCommandBlock,installCommandResults,updateCommandCards} from './command-output.js';
+import {installCommandResults,updateCommandCards} from './command-output.js';
 import {installViewportFit} from './viewport.js';
 import {readHistory,canRetryHistory} from './history-loader.js';
 import {createChatMedia,mediaKindFromName} from './chat-media.js';
 import {createChatSearch} from './chat-search.js';
 import {createLegacySettings} from './chat-settings-legacy.js';
 import {createChatBranching} from './chat-branching.js';
+import {createChatRender} from './chat-render.js';
+import {createChatUploads} from './chat-uploads.js';
+import {createChatQueue} from './chat-queue.js';
 (function () {
   "use strict";
 
@@ -60,7 +63,6 @@ import {createChatBranching} from './chat-branching.js';
     captureAnchor:scrollAnchor,restoreAnchor:restoreScrollAnchor,restoreAfterLayout:stabilizeScrollAnchor,scrollAdjusted:noteScrollAdjustment});
   var conversationDrafts = Object.create(null);
   var conversationFiles = Object.create(null);
-  var serverDrafts = Object.create(null);
   const seenAccessNotices = new Set();
   function draftId(cid) { return cid || 'new'; }
   function draftKey(cid=selectedConversationId) { return 'xgent-draft:' + draftId(cid); }
@@ -70,9 +72,8 @@ import {createChatBranching} from './chat-branching.js';
   var btnAttach = document.getElementById("btn-attach");
   var fileInput = document.getElementById("file-input");
   var serverUploadInput = document.getElementById('server-upload-input');
-  var fileModes = new WeakMap();
-  var fileBatchKeys = new WeakMap();
   var pendingFilesEl = document.getElementById("pending-files");
+  var dropOverlay = document.getElementById("drop-overlay");
   var typing = document.getElementById("typing");
   var statusText = document.getElementById("status-text");
   var loginDlg = document.getElementById("login");
@@ -102,12 +103,6 @@ import {createChatBranching} from './chat-branching.js';
   var liveStarted = false;
   var preferPolling = /(^|\.)trycloudflare\.com$/i.test(location.hostname);
   var msgCount = 0;
-  var pendingFiles = [];
-  var pendingPreviews = new Map();
-  var fileStatuses = new WeakMap();
-  var uploadQueue = null;
-  var queueEnabled=false,queueState=null,queueController=null,queueVersion=0,queueExpanded=false,queueRefreshPending=false;
-  var queueActions=new Map(),recoveredEdits=new Set(),textSubmitting=false,textSubmission=null;
   const localMessages=new Map();
   const observedRuns=new Map(),finishedRuns=new Set();
   function currentRun(){
@@ -127,10 +122,6 @@ import {createChatBranching} from './chat-branching.js';
     if(finishedRuns.size>1000)finishedRuns.delete(finishedRuns.values().next().value);
     if(observedRuns.get(frame.conversation_id)?.run_id===frame.run_id)observedRuns.delete(frame.conversation_id);
   }
-  try{
-    JSON.parse(sessionStorage.getItem('xgent_queue_edits')||'[]').forEach(saved=>queueActions.set(saved.item.id,{...saved,busy:false,error:'连接中断，正在核对消息'}));
-    recoveredEdits=new Set(JSON.parse(sessionStorage.getItem('xgent_queue_recovered')||'[]'));
-  }catch(e){}
 
   function triggerHaptic(type) {
     try {
@@ -161,6 +152,83 @@ import {createChatBranching} from './chat-branching.js';
   var previewMedia = chatMedia.previewMedia;
   var setInlineMedia = chatMedia.setInlineMedia;
   var makeMediaBubble = chatMedia.makeMediaBubble;
+
+  var chatRender = createChatRender({
+    api: api,
+    toast: toast,
+    copyText: copyText,
+    flashCopied: flashCopied,
+    saveFoldState: saveFoldState,
+    triggerHaptic: triggerHaptic
+  });
+  var paintProtocolBody = chatRender.paintProtocolBody;
+  var enhanceBubbleContent = chatRender.enhanceBubbleContent;
+  var bindContentClicks = chatRender.bindContentClicks;
+
+  var chatUploads = createChatUploads({
+    input: input,
+    btnSend: btnSend,
+    btnAttach: btnAttach,
+    fileInput: fileInput,
+    serverUploadInput: serverUploadInput,
+    pendingFilesEl: pendingFilesEl,
+    dropOverlay: dropOverlay,
+    conversationDrafts: conversationDrafts,
+    getConversationFiles: function () { return conversationFiles; },
+    getConversationId: function () { return selectedConversationId; },
+    getUiGeneration: function () { return uiGeneration; },
+    getStreamEpoch: function () { return streamEpoch; },
+    getByMessageId: function () { return byMessageId; },
+    isQueueEnabled: function () { return chatQueue.isEnabled(); },
+    draftId: draftId,
+    draftKey: draftKey,
+    api: api,
+    toast: toast,
+    triggerHaptic: triggerHaptic,
+    makeBubble: makeBubble,
+    setBusy: setBusy,
+    syncSendState: syncSendState,
+    previewMedia: previewMedia,
+    localMessage: localMessage,
+    setLocalMessageState: setLocalMessageState,
+    putHistoryFrame: putHistoryFrame,
+    refreshQueue: function (force) { return chatQueue.refreshQueue(force); }
+  });
+  var cancelUploads = chatUploads.cancelUploads;
+  var sendFiles = chatUploads.sendFiles;
+  var renderPendingFiles = chatUploads.renderPendingFiles;
+  var setServerDraft = chatUploads.setServerDraft;
+  var clearPendingFiles = chatUploads.clearPendingFiles;
+
+  var chatQueue = createChatQueue({
+    input: input,
+    conversationDrafts: conversationDrafts,
+    localMessages: localMessages,
+    getConversationId: function () { return selectedConversationId; },
+    getUiGeneration: function () { return uiGeneration; },
+    isLoggedOut: function () { return loggedOut; },
+    isHistoryReady: function () { return historyReady; },
+    getByMessageId: function () { return byMessageId; },
+    draftKey: draftKey,
+    scrollAnchor: scrollAnchor,
+    restoreScrollAnchor: restoreScrollAnchor,
+    syncLocalMessageVisibility: syncLocalMessageVisibility,
+    updateSendAvailability: updateSendAvailability,
+    syncSendState: syncSendState,
+    updateInputHeight: updateInputHeight,
+    api: api,
+    toast: toast,
+    triggerHaptic: triggerHaptic,
+    localMessage: localMessage,
+    setLocalMessageState: setLocalMessageState,
+    forgetLocalMessage: forgetLocalMessage,
+    setServerDraft: setServerDraft
+  });
+  var queueRequestId = chatQueue.queueRequestId;
+  var drawQueue = chatQueue.drawQueue;
+  var refreshQueue = chatQueue.refreshQueue;
+  var restoreQueuedDraft = chatQueue.restoreQueuedDraft;
+  var sendQueuedText = chatQueue.sendQueuedText;
 
   var chatSearch = createChatSearch({
     log: log,
@@ -443,241 +511,6 @@ import {createChatBranching} from './chat-branching.js';
     triggerHaptic("success");
     clearTimeout(btn._t);
     btn._t = setTimeout(function () { btn.innerHTML = old; btn.classList.remove("done"); }, 1400);
-  }
-
-  function paintProtocolBody(bq) {
-    if(bq._commandUI){bq._commandUI.restore();return;}
-    var pre = bq.querySelector("pre");
-    if (!pre || bq._pbText === undefined) return;
-    var expanded = bq.classList.contains("expanded") || bq.classList.contains("pb-short");
-    bq.querySelector(".pb-toggle")?.setAttribute("aria-expanded",String(expanded));
-    var text = bq._pbText;
-    if(bq.dataset.webFold==='1'){
-      if(text.length>20000)pre.textContent=text;
-      else pre.innerHTML='<code>'+highlightCode(text,bq._pbLang||'shell')+'</code>';
-      return;
-    }
-    if (!expanded) {
-      // 收起时只构建三行 DOM；这不是内容删除，复制和展开都使用完整 _pbText。
-      var end = 0;
-      for (var i = 0; i < 3; i++) { end = text.indexOf("\n", end); if (end < 0) break; end++; }
-      if (end >= 0) text = text.slice(0, end);
-    }
-    // 大正文不做语法高亮膨胀，不为每个 token 创建 span。
-    if (text.length > 20000) pre.textContent = text;
-    else pre.innerHTML = '<code>' + highlightCode(text, bq._pbLang || "shell") + '</code>';
-  }
-
-  function closeOutputPage(bq) {
-    bq._outputVersion=(bq._outputVersion||0)+1;
-    bq._outputRequest?.abort();bq._outputRequest=null;bq._outputLoading=false;
-    bq.querySelector('.output-pages')?.remove();bq.classList.remove('output-open');
-    var trigger=bq.querySelector('.btn-output');if(trigger){trigger.innerHTML=svgIcon('external');trigger.title='查看完整输出';trigger.setAttribute('aria-expanded','false');}
-  }
-  function showOutputPage(bq, offset, previous) {
-    if(bq._outputLoading)return;
-    bq._outputLoading=true;
-    var version=bq._outputVersion=(bq._outputVersion||0)+1;
-    var controller=bq._outputRequest=new AbortController();
-    var area=bq.querySelector('.output-pages');
-    if(!area){area=document.createElement('div');area.className='output-pages';bq.appendChild(area);}
-    bq.classList.add('output-open');
-    var trigger=bq.querySelector('.btn-output');if(trigger){trigger.innerHTML=svgIcon('external');trigger.title='收起完整输出';trigger.setAttribute('aria-expanded','true');}
-    var loading=document.createElement('p');loading.className='output-page-label';loading.textContent='正在读取完整日志…';area.appendChild(loading);
-    api('/api/output/page',{method:'POST',signal:controller.signal,body:JSON.stringify({path:bq.getAttribute('data-output-path'),offset:offset})}).then(function(page){
-      if(version!==bq._outputVersion||!area.isConnected)return;
-      bq._outputPage=page;bq._outputPrevious=previous;area.replaceChildren();
-      var controls=document.createElement('div');controls.className='pb-head';
-      var label=document.createElement('span');label.className='output-page-label';
-      label.textContent=page.filename+' · '+page.offset+'–'+page.next_offset+' / '+page.size+' bytes';controls.appendChild(label);
-      [['prev','上一页',!previous.length],['next','下一页',page.eof],['copy','复制本页',false],['close','收起完整输出',false]].forEach(function(item){var button=document.createElement('button');button.type='button';button.className='code-btn btn-output-'+item[0];button.textContent=item[1];button.disabled=item[2];controls.appendChild(button);});
-      var pre=document.createElement('pre');pre.className='output-page-text';pre.dataset.enhanced='1';pre.textContent=page.text;
-      area.appendChild(controls);area.appendChild(pre);
-    }).catch(function(err){if(err.name!=='AbortError'&&version===bq._outputVersion){closeOutputPage(bq);toast('读取输出失败：'+err.message,true);}}).finally(function(){if(version===bq._outputVersion){bq._outputLoading=false;bq._outputRequest=null;}});
-  }
-
-  function enhanceExecutionBlock(bq,pre,text,title,lang){
-    if(bq.dataset.commandKey){enhanceCommandBlock(bq,text,{api,toast,copyText,saveFold:saveFoldState});return;}
-    bq.dataset.webFold='1';bq.classList.add('pb','execution-block');bq.classList.remove('pb-short');
-    const raw=bq.getAttribute('data-raw')||'';
-    const protocol=bq.getAttribute('data-protocol')||/^```([^\s:]+)/.exec(raw)?.[1]||null;
-    const state=bq.getAttribute('data-state')||'unknown';
-    const states={pending:'待执行',generating:'生成中',running:'运行中',success:'已运行',failed:'运行失败',stopped:'已停止',unknown:'执行记录'};
-    const caption=protocol?protocol+' '+(states[state]||states.unknown):state==='running'?'执行中':'输出'+(state==='stopped'?' · 已停止':'');
-    const row=document.createElement('button');row.type='button';row.className='pb-head pb-toggle execution-row';
-    row.setAttribute('aria-label','展开或收起 '+caption);row.setAttribute('aria-expanded',String(bq.classList.contains('expanded')));
-    row.innerHTML=(protocol?svgIcon(protocol.startsWith('file')?'file':'terminal'):'<span class="execution-dot state-'+escapeHtml(state)+'" aria-label="'+escapeHtml(states[state]||states.unknown)+'"></span>')+
-      '<span class="execution-label pb-title">'+escapeHtml(caption)+'</span><span class="execution-preview">'+escapeHtml(bq.getAttribute('data-preview')||text.split('\n').find(line=>line.trim())||title||'(无输出)')+'</span>'+svgIcon('chev','execution-caret');
-    const panel=document.createElement('div');panel.className='execution-code';
-    const head=document.createElement('div');head.className='code-header';
-    head.innerHTML='<span class="code-lang">'+(protocol?.startsWith('file')?'File':protocol?.startsWith('mcp')?'MCP':protocol?'Shell':'Output')+'</span><div class="code-actions">'+
-      '<button class="code-btn btn-wrap" type="button" aria-label="切换代码换行" title="切换代码换行">'+svgIcon('wrap')+'</button>'+
-      '<button class="code-btn btn-copy" type="button" aria-label="复制代码正文" title="复制代码正文">'+svgIcon('copy')+'</button>'+
-      (raw?'<button class="code-btn btn-copy-all" type="button" aria-label="复制完整协议" title="复制完整协议">'+svgIcon('copy')+'</button>':'')+
-      (bq.getAttribute('data-operation-details')?'<button class="code-btn btn-operation-details" type="button" aria-label="查看执行信息" title="查看执行信息">'+svgIcon('info')+'</button>':'')+
-      (bq.getAttribute('data-output-path')?'<button class="code-btn btn-output" type="button" aria-label="查看完整输出" title="查看完整输出" aria-expanded="false">'+svgIcon('external')+'</button>':'')+'</div>';
-    bq._pbText=text;bq._pbLang=lang;bq.replaceChildren(row,panel);panel.append(head);
-    if(pre){pre.dataset.enhanced='1';pre.classList.add('execution-pre');panel.append(pre);}
-    const detail=document.createElement('div');detail.className='execution-details';detail.hidden=true;detail.textContent=bq.getAttribute('data-operation-details')||'';panel.append(detail);
-    paintProtocolBody(bq);
-  }
-
-  function enhanceProtocolBlocks(container) {
-    var bqs = container.querySelectorAll("blockquote[expandable]");
-    Array.prototype.forEach.call(bqs, function (bq) {
-      if (bq.dataset.pb === "1") return;
-      bq.dataset.pb = "1";
-      var pre = bq.querySelector("pre");
-      var label = bq.querySelector("i");
-      var title = "";
-      var node = bq.firstChild;
-      while (node && node !== pre) { title += node.textContent || ""; node = node.nextSibling; }
-      title = title.replace(/\s+/g, " ").trim();
-      var text = pre ? (pre.querySelector("code") || pre).textContent : "";
-      // 语言从 <code class="language-xxx"> 读真值：此前写死 "CODE" → 落到 // 词法，
-      // 对协议块这种命令执行输出是错的。没有语言类时按 shell（# 注释）兜底，而不是
-      // 通用 // 词法——协议块本就是命令上下文。必须在下面清空 bq 之前读，否则 code
-      // 元素连同 class 会被 removeChild 掉。
-      var pbCode = pre && pre.querySelector("code");
-      var pbLang = "shell";
-      if (pbCode && pbCode.className) {
-        var pbLm = /language-([a-zA-Z0-9_+#.-]+)/.exec(pbCode.className);
-        if (pbLm) pbLang = pbLm[1];
-      }
-      enhanceExecutionBlock(bq,pre,text,title,pbLang);
-      return;
-    });
-  }
-
-  function enhanceBubbleContent(container) {
-    enhanceProtocolBlocks(container);
-    var pres = container.querySelectorAll("pre");
-    Array.prototype.forEach.call(pres, function (pre) {
-      if (pre.dataset.enhanced === "1") return;
-      if(pre.classList.contains('literal-diagnostic'))return;
-      pre.dataset.enhanced = "1";
-
-      var wrap = pre.closest(".code-block-wrap");
-      if (!wrap) {
-        wrap = document.createElement("div");
-        wrap.className = "code-block-wrap";
-        pre.parentNode.insertBefore(wrap, pre);
-
-        var codeTag = pre.querySelector("code");
-        var rawCode = codeTag ? codeTag.textContent : pre.textContent;
-        var lang = "CODE";
-        if (codeTag && codeTag.className) {
-          var lm = /language-([a-zA-Z0-9_+#.-]+)/.exec(codeTag.className);
-          if (lm) lang = lm[1];
-        }
-        wrap._codeText=rawCode;wrap._codeLang=lang;
-
-        var header = document.createElement("div");
-        header.className = "code-header";
-        header.innerHTML = '<span class="code-lang">' + escapeHtml(lang.toUpperCase()) + '</span>' +
-          '<div class="code-actions">' +
-            '<button class="code-btn btn-wrap" type="button" title="切换自动换行">' + svgIcon("wrap") + '<span>换行</span></button>' +
-            '<button class="code-btn btn-copy" type="button" title="复制代码">' + svgIcon("copy") + '<span>复制</span></button>' +
-          '</div>';
-
-        if (rawCode.length > 20000) pre.textContent = rawCode;
-        else pre.innerHTML = '<code>' + highlightCode(rawCode, lang) + '</code>';
-        wrap.appendChild(header);
-        wrap.appendChild(pre);
-      }
-      // 点击行为统一走 log 上的事件委托（bindContentClicks），这里只负责建壳 +
-      // 高亮。旧实现每次渲染都重绑一遍，而流式 edit 帧每批 token 都重建整棵子树。
-    });
-  }
-
-  // 代码块按钮 + 行内代码复制，统一委托到聊天容器上。
-  // 行内 <code>（含引用块 / 表格单元格里的）以前完全没有绑定，点了没反应。
-  function bindContentClicks(root) {
-    root.addEventListener("click", function (e) {
-      if (!e.target.closest) return;
-      if(e.target.closest('.command-with-output'))return;
-
-      var btn = e.target.closest(".code-btn");
-      if (btn) {
-        var wrap = btn.closest(".code-block-wrap, blockquote.pb");
-        var pre = wrap && wrap.querySelector("pre");
-        e.stopPropagation();
-        if(btn.classList.contains('btn-operation-details')){const detail=wrap.querySelector('.execution-details');if(detail)detail.hidden=!detail.hidden;return;}
-        if (btn.classList.contains('btn-output')) {
-          if(wrap.classList.contains('output-open'))closeOutputPage(wrap);else showOutputPage(wrap,0,[]);return;
-        }
-        if (btn.classList.contains('btn-output-copy')) {
-          if (wrap._outputPage) copyText(wrap._outputPage.text)
-            .then(function () { flashCopied(btn, true); }).catch(function () { toast('复制失败'); });
-          return;
-        }
-        if (btn.classList.contains('btn-output-close')) {
-          closeOutputPage(wrap);
-          wrap._outputPage = null; wrap._outputPrevious = []; return;
-        }
-        if (btn.classList.contains('btn-output-next')) {
-          var page = wrap._outputPage;
-          if (page && !page.eof) showOutputPage(wrap, page.next_offset, (wrap._outputPrevious || []).concat([page.offset]));
-          return;
-        }
-        if (btn.classList.contains('btn-output-prev')) {
-          var previous = (wrap._outputPrevious || []).slice();
-          if (previous.length) showOutputPage(wrap, previous.pop(), previous);
-          return;
-        }
-        if (btn.classList.contains("btn-copy-all")) {
-          copyText(wrap.getAttribute("data-raw") || "").then(function () { flashCopied(btn, true); })
-                                                      .catch(function () { toast("复制失败，请手动选中"); });
-          return;
-        }
-        if (!pre) return;
-        if (btn.classList.contains("btn-copy")) {
-          var codeEl = pre.querySelector("code") || pre;
-          copyText(wrap._pbText === undefined ? codeEl.textContent : wrap._pbText).then(function () { flashCopied(btn, true); })
-                                      .catch(function () { toast("复制失败，请手动选中"); });
-        } else if (btn.classList.contains("btn-wrap")) {
-          pre.classList.toggle("wrapped");
-          btn.classList.toggle("done", pre.classList.contains("wrapped"));
-        }
-        return;
-      }
-
-      // 协议块：单击任意处展开/收起；双击/三击（e.detail>1）取消待切换、留给选词；
-      // 拖选结束的 click 因有选区也不切换。≤3 行的块（pb-short）不折叠。
-      var foldBq = e.target.closest("blockquote.pb");
-      if (foldBq) {
-        e.stopPropagation();
-        if (foldBq.classList.contains("pb-short") || e.target.closest(".pb-folded, .output-pages")) return;
-        clearTimeout(foldBq._ft);
-        if (e.detail > 1) return;
-        if(e.detail===0){foldBq.classList.toggle('expanded');paintProtocolBody(foldBq);saveFoldState(foldBq);return;}
-        foldBq._ft = setTimeout(function () {
-          if (String(window.getSelection() || "").length) return;
-          if(foldBq.classList.contains("output-open")){closeOutputPage(foldBq);foldBq.classList.remove("expanded");}else foldBq.classList.toggle("expanded");
-          paintProtocolBody(foldBq);
-          saveFoldState(foldBq);
-        }, 250);
-        return;
-      }
-
-      // 剧透块：点一下揭示（露出后不再拦截，交回下面的选词/复制逻辑）。
-      var spoiler = e.target.closest("tg-spoiler");
-      if (spoiler && !spoiler.classList.contains("revealed")) {
-        spoiler.classList.add("revealed");
-        e.stopPropagation();
-        return;
-      }
-
-      var inline = e.target.closest("code");
-      if (!inline || inline.closest("pre")) return;           // 大代码块交给上面的按钮
-      if (String(window.getSelection() || "").length) return; // 用户在选词，不抢
-      copyText(inline.textContent).then(function () {
-        inline.classList.add("copied");
-        triggerHaptic("success");
-        clearTimeout(inline._t);
-        inline._t = setTimeout(function () { inline.classList.remove("copied"); }, 1200);
-      }).catch(function () { toast("复制失败，请手动选中"); });
-    });
   }
 
   function isTokenUsageText(text) {
@@ -1092,7 +925,7 @@ import {createChatBranching} from './chat-branching.js';
         setInlineMedia(entry,pending.files.map(file=>{
           const url=URL.createObjectURL(file);entry.objectUrls.push(url);
           return {kind:file.type.startsWith('image/')?'photo':mediaKindFromName(file.name),filename:file.name,
-            download_url:url,local_preview:true,ingress_mode:fileModes.get(file)||'attachment'};
+            download_url:url,local_preview:true,ingress_mode:chatUploads.getFileMode(file)};
         }));
       }
     }
@@ -1115,7 +948,7 @@ import {createChatBranching} from './chat-branching.js';
     if(phase==='failed'){
       const retry=document.createElement('button');retry.type='button';retry.textContent='重试';retry.setAttribute('aria-label','重试发送此消息');
       retry.onclick=()=>{
-        if(textSubmitting||uploadQueue||!historyReady||currentConnState)return;
+        if(chatQueue.isSubmitting()||chatUploads.isUploading()||!historyReady||currentConnState)return;
         if(pending.files)sendFiles(pending.text,pending.files);
         else sendQueuedText(pending.text,pending.submission);
       };
@@ -1125,7 +958,8 @@ import {createChatBranching} from './chat-branching.js';
   }
   function syncLocalMessageVisibility(pending){
     const entry=pending.entry;if(!entry?.row.isConnected||entry.durable)return;
-    const queued=pending.phase==='queued'&&queueState?.conversation_id===pending.cid&&queueState.items?.some(item=>item.id===pending.queueId);
+    const qState=chatQueue.getState();
+    const queued=pending.phase==='queued'&&qState?.conversation_id===pending.cid&&qState.items?.some(item=>item.id===pending.queueId);
     // 队列卡片还在时只显示一份；交接时保留原气泡，直到持久记录接替它。
     entry.row.hidden=!!queued;entry.row.classList.toggle('msg-row',!queued);
   }
@@ -1492,7 +1326,7 @@ import {createChatBranching} from './chat-branching.js';
         try{sessionStorage.setItem(draftKey(rejectedCid),frame.rejected_text);}catch(e){}
         if(rejectedCid===selectedConversationId&&!input.value)input.value=frame.rejected_text;
       }
-      if(uploadQueue&&uploadQueue.conversation_id===rejectedCid&&uploadQueue.finish){uploadQueue.rejected=true;uploadQueue.error=frame.text;uploadQueue.awaitingTurn=false;uploadQueue.finish(frame.text);}
+      chatUploads.onFrameRejected(rejectedCid,frame.text);
       toast(frame.text||'请求未提交',true);
       setBusy(!!window.XGentConversations?.running);
       return;
@@ -1513,8 +1347,8 @@ import {createChatBranching} from './chat-branching.js';
         return;
       }
       if(['generation_end','turn_end','turn_error'].includes(frame.type))finishRun(frame);
-      if(uploadQueue?.conversation_id===frame.conversation_id && ['turn_end','turn_error'].includes(frame.type) && uploadQueue.finish){
-        uploadQueue.awaitingTurn=false;uploadQueue.finish(frame.type==='turn_error'?frame.text:null);
+      if(['turn_end','turn_error'].includes(frame.type)){
+        chatUploads.onOtherConversationTurnDone(frame.conversation_id,frame.type==='turn_error',frame.text);
       }
       return;
     }
@@ -1605,12 +1439,7 @@ import {createChatBranching} from './chat-branching.js';
       pendingActionReconcile=true;
       reconcileUnboundUserMessages();
       var error = frame.type === "turn_error" ? (frame.text || "处理失败") : null;
-      var queuedTurn = uploadQueue;
-      if (queuedTurn && queuedTurn.finish) {
-        queuedTurn.awaitingTurn = false;
-        if (error) queuedTurn.error = error;
-        queuedTurn.finish(error);
-      }
+      var queuedTurn = chatUploads.onCurrentTurnDone(error);
       var completed = Promise.resolve();
       // A completed turn is already represented by send/edit/delete frames.
       // Re-reading DB here used to erase the live placeholder and rebuild every bubble.
@@ -2155,7 +1984,7 @@ import {createChatBranching} from './chat-branching.js';
       return api('/api/events',{signal:controller.signal}).then(data=>{
         if(gen!==historyGen||selectedConversationId)return;
         if(data.epoch&&Number.isSafeInteger(data.cursor)){streamEpoch=data.epoch;streamCursor=data.cursor;}
-        uiGeneration=null;queueEnabled=true;historyAnchor=null;historyControls({messages:[]});
+        uiGeneration=null;chatQueue.setEnabled(true);historyAnchor=null;historyControls({messages:[]});
         const retained=new Set();retainLocalMessages(retained,null);
         Array.from(new Set(Object.values(byMessageId))).forEach(entry=>{if(!retained.has(entry))removeEntry(entry);});
         byMessageId={};log.replaceChildren();msgCount=0;lastStreamEntry=null;
@@ -2193,7 +2022,7 @@ import {createChatBranching} from './chat-branching.js';
         if(!input.value){try{input.value=sessionStorage.getItem(draftKey())||'';}catch(e){}}
         syncSendState();
       }
-      if(typeof data.queue_enabled==='boolean')queueEnabled=data.queue_enabled;
+      if(typeof data.queue_enabled==='boolean')chatQueue.setEnabled(data.queue_enabled);
       const sameGeneration=uiGeneration===null || data.ui_generation==null || uiGeneration===data.ui_generation;
       const preserveReading=!!readingAnchor&&sameGeneration&&!unavailableAnchor&&!data.reset;
       const currentAnchor=preserveReading?scrollAnchor():null;
@@ -2290,171 +2119,28 @@ import {createChatBranching} from './chat-branching.js';
 
   function syncSendState() {
     updateInputHeight();
-    btnSend.classList.toggle("ready", input.value.trim().length > 0 || pendingFiles.length > 0 || !!serverDrafts[selectedConversationId]?.media?.length);
+    btnSend.classList.toggle("ready", input.value.trim().length > 0 || chatUploads.hasPendingFiles() || chatUploads.hasServerDraftMedia(selectedConversationId));
     updateSendAvailability();
   }
 
   function updateSendAvailability(){
-    var queueable=queueEnabled&&(pendingFiles.length>0||!input.value.trim().startsWith('/'));
-    btnSend.disabled=!!textSubmitting||!!uploadQueue||!historyReady||!!currentConnState||!!window.XGentConversations?.readOnly||(conversationBusy&&!queueable);
-    btnSend.classList.toggle('hidden',conversationBusy&&!queueEnabled);
+    var qEnabled=chatQueue.isEnabled();
+    var queueable=qEnabled&&(chatUploads.hasPendingFiles()||!input.value.trim().startsWith('/'));
+    btnSend.disabled=chatQueue.isSubmitting()||chatUploads.isUploading()||!historyReady||!!currentConnState||!!window.XGentConversations?.readOnly||(conversationBusy&&!queueable);
+    btnSend.classList.toggle('hidden',conversationBusy&&!qEnabled);
     btnSend.title=conversationBusy&&queueable?'加入待发队列 (Enter)':'发送消息 (Enter)';
   }
 
-  function queueRequestId(){return globalThis.crypto?.randomUUID?.()||('q'+Date.now().toString(36)+Math.random().toString(36).slice(2));}
-  function queueReason(reason){return {waiting:'等待安全接入点',stopped:'已停止 · 手动继续',failed:'执行未完成 · 手动继续',restart:'来源进程已退出 · 手动继续',ask:'等待表单提交',ask_cancelled:'表单已取消 · 手动继续',generation:'上下文已改变 · 请取回重发',archived:'对话已归档'}[reason]||'排队中';}
-  function drawQueue(error){
-    var panel=document.getElementById('message-queue');if(!panel)return;
-    var items=queueState?.conversation_id===selectedConversationId?queueState.items:[];
-    var recovering=Array.from(queueActions.values()).filter(p=>['cancel','edit'].includes(p.action)&&p.item?.conversation_id===selectedConversationId&&!items?.some(i=>i.id===p.item.id));
-    var anchor=scrollAnchor();
-    panel.replaceChildren();panel.hidden=!items?.length&&!error&&!recovering.length;
-    for(const pending of localMessages.values())syncLocalMessageVisibility(pending);
-    if(panel.hidden)return;
-    var head=document.createElement('div');head.className='queue-head';
-    var title=document.createElement('strong');title.textContent='待发消息 · '+(items?.length||0)+' 条';head.appendChild(title);
-    function button(label,fn){var b=document.createElement('button');b.type='button';b.textContent=label;b.onclick=fn;return b;}
-    if(items?.length&&queueState?.paused&&queueState.reason!=='ask')head.appendChild(button('继续发送',()=>changeQueue(null,'resume')));
-    if(items?.length>3)head.appendChild(button(queueExpanded?'收起':'展开全部',()=>{queueExpanded=!queueExpanded;drawQueue();}));
-    panel.appendChild(head);
-    var list=document.createElement('div');list.className='queue-list';
-    (queueExpanded?items:items?.slice(0,3)||[]).forEach(item=>{
-      var row=document.createElement('div');row.className='queue-item';row.dataset.queueId=item.id;
-      var preview=document.createElement('div');preview.className='queue-preview';
-      var p=document.createElement('p');p.textContent=item.text;p.title=item.text;
-      if(item.files?.length){const files=document.createElement('small');files.className='queue-files';files.textContent='📎 '+item.files.map(file=>file.filename).join(' · ');preview.append(files);}
-      var reason=document.createElement('small');reason.textContent=queueReason(item.reason)+' · '+item.origin;
-      preview.append(p,reason);row.appendChild(preview);
-      var actions=document.createElement('div');actions.className='queue-actions';
-      ['cancel','edit'].forEach(action=>{var b=button(action==='cancel'?'❌ 取消':'编辑',()=>changeQueue(item,action));b.disabled=!!queueActions.get(item.id)?.busy;actions.appendChild(b);});
-      row.appendChild(actions);list.appendChild(row);
-    });panel.appendChild(list);
-    recovering.forEach(p=>{
-      var row=document.createElement('div');row.className='queue-actions';
-      var text=document.createElement('span');text.textContent=p.busy?'正在取回消息…':'尚未确认是否取回，请重试。';row.appendChild(text);
-      var retry=button('重试取回',()=>changeQueue(p.item,p.action));retry.disabled=p.busy;row.appendChild(retry);panel.appendChild(row);
-    });
-    if(error){var note=document.createElement('p');note.className='queue-error';note.textContent=error;panel.append(note,button('刷新队列',()=>refreshQueue(true)));}
-    restoreScrollAnchor(anchor);
-  }
-
-  async function refreshQueue(force){
-    if(loggedOut||!selectedConversationId||!historyReady)return;
-    if(queueController&&!force){queueRefreshPending=true;return;}
-    queueRefreshPending=false;
-    queueController?.abort();var controller=queueController=new AbortController(),version=++queueVersion,cid=selectedConversationId;
-    try{
-      var response=await fetch('/api/queue?conversation_id='+encodeURIComponent(cid),{credentials:'same-origin',signal:controller.signal});
-      if(response.status===404){queueEnabled=false;return;}
-      var data=await response.json();if(!response.ok)throw new Error(data.error||'读取队列失败');
-      if(version!==queueVersion||cid!==selectedConversationId||data.conversation_id!==cid)return;
-      queueEnabled=true;
-      if(!queueState||JSON.stringify(queueState)!==JSON.stringify(data)){queueState=data;drawQueue();}
-      await reconcileQueueEdits(cid);
-    }catch(e){if(e.name!=='AbortError'&&version===queueVersion)drawQueue(e.message);}
-    finally{if(queueController===controller){queueController=null;if(queueRefreshPending)refreshQueue();}updateSendAvailability();}
-  }
-
-  async function reconcileQueueEdits(cid){
-    for(const [key,p] of Array.from(queueActions)){
-      if(p.busy||p.checking||p.item?.conversation_id!==cid||!['edit','cancel'].includes(p.action))continue;
-      p.checking=true;
-      try{
-        const response=await fetch('/api/queue/status?'+new URLSearchParams({conversation_id:cid,id:p.item.id,request_id:p.request_id}),{credentials:'same-origin'});
-        if(!response.ok)continue;
-        const result=await response.json();
-        if(result.state==='recovered'){restoreQueuedDraft(cid,result.item.text,p.request_id);await restoreQueuedFiles(cid,result.item);}
-        if(['recovered','settled','already_started','unavailable','waiting'].includes(result.state)){
-          queueActions.delete(key);persistQueueEdits();
-          if(cid===selectedConversationId)drawQueue();
-        }
-      }catch{}finally{p.checking=false;}
-    }
-  }
-
-  function restoreQueuedDraft(cid,text,key){
-    if(recoveredEdits.has(key))return;
-    recoveredEdits.add(key);
-    var draft=cid===selectedConversationId?input.value:conversationDrafts[cid]||'';
-    var merged=text+(draft?'\n\n'+draft:'');conversationDrafts[cid]=merged;
-    try{sessionStorage.setItem(draftKey(cid),merged);}catch(e){}
-    try{sessionStorage.setItem('xgent_queue_recovered',JSON.stringify(Array.from(recoveredEdits).slice(-200)));}catch(e){}
-    if(cid===selectedConversationId){input.value=merged;syncSendState();input.dispatchEvent(new Event('input'));input.focus();}
-  }
-
-  async function restoreQueuedFiles(cid,item){
-    if(!item.files?.length)return;
-    const lineage=await api('/api/workbench/conversations/lineage?conversation_id='+encodeURIComponent(cid));
-    setServerDraft(cid,lineage.draft);
-  }
-
-  async function changeQueue(item,action){
-    var cid=item?.conversation_id||selectedConversationId,key=item?.id||('resume:'+cid),previous=queueActions.get(key);
-    if(previous?.busy)return;
-    var pending=previous?.action===action?previous:{action,request_id:queueRequestId(),item};pending.busy=true;queueActions.set(key,pending);persistQueueEdits();drawQueue();
-    try{
-      var data=await api('/api/queue/'+action,{method:'POST',body:JSON.stringify({conversation_id:cid,id:item?.id,
-        generation:item?.generation??queueState.generation,revision:item?.revision??queueState.revision,request_id:pending.request_id})});
-      if(action==='edit'||action==='cancel'){restoreQueuedDraft(cid,data.text,pending.request_id);await restoreQueuedFiles(cid,data);}
-      if(action==='edit'||action==='cancel')for(const local of localMessages.values())if(local.queueId===item?.id)forgetLocalMessage(local,true);
-      queueActions.delete(key);persistQueueEdits();await refreshQueue(true);drawQueue();
-    }catch(e){pending.busy=false;pending.error=e.message;if(e.status===409){queueActions.delete(key);persistQueueEdits();await refreshQueue(true);toast(e.message,true);if(cid===selectedConversationId)drawQueue();}else if(cid===selectedConversationId)drawQueue(e.message);else toast(e.message,true);}
-  }
-
-  function persistQueueEdits(){
-    try{sessionStorage.setItem('xgent_queue_edits',JSON.stringify(Array.from(queueActions.values()).filter(p=>['cancel','edit'].includes(p.action)).map(p=>({action:p.action,request_id:p.request_id,item:{id:p.item.id,conversation_id:p.item.conversation_id,generation:p.item.generation,revision:p.item.revision}}))));}catch(e){}
-  }
-
-  async function sendQueuedText(text,retrySubmission){
-    var cid=selectedConversationId,draft=input.value;
-    const token=cid?null:window.XGentConversations?.newToken;
-    if(token&&!textSubmission){try{const saved=JSON.parse(sessionStorage.getItem('xgent-new-chat-submission')||'null');if(saved?.token===token)textSubmission=saved;}catch{}}
-    if(retrySubmission)textSubmission=retrySubmission;
-    if(!textSubmission||textSubmission.cid!==cid||textSubmission.token!==token||textSubmission.text!==text){textSubmission={cid,token,text,group_id:window.XGentConversations?.newGroup||'ungrouped',generation:uiGeneration,request_id:queueRequestId()};}
-    var submission=textSubmission;textSubmitting=true;updateSendAvailability();
-    const pending=localMessage('send:'+submission.request_id,{cid,token,text,submission,draft});
-    setLocalMessageState(pending,'sending');
-    const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),20000);
-    pending.controller=controller;
-    const slowTimer=setTimeout(()=>setLocalMessageState(pending,'confirming'),1600);
-    if(token){try{sessionStorage.setItem('xgent-new-chat-submission',JSON.stringify(submission));}catch{}}
-    try{
-      var result=await api('/api/chat',{method:'POST',signal:controller.signal,body:JSON.stringify({text,request_id:submission.request_id,
-        ...(token?{new_conversation:token,group_id:submission.group_id}:{conversation_id:cid,generation:submission.generation})})});
-      if(!result.ok&&!result.queued&&!result.management)throw new Error('暂未收到发送确认');
-      clearTimeout(slowTimer);
-      pending.management=!!result.management;
-      pending.recoverHistory=Number.isSafeInteger(result.record_id)&&!pending.earlyFrames?.length;
-      if(result.conversation_id){pending.cid=result.conversation_id;pending.token=null;}
-      if(result.queued&&result.id){pending.queueId=result.id;byMessageId['queue:'+result.id]=pending.entry;}
-      if(token){window.XGentConversations?.materialize(result,token,submission.group_id);cid=result.conversation_id;try{sessionStorage.removeItem('xgent-new-chat-submission');}catch{}}
-      if(result.ok||result.queued||result.management)setServerDraft(cid,null);
-      const clearDraft=draft.trim()===text||!draft.trim();
-      if(clearDraft&&cid===selectedConversationId&&input.value===draft){input.value='';updateInputHeight();conversationDrafts[cid]='';try{sessionStorage.removeItem(draftKey(cid));}catch(e){}}
-      else if(clearDraft&&cid!==selectedConversationId&&conversationDrafts[cid]===draft){conversationDrafts[cid]='';try{sessionStorage.removeItem(draftKey(cid));}catch(e){}}
-      if(result.management)forgetLocalMessage(pending,true);
-      else if(!pending.entry?.durable)setLocalMessageState(pending,result.queued?'queued':'accepted');
-      textSubmission=null;await refreshQueue(true);triggerHaptic();
-    }catch(e){
-      clearTimeout(slowTimer);
-      if(pending.cancelled)return;
-      if(pending.entry?.durable){textSubmission=null;return;}
-      if(e.status>=400&&e.status<500){textSubmission=null;pending.submission=null;if(token){try{sessionStorage.removeItem('xgent-new-chat-submission');}catch{}}}
-      const error=e.name==='AbortError'?'发送确认超时':e instanceof TypeError?'网络连接中断':e.message;
-      setLocalMessageState(pending,'failed',error+'，内容已保留');toast(e.message+'；内容已保留，可重试发送。',true);
-    }
-    finally{clearTimeout(timer);clearTimeout(slowTimer);textSubmitting=false;syncSendState();}
-  }
-
   function send() {
-    if(!selectedConversationId&&!pendingFiles.length){const text=input.value.trim();if(text&&!btnSend.disabled)sendQueuedText(text);return;}
-    if(queueEnabled&&!pendingFiles.length&&!input.value.trim().startsWith('/')){
-      var queuedText=input.value.trim()||serverDrafts[selectedConversationId]?.send_text||'';if(!queuedText||btnSend.disabled)return;
+    var hasFiles = chatUploads.hasPendingFiles();
+    var qEnabled = chatQueue.isEnabled();
+    if(!selectedConversationId&&!hasFiles){const text=input.value.trim();if(text&&!btnSend.disabled)sendQueuedText(text);return;}
+    if(qEnabled&&!hasFiles&&!input.value.trim().startsWith('/')){
+      var queuedText=input.value.trim()||chatUploads.getServerDraft(selectedConversationId)?.send_text||'';if(!queuedText||btnSend.disabled)return;
       sendQueuedText(queuedText);return;
     }
     if(viewingPast){historyAnchor=null;viewingPast=false;newFrames=0;newerAvailable=false;updateHistoryState();}
-    var text = input.value.trim()||serverDrafts[selectedConversationId]?.send_text||'';
-    var hasFiles = pendingFiles.length > 0;
+    var text = input.value.trim()||chatUploads.getServerDraft(selectedConversationId)?.send_text||'';
     if ((!text && !hasFiles) || btnSend.disabled) return;
 
     if (!hasFiles) makeBubble("user", text);
@@ -2463,7 +2149,7 @@ import {createChatBranching} from './chat-branching.js';
     updateInputHeight(true);
     syncSendState();
     hideSuggest();
-    if(!hasFiles||!queueEnabled)setBusy(true);
+    if(!hasFiles||!qEnabled)setBusy(true);
     triggerHaptic();
 
     if (hasFiles) {
@@ -2486,264 +2172,6 @@ import {createChatBranching} from './chat-branching.js';
       syncSendState(); setBusy(false);
     });
   }
-
-  function cancelUploads(reason) {
-    if (!uploadQueue) return;
-    uploadQueue.cancelled = true;
-    if (reason && uploadQueue.finish) uploadQueue.finish(reason);
-  }
-
-  async function uploadFileChunks(batch, mode, modes, text, key, progress) {
-    var pause=ms=>new Promise(resolve=>setTimeout(resolve,ms));
-    async function control(path, payload){
-      var last;
-      for(var attempt=0;attempt<4;attempt++){
-        var controller=new AbortController(),timer=setTimeout(()=>controller.abort(),20000);
-        try{return await api(path,payload===undefined?{signal:controller.signal}:{method:'POST',body:JSON.stringify(payload),signal:controller.signal});}
-        catch(error){last=error;if(error.status===507||error.status&&error.status<500)throw error;}
-        finally{clearTimeout(timer);}
-        await pause(400*(attempt+1));
-      }
-      throw new Error('暂时无法确认传输状态，重试会从已接收位置继续：'+last.message);
-    }
-    var transfer=await control('/api/file-transfers/init',{
-      idempotency_key:key,conversation_id:batch.conversation_id,mode:mode,text:text,modes:modes,queue:queueEnabled,generation:batch.generation,
-      ...(batch.new_conversation?{new_conversation:batch.new_conversation,group_id:batch.group_id}:{}),
-      files:batch.files.map(file=>({filename:file.name,size:file.size}))
-    });
-    if(transfer.state==='accepted')return {...transfer,duplicate:true};
-    var id=transfer.transfer_id,total=batch.files.reduce((sum,file)=>sum+file.size,0);
-    var offsets=transfer.offsets.slice();
-    function setProgress(extra){
-      var received=offsets.reduce((sum,size)=>sum+size,0)+extra;
-      progress.textContent=received>=total?'传输完成，正在保存…':'上传 '+Math.min(99,Math.floor(received/total*100))+'%';
-    }
-    for(var index=0;index<batch.files.length;index++){
-      var file=batch.files[index],failures=0;
-      while(offsets[index]<file.size){
-        if(batch.cancelled)throw new Error('传输已暂停；重试将从已接收位置继续');
-        var start=offsets[index],chunk=file.slice(start,start+transfer.chunk_bytes);
-        try{
-          var result=await new Promise(function(resolve,reject){
-            var request=new XMLHttpRequest();
-            request.open('POST','/api/file-transfers/chunk/'+id+'?index='+index+'&offset='+start);
-            request.withCredentials=true;request.timeout=90000;
-            request.setRequestHeader('Content-Type','application/octet-stream');
-            request.upload.onprogress=event=>setProgress(event.loaded);
-            request.onerror=()=>reject(new Error('分块网络中断'));
-            request.ontimeout=()=>reject(new Error('分块响应超时'));
-            request.onload=function(){
-              var body;try{body=JSON.parse(request.responseText);}catch(error){body={};}
-              if(request.status>=200&&request.status<300)resolve(body);
-              else{var failure=new Error(body.error||'HTTP '+request.status);failure.status=request.status;reject(failure);}
-            };
-            request.send(chunk);
-          });
-          offsets[index]=result.offset;failures=0;setProgress(0);
-        }catch(error){
-          if(error.status===507||error.status&&error.status<500&&error.status!==409)throw error;
-          progress.textContent='正在核对已接收分块…';
-          var state=await control('/api/file-transfers/status/'+id);
-          offsets=state.offsets;
-          if(state.state==='accepted')return state;
-          if(offsets[index]>start){failures=0;continue;}
-          if(++failures>=4)throw new Error('连接暂时中断，已接收部分保留，重试可继续上传');
-          await pause(500*failures);
-        }
-      }
-    }
-    progress.textContent='传输完成，正在保存…';
-    await control('/api/file-transfers/complete/'+id,{});
-    for(;;){
-      var status=await control('/api/file-transfers/status/'+id);
-      if(status.state==='accepted')return status;
-      if(status.state==='failed')throw new Error(status.error||'服务器保存失败；已传数据保留，可重试');
-      if(status.state==='receiving')throw new Error('服务已重启，已传数据保留，请重试确认');
-      progress.textContent='传输完成，正在保存校验…';
-      await pause(800);
-    }
-  }
-
-  async function sendFiles(text, selected) {
-    var batch = { conversation_id:selectedConversationId,generation:uiGeneration,
-      new_conversation:selectedConversationId?null:window.XGentConversations?.newToken,group_id:window.XGentConversations?.newGroup||'ungrouped',
-      files: selected || pendingFiles.slice(), next: 0, cancelled: false, finish: null, awaitingTurn: false };
-    uploadQueue = batch;
-    if (selected) { pendingFiles=pendingFiles.filter(function(f){return selected.indexOf(f)<0;});renderPendingFiles(); }
-    else clearPendingFiles();
-    try {
-      // Submit a whole selection once; per-file modes preserve attachment/upload intent.
-      if (!batch.cancelled) {
-        var f = batch.files[0];
-        var modes = batch.files.map(file=>fileModes.get(file)||'attachment');
-        var mode = modes.every(value=>value==='server_upload') ? 'server_upload' : 'attachment';
-        batch.files.forEach(file=>fileStatuses.set(file,'上传中'));
-        fileStatuses.set(f,"上传中");
-        var caption = text;
-        var signature = JSON.stringify([mode,text,modes,batch.generation,batch.new_conversation||batch.conversation_id,batch.files.map(file=>[file.name,file.size,file.lastModified])]);
-        var previous = fileBatchKeys.get(f);
-        var requestKey = previous?.signature===signature ? previous.key : (crypto.randomUUID?crypto.randomUUID():Date.now()+'-'+Math.random());
-        const pending=localMessage('upload:'+requestKey,{cid:batch.conversation_id,token:batch.new_conversation,text,files:batch.files});
-        var entry=batch.entry=pending.entry;
-        if(!queueEnabled)setBusy(true);
-        // HTTP 只确认接收，turn_end 才允许下一份上传进入对话核心。
-        batch.awaitingTurn = !queueEnabled;
-        batch.rejected = false;
-        var turnDone = new Promise(function (resolve) { batch.finish = resolve; });
-        var fd = new FormData();
-        batch.files.forEach(file=>fd.append('file',file,file.name));
-        fd.append("text", caption);
-        fd.append('modes',JSON.stringify(modes));
-        if(queueEnabled)fd.append('queue','1');
-        if(batch.generation!==null)fd.append('generation',String(batch.generation));
-        byMessageId['upload:'+requestKey]=entry;
-        batch.files.forEach(file=>fileBatchKeys.set(file,{signature:signature,key:requestKey}));
-        fd.append('idempotency_key',requestKey);
-        if(batch.conversation_id)fd.append("conversation_id",batch.conversation_id);
-        else if(batch.new_conversation){fd.append('new_conversation',batch.new_conversation);fd.append('group_id',batch.group_id);}
-        try {
-          var progress=document.createElement('small');progress.className='upload-progress';progress.textContent='正在上传…';
-          entry.uploadProgress=progress;entry.bubble.insertBefore(progress,entry.footer||null);
-          var body;
-          if(batch.files.reduce((sum,file)=>sum+file.size,0)>8*1024*1024){
-            body=await uploadFileChunks(batch,mode,modes,caption,requestKey,progress);
-          }else{
-          var response = await new Promise(function(resolve,reject){
-            var request=new XMLHttpRequest();
-            request.open('POST',mode==='server_upload'?'/api/server-uploads':'/api/attachments');
-            request.withCredentials=true;
-            request.timeout=120000;
-            request.upload.onprogress=function(event){
-              progress.textContent=event.lengthComputable?(event.loaded>=event.total?'传输完成，正在保存…':'上传 '+Math.round(event.loaded/event.total*100)+'%'):'正在上传…';
-            };
-            request.upload.onload=function(){progress.textContent='传输完成，正在保存…';};
-            request.onerror=()=>reject(new Error('网络中断，文件仍保留，可重试本批文件'));
-            request.ontimeout=()=>reject(new Error('上传确认超时，文件仍保留，可重试本批文件'));
-            request.onload=()=>resolve({ok:request.status>=200&&request.status<300,status:request.status,
-              json:async()=>{try{return JSON.parse(request.responseText);}catch(e){throw new Error('暂未收到完整的上传确认，请重试核对');}}});
-            request.send(fd);
-          });
-          body = await response.json();
-          if (!response.ok) throw new Error(body.error || (response.status===413?'反向代理拒绝了上传（HTTP 413），请调整代理请求体限制后重试。':response.status===524?'代理等待服务器响应超时（HTTP 524），请先核对历史；不要重复提交已确认文件。':"HTTP " + response.status));
-          }
-          if(!body||!body.ok&&!body.queued&&!Number.isSafeInteger(body.record_id))throw new Error('暂未收到完整的上传确认，可重试本批文件');
-          if(body.queued){
-            pending.recoverHistory=Number.isSafeInteger(body.record_id)&&!pending.earlyFrames?.length;
-            if(body.conversation_id){pending.cid=body.conversation_id;pending.token=null;}
-            if(body.id){pending.queueId=body.id;byMessageId['queue:'+body.id]=entry;}
-            if(batch.new_conversation){batch.conversation_id=body.conversation_id;batch.generation=body.generation;window.XGentConversations?.materialize(body,batch.new_conversation,batch.group_id);}
-            batch.next=batch.files.length;batch.awaitingTurn=false;
-            progress.textContent='已保存到待发队列';setServerDraft(batch.conversation_id,null);
-            progress.remove();entry.uploadProgress=null;
-            if(!entry.durable)setLocalMessageState(pending,'queued');
-            batch.files.forEach(file=>fileBatchKeys.delete(file));
-            await refreshQueue(true);return;
-          }
-          batch.awaitingTurn=true;
-          progress.textContent='已接收，正在处理';
-          progress.remove();entry.uploadProgress=null;
-          if(!entry.durable)setLocalMessageState(pending,'accepted');
-          if(body.message&&batch.conversation_id===selectedConversationId)putHistoryFrame(body.message,streamEpoch);
-          else if(Number.isSafeInteger(body.record_id)&&!entry.durable&&batch.conversation_id===selectedConversationId){
-            const saved=await api('/api/workbench/history?presentation_ids='+body.record_id+'&conversation_id='+encodeURIComponent(batch.conversation_id));
-            if(batch.conversation_id===selectedConversationId)for(const row of saved.messages||[])putHistoryFrame(row,streamEpoch);
-          }
-          if(body.ok||body.record_id)setServerDraft(batch.conversation_id,null);
-          if(body.duplicate){batch.next=batch.files.length;batch.awaitingTurn=false;return;}
-        } catch (err) {
-          if(pending.entry?.durable){batch.next=batch.files.length;if(queueEnabled){batch.awaitingTurn=false;return;}await turnDone;return;}
-          batch.awaitingTurn = false;
-          progress?.remove();entry.uploadProgress=null;
-          setLocalMessageState(pending,'failed',err.message+'，文件已保留');
-          batch.files.forEach(file=>fileStatuses.set(file,'上传失败：'+err.message));
-          batch.error = f.name + " 上传失败：" + err.message;
-          return;
-        }
-        if(batch.rejected){fileStatuses.set(f,'未提交：'+batch.error);return;}
-        fileStatuses.set(f,"已接收，处理中");
-        batch.next = batch.files.length;
-        var turnError=await turnDone;
-        if(batch.rejected){batch.next=0;fileStatuses.set(f,'未提交：'+batch.error);return;}
-        if (turnError) return;
-        batch.finish = null;
-      }
-    } catch(err) {
-      batch.awaitingTurn=false;batch.error=err.message;
-    } finally {
-      var remaining = batch.files.slice(batch.next);
-      if(batch.conversation_id!==selectedConversationId){
-        const key=draftId(batch.conversation_id);conversationFiles[key]=remaining.concat(conversationFiles[key]||[]);
-        if(batch.next===0)conversationDrafts[key]=text;
-        uploadQueue=null;
-        return;
-      }
-      pendingFiles = remaining.concat(pendingFiles);
-      if (remaining.length) {
-        if (batch.next === 0 && !input.value) input.value = text;
-        conversationDrafts[draftId(selectedConversationId)]=input.value;
-        try{sessionStorage.setItem(draftKey(),input.value);}catch{}
-      }
-      uploadQueue = null;
-      renderPendingFiles();
-      // Disconnecting the upload queue does not finish an accepted server-side turn.
-      if (!batch.awaitingTurn&&!queueEnabled) setBusy(false);
-      if (batch.error) makeBubble("sys", "⚠️ " + batch.error);
-      if (remaining.length) toast("尚未发送的 " + remaining.length + " 个文件已保留在输入区", true);
-    }
-  }
-
-  window.addEventListener("paste", function (e) {
-    if (!e.clipboardData || !e.clipboardData.items) return;
-    var items = e.clipboardData.items;
-    var caught = false;
-    for (var i = 0; i < items.length; i++) {
-      if (items[i].type.indexOf("image") !== -1) {
-        var file = items[i].getAsFile();
-        if (file) {
-          pendingFiles.push(file);
-          caught = true;
-        }
-      }
-    }
-    if (caught) {
-      renderPendingFiles();
-      toast("已从剪贴板捕获图片截图");
-      triggerHaptic();
-    }
-  });
-
-  var dropOverlay = document.getElementById("drop-overlay");
-  var dragCounter = 0;
-  window.addEventListener("dragenter", function (e) {
-    if (!Array.from(e.dataTransfer?.types || []).includes('Files')) return;
-    e.preventDefault();
-    dragCounter++;
-    dropOverlay.classList.add("active");
-  });
-  window.addEventListener("dragleave", function (e) {
-    if (!dragCounter) return;
-    e.preventDefault();
-    dragCounter--;
-    if (dragCounter <= 0) {
-      dragCounter = 0;
-      dropOverlay.classList.remove("active");
-    }
-  });
-  window.addEventListener("dragover", function (e) { if(Array.from(e.dataTransfer?.types || []).includes('Files'))e.preventDefault(); });
-  window.addEventListener("drop", function (e) {
-    if (!Array.from(e.dataTransfer?.types || []).includes('Files')) return;
-    e.preventDefault();
-    dragCounter = 0;
-    dropOverlay.classList.remove("active");
-    if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length) {
-      for (var i = 0; i < e.dataTransfer.files.length; i++) {
-        pendingFiles.push(e.dataTransfer.files[i]);
-      }
-      renderPendingFiles();
-      toast("已添加 " + e.dataTransfer.files.length + " 个待发送文件");
-      triggerHaptic();
-    }
-  });
 
   var presentationRequest=0;
   async function refreshPresentation(requestedIds){
@@ -2860,102 +2288,7 @@ import {createChatBranching} from './chat-branching.js';
     catch(err){toast('打断失败：'+err.message,true);}
     finally{btnStop.disabled=false;}
   });
-  window.addEventListener("beforeunload", function (event) {
-    if (!uploadQueue) return;
-    event.preventDefault();
-    event.returnValue = "";
-  });
-  btnAttach.addEventListener("click", function () { fileInput.click(); });
-  document.getElementById('btn-server-upload').addEventListener('click',()=>serverUploadInput.click());
-  serverUploadInput.addEventListener('change',function(){
-    Array.from(serverUploadInput.files).forEach(file=>{fileModes.set(file,'server_upload');pendingFiles.push(file);});
-    serverUploadInput.value='';renderPendingFiles();
-  });
-
-  fileInput.addEventListener("change", function () {
-    for (var i = 0; i < fileInput.files.length; i++) pendingFiles.push(fileInput.files[i]);
-    fileInput.value = "";
-    renderPendingFiles();
-  });
-
-  function renderPendingFiles() {
-    conversationFiles[draftId(selectedConversationId)]=pendingFiles.slice();
-    const retained=new Set([...pendingFiles,...Object.values(conversationFiles).flat(),...(uploadQueue?.files||[])]);
-    pendingPreviews.forEach((value,file)=>{if(!retained.has(file)){URL.revokeObjectURL(value.url);pendingPreviews.delete(file);}});
-    pendingFilesEl.innerHTML = "";
-    pendingFiles.forEach(function (f, idx) {
-      var chip = document.createElement("div");
-      chip.className = "pending-file";
-      const mode=fileModes.get(f)||'attachment';chip.dataset.mode=mode;
-      const mediaKind=f.type.startsWith('image/')?'photo':f.type.startsWith('video/')?'video':mediaKindFromName(f.name);
-      if(mediaKind==='photo'||mediaKind==='video'){
-        let preview=pendingPreviews.get(f);
-        if(!preview){preview={url:URL.createObjectURL(f)};pendingPreviews.set(f,preview);}
-        const open=document.createElement('button');open.type='button';open.className='pending-media-preview';open.setAttribute('aria-label','预览 '+f.name);
-        open.onclick=()=>previewMedia(preview.url,f.name,mediaKind);
-        if(mediaKind==='photo'){const image=document.createElement('img');image.src=preview.url;image.alt=f.name;image.decoding='async';open.append(image);}
-        else{
-          const video=document.createElement('video');video.src=preview.url;video.preload='metadata';video.muted=true;video.playsInline=true;video.tabIndex=-1;video.setAttribute('aria-hidden','true');
-          video.addEventListener('loadedmetadata',()=>{if(video.duration>0)video.currentTime=Math.min(.1,video.duration/2);},{once:true});
-          const play=document.createElement('span');play.textContent='▶';open.append(video,play);
-        }
-        chip.appendChild(open);
-      }
-      var name = document.createElement("span");
-      name.className='pending-file-name';
-      name.textContent = (fileModes.get(f)==='server_upload'?'↑ 上传：':'📎 附件：') + f.name;
-      var del = document.createElement("button");
-      del.className = "pf-del";
-      del.type = "button";
-      del.textContent = "×";
-      del.setAttribute('aria-label','移除 '+f.name);
-      del.addEventListener("click", function () {
-        pendingFiles.splice(idx, 1);
-        renderPendingFiles();
-      });
-      chip.appendChild(name);
-      chip.appendChild(del);
-      var fileState=fileStatuses.get(f);
-      if(fileState){var note=document.createElement('span');note.textContent=fileState;note.className='wb-upload-status';chip.appendChild(note);}
-      if(fileState && fileState.indexOf('上传失败')===0){
-        var retry=document.createElement('button');retry.type='button';retry.className='wb-btn';retry.textContent='重试本批文件';
-        retry.onclick=function(){if(!uploadQueue&&!btnSend.disabled)sendFiles(input.value);};chip.appendChild(retry);
-      }
-      pendingFilesEl.appendChild(chip);
-    });
-    const serverDraft=serverDrafts[selectedConversationId];
-    for(const media of serverDraft?.media||[]){
-      const chip=document.createElement('div');chip.className='pending-file server-draft-file';chip.dataset.mode=media.ingress_mode||'attachment';
-      if(media.download_url&&(media.kind==='photo'||media.kind==='video')){
-        const open=document.createElement('button');open.type='button';open.className='pending-media-preview';open.setAttribute('aria-label','预览 '+media.filename);
-        open.onclick=()=>previewMedia(media.download_url,media.filename,media.kind);
-        const preview=document.createElement(media.kind==='photo'?'img':'video');preview.src=media.download_url;
-        if(media.kind==='photo'){preview.alt=media.filename;preview.decoding='async';}
-        else{preview.preload='metadata';preview.muted=true;preview.playsInline=true;preview.tabIndex=-1;const play=document.createElement('span');play.textContent='▶';open.append(play);}
-        open.append(preview);chip.append(open);
-      }
-      const name=document.createElement('span');name.className='pending-file-name';name.textContent=(media.ingress_mode==='server_upload'?'↑ 上传：':'📎 附件：')+media.filename;
-      const remove=document.createElement('button');remove.type='button';remove.className='pf-del';remove.textContent='×';remove.setAttribute('aria-label','移除 '+media.filename);
-      remove.onclick=async()=>{const cid=selectedConversationId;remove.disabled=true;try{
-        const result=await api('/api/workbench/conversations/draft',{method:'POST',body:JSON.stringify({conversation_id:cid,source_record_id:serverDraft.source_record_id,revision:serverDraft.revision,
-          keep:serverDraft.media.filter(item=>item.draft_key!==media.draft_key).map(item=>item.draft_key)})});setServerDraft(cid,result.draft);
-      }catch(error){toast(error.message,true);}finally{remove.disabled=false;}};
-      chip.append(name,remove);pendingFilesEl.append(chip);
-    }
-    pendingFilesEl.classList.toggle("hidden", pendingFiles.length === 0 && !serverDraft?.media?.length);
-    syncSendState();
-  }
-
-  function setServerDraft(cid,draft){
-    if(!cid)return;
-    if(draft?.media?.length)serverDrafts[cid]=draft;else delete serverDrafts[cid];
-    if(cid===selectedConversationId)renderPendingFiles();
-  }
-
-  function clearPendingFiles() {
-    pendingFiles = [];
-    renderPendingFiles();
-  }
+  chatUploads.installListeners();
 
   var chips = document.querySelectorAll("#empty-state .chip");
   Array.prototype.forEach.call(chips, function (chip) {
@@ -3173,7 +2506,7 @@ import {createChatBranching} from './chat-branching.js';
     if(event.detail.materialized){
       const firstSend=[...localMessages.values()].find(pending=>pending.cid===next&&!pending.management);
       selectedConversationId=next;uiGeneration=event.detail.generation;
-      queueController?.abort();queueController=null;queueVersion++;queueState=null;drawQueue();
+      chatQueue.resetForConversation(false);
       if(!loggedOut){
         if(firstSend&&!firstSend.replayOverflow&&!firstSend.recoverHistory){
           cancelHistoryPage();historyLoadController?.abort();historyGen++;
@@ -3187,16 +2520,16 @@ import {createChatBranching} from './chat-branching.js';
     }
     {
       const key=draftId(selectedConversationId);conversationDrafts[key]=input.value;
-      conversationFiles[key]=pendingFiles.slice();
+      conversationFiles[key]=chatUploads.getPendingFiles().slice();
       try{sessionStorage.setItem(draftKey(),input.value);}catch(e){}
     }
-    if(uploadQueue)uploadQueue.cancelled=true;
+    chatUploads.markCancelled();
     selectedConversationId=next;
     setBusy(!!currentRun());
-    queueController?.abort();queueController=null;queueVersion++;queueState=null;queueExpanded=false;drawQueue();
+    chatQueue.resetForConversation(true);
     input.value=conversationDrafts[draftId(next)]||'';
     try{input.value=input.value||sessionStorage.getItem(draftKey(next))||'';}catch(e){}
-    pendingFiles=(conversationFiles[draftId(next)]||[]).slice();renderPendingFiles();
+    chatUploads.setPendingFiles((conversationFiles[draftId(next)]||[]).slice());renderPendingFiles();
     historyGen++;historyAnchor=null;historyCursor=null;viewingPast=false;keepLoadedHistory=false;newFrames=0;newerAvailable=false;
     uiGeneration=null;uiRevisions={};uiDeleted={};pendingFrames=[];
     Array.from(new Set(Object.values(byMessageId))).forEach(removeEntry);
@@ -3207,7 +2540,7 @@ import {createChatBranching} from './chat-branching.js';
   window.addEventListener('xgent-conversation-materialized',event=>{
     const {conversation_id:cid,adopted}=event.detail;
     conversationDrafts[cid]=adopted?input.value:conversationDrafts.new||'';
-    conversationFiles[cid]=adopted?pendingFiles.slice():conversationFiles.new||[];
+    conversationFiles[cid]=adopted?chatUploads.getPendingFiles().slice():conversationFiles.new||[];
     delete conversationDrafts.new;delete conversationFiles.new;
     try{sessionStorage.setItem(draftKey(cid),conversationDrafts[cid]);sessionStorage.removeItem(draftKey(null));}catch{}
   });
@@ -3248,9 +2581,9 @@ import {createChatBranching} from './chat-branching.js';
     attachmentChanged: frame=>handleFrame({...frame,type:'attachment_changed'}),
     openCommands:openCommands,logout:logoutAction,
     commandError: function(){
-      if(conversationBusy||uploadQueue)return '当前正在生成或上传，请先停止或等待完成后再执行命令。';
+      if(conversationBusy||chatUploads.isUploading())return '当前正在生成或上传，请先停止或等待完成后再执行命令。';
       if(!historyReady||currentConnState)return '连接或历史同步尚未完成，请稍后再试。';
-      if(pendingFiles.length)return '请先发送或移除待上传附件，再执行命令。';
+      if(chatUploads.hasPendingFiles())return '请先发送或移除待上传附件，再执行命令。';
       return '';
     },
     command: function(command) {
@@ -3296,7 +2629,7 @@ import {createChatBranching} from './chat-branching.js';
     enhance: enhanceBubbleContent
   };
   try { input.value=sessionStorage.getItem(draftKey())||""; syncSendState(); } catch(e) {}
-  try{const saved=JSON.parse(sessionStorage.getItem('xgent-new-chat-submission')||'null');if(saved&&saved.token===window.XGentConversations?.newToken)textSubmission=saved;}catch{}
+  chatQueue.restoreNewChatSubmission();
   input.addEventListener("input",function(){try{sessionStorage.setItem(draftKey(),input.value);}catch(e){}});
   window.addEventListener('xgent-auth-expired',function(){
     cancelLocalMessages();
@@ -3304,11 +2637,10 @@ import {createChatBranching} from './chat-branching.js';
     if(actionRequest){actionRequest.abort();actionRequest=null;}
     if(actionDialog.open)closeAction();
     loggedOut=true;stopLiveTransport();cancelHistoryPage();historyLoadController?.abort();historyGen++;historyReady=false;pendingFrames=[];
-    queueController?.abort();queueController=null;queueVersion++;queueState=null;queueEnabled=false;queueActions.clear();recoveredEdits.clear();textSubmission=null;drawQueue();
+    chatQueue.resetForLogout();
     observedRuns.clear();finishedRuns.clear();
-    try{sessionStorage.removeItem('xgent_queue_edits');sessionStorage.removeItem('xgent_queue_recovered');}catch(e){}
     document.getElementById('media-preview-dialog')?.close();
-    cancelUploads('已退出登录');conversationFiles=Object.create(null);clearPendingFiles();pendingPreviews.forEach(value=>URL.revokeObjectURL(value.url));pendingPreviews.clear();input.value='';try { sessionStorage.removeItem(draftKey()); } catch(e) {}
+    cancelUploads('已退出登录');conversationFiles=Object.create(null);chatUploads.resetForLogout();input.value='';try { sessionStorage.removeItem(draftKey()); } catch(e) {}
     Array.from(new Set(Object.values(byMessageId))).forEach(removeEntry);
     log.replaceChildren();byMessageId={};uiRevisions={};uiDeleted={};uiGeneration=null;streamEpoch=null;streamCursor=null;
     hideSuggest();setBusy(false);document.getElementById('terminal-iframe').src='about:blank';
