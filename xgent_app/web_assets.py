@@ -48,6 +48,7 @@ ALLOWED_WORKBENCH_ASSETS = {
     "workbench-prompts.js", "workbench-tools.js",
     "chat-media.js", "chat-search.js", "chat-settings-legacy.js", "chat-branching.js",
     "chat-render.js", "chat-uploads.js", "chat-queue.js",
+    "chat-stream.js", "chat-history.js", "chat-actions.js",
 }
 
 # 静态/vendor 资源的内存缓存：文件未改动时不再读盘、不再重算哈希与压缩。

@@ -7,7 +7,6 @@ import {preventAutofill} from './input-policy.js';
 import {syncVisualPage,syncReplyPages} from './visual-pages.js';
 import {installCommandResults,updateCommandCards} from './command-output.js';
 import {installViewportFit} from './viewport.js';
-import {readHistory,canRetryHistory} from './history-loader.js';
 import {createChatMedia,mediaKindFromName} from './chat-media.js';
 import {createChatSearch} from './chat-search.js';
 import {createLegacySettings} from './chat-settings-legacy.js';
@@ -15,6 +14,9 @@ import {createChatBranching} from './chat-branching.js';
 import {createChatRender} from './chat-render.js';
 import {createChatUploads} from './chat-uploads.js';
 import {createChatQueue} from './chat-queue.js';
+import {createChatStream} from './chat-stream.js';
+import {createChatHistory} from './chat-history.js';
+import {createChatActions} from './chat-actions.js';
 (function () {
   "use strict";
 
@@ -60,7 +62,8 @@ import {createChatQueue} from './chat-queue.js';
   var initialConversationParams = new URLSearchParams(location.hash.split('?')[1] || '');
   var selectedConversationId = initialConversationParams.has('message') ? null : initialConversationParams.get('conversation');
   const commandSeries=installCommandSeries(log,{conversation:()=>selectedConversationId,currentRun,
-    captureAnchor:scrollAnchor,restoreAnchor:restoreScrollAnchor,restoreAfterLayout:stabilizeScrollAnchor,scrollAdjusted:noteScrollAdjustment});
+    captureAnchor:()=>chatHistory.scrollAnchor(),restoreAnchor:a=>chatHistory.restoreScrollAnchor(a),
+    restoreAfterLayout:(a,v)=>chatHistory.stabilizeScrollAnchor(a,v),scrollAdjusted:()=>chatHistory.noteScrollAdjustment()});
   var conversationDrafts = Object.create(null);
   var conversationFiles = Object.create(null);
   const seenAccessNotices = new Set();
@@ -92,16 +95,8 @@ import {createChatQueue} from './chat-queue.js';
   var uiGeneration = null;
   var uiRevisions = {};
   var uiDeleted = {};
-  var evtSource = null;
-  var reconnectTimer = null;
-  var reconnectDelay = 1000;
-  var streamWatchdog = null;
-  var streamGeneration = 0;
-  var streamEpoch = null;
-  var streamCursor = null;
-  var pollController = null;
-  var liveStarted = false;
-  var preferPolling = /(^|\.)trycloudflare\.com$/i.test(location.hostname);
+  var loggedOut = false;
+  var reconcileAfterTurn = false;
   var msgCount = 0;
   const localMessages=new Map();
   const observedRuns=new Map(),finishedRuns=new Set();
@@ -134,6 +129,103 @@ import {createChatQueue} from './chat-queue.js';
   }
 
   initializeTheme({telegram:tg,toggle:btnTheme,onToggle:triggerHaptic});
+
+  var chatStream = createChatStream({
+    statusText: statusText,
+    isLoggedOut: function () { return loggedOut; },
+    isHistoryReady: function () { return chatHistory.isReady(); },
+    setHistoryReady: function (v) { chatHistory.setReady(v); },
+    isConversationBusy: function () { return conversationBusy; },
+    getHistoryRequest: function () { return chatHistory.getRequest(); },
+    api: api,
+    toast: toast,
+    resync: function (force, replaceView) { return chatHistory.resync(force, replaceView); },
+    cancelUploads: function (reason) { cancelUploads(reason); },
+    applyFrame: function (frame) { handleFrame(frame); },
+    updateSendAvailability: function () { updateSendAvailability(); },
+    scheduleHistoryPrefetch: function () { chatHistory.scheduleHistoryPrefetch(); },
+    refreshQueue: function (force) { return chatQueue.refreshQueue(force); },
+    setReconcileAfterTurn: function (v) { reconcileAfterTurn = !!v; }
+  });
+  var setConnState = chatStream.setConnState;
+  var connectStream = chatStream.connectStream;
+  chatStream.installListeners();
+
+  var chatHistory = createChatHistory({
+    log: log,
+    input: input,
+    btnSend: btnSend,
+    scrollBtn: scrollBtn,
+    commandSeries: commandSeries,
+    initialAnchor: /^\d+$/.test(initialConversationParams.get('visual')||'')?'history:'+initialConversationParams.get('visual'):null,
+    getConversationId: function () { return selectedConversationId; },
+    setConversationId: function (cid) { selectedConversationId = cid; },
+    isLoggedOut: function () { return loggedOut; },
+    getUiGeneration: function () { return uiGeneration; },
+    setUiGeneration: function (v) { uiGeneration = v; },
+    getUiRevisions: function () { return uiRevisions; },
+    setUiRevisions: function (v) { uiRevisions = v; },
+    getUiDeleted: function () { return uiDeleted; },
+    setUiDeleted: function (v) { uiDeleted = v; },
+    getByMessageId: function () { return byMessageId; },
+    resetByMessageId: function () { byMessageId = {}; },
+    getStreamEpoch: function () { return chatStream.getEpoch(); },
+    setStreamEpoch: function (v) { chatStream.setEpoch(v); },
+    getStreamCursor: function () { return chatStream.getCursor(); },
+    setStreamCursor: function (v) { chatStream.setCursor(v); },
+    setSnapshotWatermark: function (v) { chatStream.setSnapshotWatermark(v); },
+    flushPending: function () { chatStream.flushPending(); },
+    setConnState: setConnState,
+    setQueueEnabled: function (v) { chatQueue.setEnabled(v); },
+    resetMessageCounters: function () { msgCount = 0; lastStreamEntry = null; },
+    api: api,
+    toast: toast,
+    triggerHaptic: triggerHaptic,
+    draftKey: draftKey,
+    syncTurnAuthors: syncTurnAuthors,
+    syncSendState: function () { syncSendState(); },
+    setBusy: function (v) { setBusy(v); },
+    showTyping: showTyping,
+    hideTyping: hideTyping,
+    updateEmptyState: updateEmptyState,
+    removeEntry: removeEntry,
+    retainLocalMessages: retainLocalMessages,
+    rememberRun: rememberRun,
+    putTextFrame: putTextFrame,
+    putHistoryFrame: putHistoryFrame,
+    applyAiGeneration: applyAiGeneration,
+    setConversationActions: function (entry, msg) { setConversationActions(entry, msg); }
+  });
+  var noteScrollAdjustment = chatHistory.noteScrollAdjustment;
+  var scrollDown = chatHistory.scrollDown;
+  var isNearBottom = chatHistory.isNearBottom;
+  var scrollAnchor = chatHistory.scrollAnchor;
+  var restoreScrollAnchor = chatHistory.restoreScrollAnchor;
+  var boundMessages = chatHistory.boundMessages;
+  var displayedFrameEntry = chatHistory.displayedFrameEntry;
+  var resync = chatHistory.resync;
+  var refreshPresentation = chatHistory.refreshPresentation;
+  var reconcileUnboundUserMessages = chatHistory.reconcileUnboundUserMessages;
+
+  var chatActions = createChatActions({
+    tg: tg,
+    IS_TOUCH: IS_TOUCH,
+    loginDlg: loginDlg,
+    loginErr: loginErr,
+    loginSub: loginSub,
+    api: api,
+    toast: toast,
+    hideSuggest: function () { hideSuggest(); },
+    setConnState: setConnState,
+    onBoot: function () { boot(); }
+  });
+  var actionNode = chatActions.actionNode;
+  var actionButton = chatActions.actionButton;
+  var actionMessage = chatActions.actionMessage;
+  var showAction = chatActions.showAction;
+  var closeAction = chatActions.closeAction;
+  var logoutAction = chatActions.logoutAction;
+  var openCommands = chatActions.openCommands;
 
   var chatMedia = createChatMedia({
     api: api,
@@ -177,7 +269,7 @@ import {createChatQueue} from './chat-queue.js';
     getConversationFiles: function () { return conversationFiles; },
     getConversationId: function () { return selectedConversationId; },
     getUiGeneration: function () { return uiGeneration; },
-    getStreamEpoch: function () { return streamEpoch; },
+    getStreamEpoch: function () { return chatStream.getEpoch(); },
     getByMessageId: function () { return byMessageId; },
     isQueueEnabled: function () { return chatQueue.isEnabled(); },
     draftId: draftId,
@@ -207,7 +299,7 @@ import {createChatQueue} from './chat-queue.js';
     getConversationId: function () { return selectedConversationId; },
     getUiGeneration: function () { return uiGeneration; },
     isLoggedOut: function () { return loggedOut; },
-    isHistoryReady: function () { return historyReady; },
+    isHistoryReady: function () { return chatHistory.isReady(); },
     getByMessageId: function () { return byMessageId; },
     draftKey: draftKey,
     scrollAnchor: scrollAnchor,
@@ -259,7 +351,7 @@ import {createChatQueue} from './chat-queue.js';
     getConversationId: function () { return selectedConversationId; },
     isBusy: function () { return conversationBusy; },
     setBusy: setBusy,
-    resetToLiveView: function () { historyAnchor = null; viewingPast = false; newFrames = 0; },
+    resetToLiveView: function () { chatHistory.resetToLiveView(false); },
     api: api,
     toast: toast,
     copyText: copyText,
@@ -484,7 +576,7 @@ import {createChatQueue} from './chat-queue.js';
     const intent=cardScrollIntent;finishCardRequest(frame.interaction_id);
     if(!intent||intent.id!==frame.interaction_id||intent.cid!==selectedConversationId)return;
     if(frame.appended){
-      if(viewingPast){historyAnchor=null;viewingPast=false;newFrames=0;await resync(false,true);}
+      if(chatHistory.isViewingPast()){chatHistory.resetToLiveView(false);await resync(false,true);}
       if(cardScrollIntent===intent&&intent.cid===selectedConversationId)scrollDown();
     }else{
       const entry=byMessageId[frame.edited_message_id]||byMessageId[intent.messageId];
@@ -492,13 +584,6 @@ import {createChatQueue} from './chat-queue.js';
     }
     if(cardScrollIntent===intent)cardScrollIntent=null;
   }
-  var renderingHistory=0;
-  function noteScrollAdjustment(){historyScrollTop=log.scrollTop;historyScrollAt=0;adjustedScrollTop=log.scrollTop;historyDirection=0;}
-  function setLogScrollTop(value){const before=log.scrollTop;log.scrollTop=value;if(Math.abs(log.scrollTop-before)>.5)noteScrollAdjustment();}
-  function scrollDown() { if(renderingHistory)return;setLogScrollTop(log.scrollHeight); hideScrollBtn(); }
-  function isNearBottom() { return log.scrollHeight - log.scrollTop - log.clientHeight < 90; }
-  function hideScrollBtn() { scrollBtn.classList.remove("show"); }
-  function showScrollBtn() { scrollBtn.classList.add("show"); }
   function updateEmptyState() {
     emptyState.classList.toggle("hidden", !!log.querySelector(".msg-row:not(.presentation-hidden)"));
   }
@@ -590,7 +675,7 @@ import {createChatQueue} from './chat-queue.js';
       entry.footer.hidden=!hasFooterText&&!entry.actions.childElementCount;
     }else entry.footer.hidden=!hasFooterText;
     entry.row.dataset.presentationMode='folded';
-    if(!renderingHistory)syncTurnAuthors(entry.row.parentNode);
+    if(!chatHistory.isRendering())syncTurnAuthors(entry.row.parentNode);
   }
 
   function messageCopyText(entry){
@@ -877,7 +962,7 @@ import {createChatQueue} from './chat-queue.js';
     btnStop.classList.toggle("hidden", !busy);
     botAvatar.classList.toggle("pulsing", busy);
     log.querySelectorAll('.retry-message-action').forEach(btn => { btn.disabled = conversationBusy; });
-    setConnState(currentConnState);
+    setConnState(chatStream.getConnState());
     var running=window.XGentConversations?.running;
     if (busy && (!running || running.conversation_id===selectedConversationId)) showTyping(); else hideTyping();
   }
@@ -948,7 +1033,7 @@ import {createChatQueue} from './chat-queue.js';
     if(phase==='failed'){
       const retry=document.createElement('button');retry.type='button';retry.textContent='重试';retry.setAttribute('aria-label','重试发送此消息');
       retry.onclick=()=>{
-        if(chatQueue.isSubmitting()||chatUploads.isUploading()||!historyReady||currentConnState)return;
+        if(chatQueue.isSubmitting()||chatUploads.isUploading()||!chatHistory.isReady()||chatStream.getConnState())return;
         if(pending.files)sendFiles(pending.text,pending.files);
         else sendQueuedText(pending.text,pending.submission);
       };
@@ -1183,45 +1268,6 @@ import {createChatQueue} from './chat-queue.js';
     return entry;
   }
 
-  let pendingActionReconcile=false;
-  function reconcileUnboundUserMessages(){
-    if(loggedOut||!selectedConversationId)return;
-    const rows=Array.from(log.querySelectorAll('.msg-row.user')).filter(row=>!row.dataset.recordId||!row._chatEntry?.conversationActions);
-    const errorRows=Array.from(log.querySelectorAll('.msg-row.sys[data-record-id]')).filter(row=>row._chatEntry?.messageType==='runtime_error'&&!row._chatEntry?.conversationActions);
-    const assistantRows=Array.from(log.querySelectorAll('.msg-row.ai, .msg-row.sys'))
-      .filter(row=>row.classList.contains('ai')||row._chatEntry?.messageType==='runtime_error');
-    const assistantTail=assistantRows.slice(-1);
-    const unboundAssistant=assistantTail.some(row=>!row.dataset.recordId);
-    if(!rows.length&&!errorRows.length&&!assistantTail.length)return;
-    const cid=selectedConversationId,generation=historyGen;
-    const ids=Array.from(new Set([...rows,...errorRows,...assistantTail].map(row=>row.dataset.recordId).filter(Boolean)));
-    const paths=[];
-    if(rows.some(row=>!row.dataset.recordId)||unboundAssistant)paths.push('/api/workbench/history?limit=50');
-    for(let index=0;index<ids.length;index+=100)paths.push('/api/workbench/history?presentation_ids='+ids.slice(index,index+100).join(','));
-    Promise.all(paths.map(path=>api(path+'&conversation_id='+encodeURIComponent(cid)))).then(results=>{
-      if(cid!==selectedConversationId||generation!==historyGen)return;
-      let stillRunning=false,appliedTailAction=false;
-      for(const data of results){
-        if(data.running)stillRunning=true;
-        for(const message of data.messages||[]){
-          const existing=byMessageId['history:'+(message.record_id??message.id)];
-          if(existing){
-            if(message.turn_id)existing.row.dataset.turnId=String(message.turn_id);
-            if(message.reply_group_id)existing.row.dataset.replyGroupId=String(message.reply_group_id);
-            if(message.ai_generation)applyAiGeneration(existing,message.timestamp,message.ai_generation);
-            if(message.conversation_actions){
-              setConversationActions(existing,message);
-              if(message.conversation_actions.retry)appliedTailAction=true;
-            }
-          }
-          else if(message.role==='user'||unboundAssistant&&(message.role==='assistant'||message.msg_type==='runtime_error'))putHistoryFrame(message,streamEpoch);
-        }
-      }
-      if(!stillRunning&&(appliedTailAction||!assistantTail.length))pendingActionReconcile=false;
-      syncTurnAuthors(log);
-    }).catch(function(){});
-  }
-
   function bindUiMessage(entry, frame) {
     if (!frame.ui_message_id) return;
     entry.ui = {id: frame.ui_message_id, revision: frame.revision, generation: frame.ui_generation};
@@ -1249,9 +1295,9 @@ import {createChatQueue} from './chat-queue.js';
 
   function refreshMenus() {
     if(!selectedConversationId)return Promise.resolve();
-    var generation = historyGen;
+    var generation = chatHistory.getGen();
     return api("/api/workbench/history?limit=50").then(function (data) {
-      if (!historyReady || generation !== historyGen) return;
+      if (!chatHistory.isReady() || generation !== chatHistory.getGen()) return;
       if (Number.isSafeInteger(data.ui_generation) && data.ui_generation !== uiGeneration) {
         if (uiGeneration === null || data.ui_generation > uiGeneration) return resync(false,true);
         return;
@@ -1269,10 +1315,10 @@ import {createChatQueue} from './chat-queue.js';
     if(!['message','edit','edit_markup','delete','user_message','document','photo','notice','record_snapshot','attachment_changed'].includes(frame.type)){
       handleFrameContent(frame);return;
     }
-    var anchor=scrollAnchor(),follow=isNearBottom()&&!viewingPast;
-    renderingHistory++;
+    var anchor=scrollAnchor(),follow=isNearBottom()&&!chatHistory.isViewingPast();
+    chatHistory.beginRender();
     try{handleFrameContent(frame);}finally{
-      renderingHistory--;if(!renderingHistory)syncTurnAuthors(log);
+      chatHistory.endRender();if(!chatHistory.isRendering())syncTurnAuthors(log);
       if(follow)scrollDown();else restoreScrollAnchor(anchor);
     }
   }
@@ -1284,7 +1330,7 @@ import {createChatQueue} from './chat-queue.js';
       window.dispatchEvent(new CustomEvent('xgent-attachment-changed',{detail:frame}));
       if(frame.conversation_id===selectedConversationId&&frame.generation===uiGeneration){
         var existing=byMessageId['history:'+frame.record_id];
-        if(existing&&frame.message)putHistoryFrame(frame.message,streamEpoch);
+        if(existing&&frame.message)putHistoryFrame(frame.message,chatStream.getEpoch());
       }
       return;
     }
@@ -1313,8 +1359,8 @@ import {createChatQueue} from './chat-queue.js';
       window.XGentConversations?.accept(frame);
       var nowRun=currentRun();
       setBusy(!!nowRun);
-      if(!nowRun&&(wasBusy||prevRun||pendingActionReconcile)){
-        pendingActionReconcile=false;
+      if(!nowRun&&(wasBusy||prevRun||chatHistory.isPendingActionReconcile())){
+        chatHistory.setPendingActionReconcile(false);
         reconcileUnboundUserMessages();
       }
       return;
@@ -1366,12 +1412,9 @@ import {createChatQueue} from './chat-queue.js';
       rememberRun(frame);setBusy(!!currentRun());
     }
     if(frame.type==='turn_end'||frame.type==='turn_error')window.dispatchEvent(new Event('xgent-turn-finished'));
-    if(viewingPast && ['message','edit','edit_markup','user_message','document','photo','notice','record_snapshot'].includes(frame.type) &&
+    if(chatHistory.isViewingPast() && ['message','edit','edit_markup','user_message','document','photo','notice','record_snapshot'].includes(frame.type) &&
        (!frame.ui_generation || frame.ui_generation===uiGeneration) && !displayedFrameEntry(frame)) {
-      var newId=frame.web_display?.reply_message_id??frame.ui_message_id??frame.record_id??frame.message_id;
-      if(newId==null||!unseenHistoryFrames.has(newId)){newFrames++;unseenHistoryFrames.add(newId);}
-      invalidateHistoryPreloads(true);
-      newerAvailable=true;updateHistoryState();return;
+      chatHistory.noteUnseenFrame(frame);return;
     }
     if (isNearBottom()) requestAnimationFrame(function(){boundMessages(false);});
     if (!acceptUiFrame(frame)) return;
@@ -1385,7 +1428,7 @@ import {createChatQueue} from './chat-queue.js';
       }
       var anchor=Array.from(log.children).find(row=>row.getBoundingClientRect().bottom>log.getBoundingClientRect().top);
       var top=anchor?.getBoundingClientRect().top,stick=isNearBottom();
-      putHistoryFrame(frame,streamEpoch);
+      putHistoryFrame(frame,chatStream.getEpoch());
       if(stick)scrollDown();else if(anchor?.isConnected)log.scrollTop+=anchor.getBoundingClientRect().top-top;
     } else if (frame.type === "message") {
       putTextFrame("ai", frame);
@@ -1432,11 +1475,11 @@ import {createChatQueue} from './chat-queue.js';
       Promise.resolve(refreshed).then(()=>finishCardScroll(frame)).catch(()=>finishCardRequest(frame.interaction_id));
     } else if (frame.type === "generation_end") {
       setBusy(false);hideTyping();
-      pendingActionReconcile=true;
+      chatHistory.setPendingActionReconcile(true);
       reconcileUnboundUserMessages();
     } else if (frame.type === "turn_end" || frame.type === "turn_error") {
       setBusy(false);
-      pendingActionReconcile=true;
+      chatHistory.setPendingActionReconcile(true);
       reconcileUnboundUserMessages();
       var error = frame.type === "turn_error" ? (frame.text || "处理失败") : null;
       var queuedTurn = chatUploads.onCurrentTurnDone(error);
@@ -1462,627 +1505,18 @@ import {createChatQueue} from './chat-queue.js';
     } else if (frame.type === "conversation_withdrawn") {
       if (frame.request_id && chatBranching.hasRecentWithdrawRequest(frame.request_id)) return;
       if (!frame.conversation_id || frame.conversation_id === selectedConversationId) {
-        historyAnchor = null; viewingPast = false; newFrames = 0;
-        pendingFrames = [];
+        chatHistory.resetToLiveView(false);
+        chatStream.clearPendingFrames();
         resync(true, true).catch(function () {});
       }
     } else if (frame.type === "history_reset" || frame.type === "context_reset") {
       cancelUploads("记忆已清空");
       cancelLocalMessages(frame.conversation_id||selectedConversationId);
-      pendingFrames = [];
+      chatStream.clearPendingFrames();
       // An earlier baseline may be resolving and flushing this very event.
       // Invalidation must replace it, not coalesce into that stale request.
       resync(true,true).catch(function(){});
     }
-  }
-
-  var currentConnState = "";
-  var historyReady = false;
-  var loggedOut = false;
-  var pendingFrames = [];
-  var historyGen = 0;
-  var reconcileAfterTurn = false;
-
-  var historyRequest = null;
-  var snapshotWatermark = null;
-  function applyFrame(frame) { handleFrame(frame); }
-
-  function flushPending() {
-    historyReady = true;
-    var queued = pendingFrames; pendingFrames = [];
-    queued.forEach(function(event){
-      try { receiveEvent(event.epoch,event.id,event.frame); }
-      catch(e){console.error('消息渲染失败',e);}
-    });
-    updateSendAvailability();
-    scheduleHistoryPrefetch();
-    refreshQueue();
-  }
-
-  function resync(force,replaceView=false) {
-    if(historyRequest&&!force&&!replaceView)return historyRequest;
-    historyReady=false;btnSend.disabled=true;
-    var requestGeneration=historyGen+1;
-    var request=loadHistory(replaceView).then(function(){if(requestGeneration===historyGen)flushPending();}).catch(function(err){
-      if(requestGeneration!==historyGen)return;
-      if(err.name==='AbortError')return;
-      historyError={baseline:true,message:err.message,retryable:canRetryHistory(err)};updateHistoryState();
-      toast('历史加载失败：'+err.message,true);
-      setConnState('disconnected');
-      // Do not call flushPending after failed history: the baseline is unknown.
-      throw err;
-    }).finally(function(){if(historyRequest===request)historyRequest=null;});
-    historyRequest=request;
-    return request;
-  }
-
-  function setConnState(state) {
-    var prev = currentConnState;
-    currentConnState = state || "";
-    var cls = "conn-dot" + (state ? " " + state : "");
-    if (state === "connecting") statusText.innerHTML = '<span class="' + cls + '"></span> 连接中…';
-    else if (state === "disconnected") statusText.innerHTML = '<span class="' + cls + '"></span> 已断开，重连中…';
-    else if (conversationBusy) statusText.innerHTML = '<span class="conn-dot"></span> 思考与生成中…';
-    else statusText.innerHTML = '<span class="' + cls + '"></span> 在线';
-    statusText.classList.toggle("busy", conversationBusy && !state);
-    updateSendAvailability();
-    if (prev !== currentConnState) {
-      window.dispatchEvent(new CustomEvent('xgent-live-state', {
-        detail: { state: currentConnState, previous: prev, connected: currentConnState === '' }
-      }));
-    }
-  }
-
-  function stopLiveTransport() {
-    streamGeneration++;
-    if (evtSource) { evtSource.close(); evtSource = null; }
-    if (pollController) { pollController.abort(); pollController = null; }
-    if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
-    if (streamWatchdog) { clearTimeout(streamWatchdog); streamWatchdog = null; }
-  }
-
-  function receiveEvent(epoch,id,frame){
-    if(!historyReady){
-      if(frame&&frame.type==='conversation_state')window.XGentConversations?.accept(frame);
-      pendingFrames.push({epoch:epoch,id:id,frame:frame});
-      if(pendingFrames.length>2000){pendingFrames=[];startPolling();}
-      return;
-    }
-    if(epoch!==streamEpoch){
-      if(snapshotWatermark && epoch===snapshotWatermark.epoch)return;
-      pendingFrames.push({epoch:epoch,id:id,frame:frame});
-      resync().catch(function(){});return;
-    }
-    if(id<=streamCursor)return;
-    if(id!==streamCursor+1){startPolling();return;}
-    streamCursor=id;applyFrame(frame);
-  }
-
-  function startPolling() {
-    if(loggedOut)return;
-    stopLiveTransport();
-    preferPolling = true;
-    var generation = streamGeneration;
-    setConnState("connecting");
-    async function poll() {
-      if (generation !== streamGeneration) return;
-      var controller = new AbortController();
-      pollController = controller;
-      var timeout = setTimeout(function () { controller.abort(); }, 30000);
-      try {
-        if(!historyReady || streamCursor===null)await resync();
-        if(generation!==streamGeneration)return;
-        // A long poll waits for future changes, not initial readiness. Enable the
-        // composer as soon as the authenticated snapshot is available.
-        setConnState();
-        var query = streamCursor === null ? "" : "?after=" + streamCursor + "&epoch=" + encodeURIComponent(streamEpoch) + "&wait=20";
-        var data = await api("/api/events" + query, { cache: "no-store", signal: controller.signal });
-        if (generation !== streamGeneration) return;
-        if (!data.epoch || !Number.isSafeInteger(data.cursor) || !Array.isArray(data.events)) {
-          throw new Error("实时更新响应无效");
-        }
-        var reset = !!data.reset || (streamEpoch !== null && data.epoch !== streamEpoch);
-        var first = streamEpoch === null;
-        if (first || reset) {
-          pendingFrames = [];
-          setConnState("connecting");
-          if (reset) cancelUploads("连接已重新同步");
-        }
-        if (first || reset) {
-          await resync();
-          if (generation !== streamGeneration) return;
-          if (streamEpoch === null || (reset && streamEpoch !== data.epoch)) {
-            streamEpoch = data.epoch;
-            streamCursor = data.cursor;
-          }
-          if (reset) toast("连接已恢复，已重新同步历史记录");
-        }
-        if (!first && !reset) {
-          data.events.forEach(function (event) {
-            if (generation === streamGeneration) receiveEvent(event.epoch, event.id, event.frame);
-          });
-          if (generation !== streamGeneration) return;
-          streamCursor = Math.max(streamCursor, data.cursor);
-        }
-        setConnState(data.more ? "connecting" : "");
-        reconnectDelay = 1000;
-        reconnectTimer = setTimeout(poll, 0); // Server long-poll wakes immediately when an event arrives.
-      } catch (err) {
-        if (generation !== streamGeneration) return;
-        reconcileAfterTurn = true;
-        cancelUploads("连接中断");
-        setConnState("disconnected");
-        reconnectTimer = setTimeout(poll, reconnectDelay);
-        reconnectDelay = Math.min(reconnectDelay * 1.5, 30000);
-      } finally {
-        clearTimeout(timeout);
-        if (pollController === controller) pollController = null;
-      }
-    }
-    poll();
-  }
-
-  function connectStream() {
-    if(loggedOut)return;
-    liveStarted = true;
-    if (preferPolling || streamEpoch !== null || typeof EventSource === "undefined") { startPolling(); return; }
-    stopLiveTransport();
-    setConnState("connecting");
-    var generation = streamGeneration;
-    var source = evtSource = new EventSource("/api/stream");
-    function watch(timeout) {
-      if (streamWatchdog) clearTimeout(streamWatchdog);
-      streamWatchdog = setTimeout(function () {
-        if (generation === streamGeneration) startPolling();
-      }, timeout);
-    }
-    // HTTP headers alone do not prove that a proxy forwards event bodies.
-    watch(6000);
-    source.addEventListener("ready", function (e) {
-      if (generation !== streamGeneration) return;
-      try {
-        var data = JSON.parse(e.data);
-        if (!data.epoch || !Number.isSafeInteger(data.cursor) || data.cursor < 0) {
-          throw new Error("实时连接响应无效");
-        }
-        setConnState();reconnectDelay=1000;
-        const syncing=historyRequest || (!historyReady?resync():Promise.resolve());
-        syncing.then(function(){
-          if(generation!==streamGeneration)return;
-          if(streamEpoch!==data.epoch || streamCursor<data.cursor)startPolling();
-        }).catch(function(){if(generation===streamGeneration)startPolling();});
-        watch(25000);
-      } catch (err) { startPolling(); }
-    });
-    source.addEventListener("ping", function () {
-      if (generation === streamGeneration) watch(25000);
-    });
-    source.onmessage = function (e) {
-      if (generation !== streamGeneration) return;
-      try {
-        var id = /^([a-f0-9]+):(\d+)$/.exec(e.lastEventId);
-        if (!id) { startPolling(); return; }
-        receiveEvent(id[1], Number(id[2]), JSON.parse(e.data));
-        if (generation === streamGeneration) watch(25000);
-      } catch (err) { startPolling(); }
-    };
-    source.onerror = function () {
-      if (generation !== streamGeneration) return;
-      if (navigator.onLine === false) disconnectStream(); else startPolling();
-    };
-  }
-
-  function disconnectStream() {
-    stopLiveTransport();
-    reconcileAfterTurn = true;
-    // 实时通道重连不代表上传失败；HTTP 接收与本地预览继续保留。
-    setConnState("disconnected");
-    if (navigator.onLine !== false) {
-      reconnectTimer = setTimeout(connectStream, reconnectDelay);
-      reconnectDelay = Math.min(reconnectDelay * 1.5, 30000);
-    }
-  }
-
-  window.addEventListener("offline", function () { if (liveStarted) disconnectStream(); });
-  window.addEventListener("online", function () {
-    if (liveStarted && !loggedOut) { reconnectDelay = 1000; connectStream(); }
-  });
-  document.addEventListener("visibilitychange", function () {
-    if (!document.hidden && liveStarted && !loggedOut && navigator.onLine !== false && (reconnectTimer || currentConnState === "disconnected")) {
-      reconnectDelay = 1000;
-      connectStream();
-    }
-  });
-
-  var historyCursor = null;
-  var historyLoading = false;
-  var historyPageRequest=null, historyLoadController=null, historyPageVersion=0;
-  var historyError=null, historyPrefetchScheduled=false;
-  var unseenHistoryFrames=new Set();
-  var historyAnchor = /^\d+$/.test(initialConversationParams.get('visual')||'')?'history:'+initialConversationParams.get('visual'):null;
-  var viewingPast = false;
-  var newerAvailable = false;
-  var historyForwardCursor = null;
-  var keepLoadedHistory = false;
-  var historyPreloads = new Map(),historyNetworkMs=500,historyVelocity=0,historyDirection=0,historyScrollAt=0,historyScrollTop=0;
-  var adjustedScrollTop=null;
-  var historyInteraction=0;
-  var historyAnchorCleanup=null;
-  var newFrames = 0;
-  function historyUrl(anchor=historyAnchor) {
-    return "/api/workbench/history?limit=50" + (anchor ? "&anchor=" + encodeURIComponent(anchor) : "");
-  }
-  function boundMessages(prepend) {
-    commandSeries.flush();
-    // A reading session keeps the records it has already loaded. Removing whole
-    // off-screen sequences without spacers changes the scroll range under it.
-    if(keepLoadedHistory)return;
-    const anchor=scrollAnchor(),viewport=log.getBoundingClientRect(),selection=window.getSelection();
-    var rows = Array.from(log.children).filter(row=>row.classList.contains('msg-row'));
-    var removedFront=false,removedBack=false,remaining=rows.length;
-    while (remaining > 200 && rows.length) {
-      var row = prepend ? rows.at(-1) : rows[0];
-      const unit=commandSeries.members(row),members=new Set(unit);
-      if(unit.some(member=>{
-        const box=member.getBoundingClientRect();
-        return !!member._chatEntry?.localMessage||box.height>0&&box.bottom>viewport.top&&box.top<viewport.bottom||member.contains(document.activeElement)||
-          commandSeries.focused(member)||Array.from(member.querySelectorAll('video,audio')).some(media=>!media.paused)||
-          selection&&!selection.isCollapsed&&(member.contains(selection.anchorNode)||member.contains(selection.focusNode));
-      }))break;
-      for(const member of unit){const entry=member._chatEntry||Object.values(byMessageId).find(value=>value.row===member);if(entry)removeEntry(entry);else member.remove();}
-      rows=rows.filter(member=>!members.has(member));remaining-=unit.length;
-      if(prepend){newerAvailable=true;viewingPast=true;removedBack=true;}else removedFront=true;
-    }
-    if(removedFront)historyCursor=edgeCursor(false)||historyCursor;
-    if(removedBack)historyForwardCursor=edgeCursor(true)||historyForwardCursor;
-    restoreScrollAnchor(anchor);
-  }
-  function displayedFrameEntry(frame){
-    var keys=[frame.ui_message_id?'ui:'+frame.ui_message_id:null,frame.media_group_id,
-      frame.record_id!=null?'history:'+frame.record_id:null,frame.web_display?.reply_message_id,frame.message_id,
-      frame.web_request_id?'send:'+frame.web_request_id:null,frame.upload_request_key?'upload:'+frame.upload_request_key:null,
-      frame.queue_id?'queue:'+frame.queue_id:null,
-      ...(frame.replace_message_ids||[]),...(frame.web_live?.epoch===streamEpoch?frame.web_live.message_ids||[]:[])];
-    return keys.map(key=>key!=null?byMessageId[key]:null).find(Boolean);
-  }
-  function scrollAnchor(){
-    const viewport=log.getBoundingClientRect();
-    var row=Array.from(log.children).find(row=>{const box=row.getBoundingClientRect();return box.height>0&&box.bottom>viewport.top;});
-    return row?{row:row,top:row.getBoundingClientRect().top}:null;
-  }
-  function restoreScrollAnchor(anchor){
-    // Avatar deduplication changes row heights. Finish it before measuring the
-    // restored position, rather than move the anchor in the next animation frame.
-    syncTurnAuthors(log);
-    if(anchor?.row.isConnected){
-      const box=anchor.row.getBoundingClientRect();
-      if(box.height>0||anchor.row.classList.contains('command-series-control'))setLogScrollTop(log.scrollTop+box.top-anchor.top);
-    }
-  }
-  async function stabilizeScrollAnchor(anchor,valid){
-    if(!anchor)return;
-    const interaction=historyInteraction,cid=selectedConversationId,generation=historyGen;
-    let top=log.scrollTop;
-    // 作者去重、命令组合与浏览器布局完成后再校正；读者继续滑动就立即让位。
-    for(let frame=0;frame<2;frame++){
-      await new Promise(requestAnimationFrame);
-      if(historyInteraction!==interaction||cid!==selectedConversationId||generation!==historyGen||
-        !anchor.row.isConnected||Math.abs(log.scrollTop-top)>2||valid&&!valid())return;
-      syncTurnAuthors(log);commandSeries.flush();restoreScrollAnchor(anchor);top=log.scrollTop;
-    }
-    historyAnchorCleanup?.();
-    let queued=false,stopped=false;
-    const stop=()=>{stopped=true;observer.disconnect();mutations.disconnect();clearTimeout(timer);if(historyAnchorCleanup===stop)historyAnchorCleanup=null;};
-    const repair=()=>{
-      if(queued||stopped)return;queued=true;
-      requestAnimationFrame(()=>{
-        queued=false;if(stopped)return;
-        if(historyInteraction!==interaction||cid!==selectedConversationId||generation!==historyGen||
-          !anchor.row.isConnected||Math.abs(log.scrollTop-top)>2){stop();return;}
-        restoreScrollAnchor(anchor);top=log.scrollTop;
-      });
-    };
-    const observer=new ResizeObserver(repair),mutations=new MutationObserver(repair);
-    const root=anchor.row.closest('.msg-row')||anchor.row;
-    const before=Array.from(log.children);const index=before.indexOf(root);
-    before.slice(Math.max(0,index-80),index+1).forEach(row=>observer.observe(row));
-    mutations.observe(log,{childList:true,subtree:true,attributes:true,attributeFilter:['class','style','hidden']});
-    const timer=setTimeout(stop,1000);historyAnchorCleanup=stop;
-  }
-  function cancelHistoryPage(){
-    historyAnchorCleanup?.();
-    historyPageVersion++;
-    clearTimeout(historyPageRequest?.slowTimer);
-    historyPageRequest?.controller.abort();historyPageRequest=null;
-    historyLoading=false;historyError=null;
-    historyPreloads.forEach(item=>item.controller.abort());historyPreloads.clear();
-    historyDirection=0;historyVelocity=0;historyScrollAt=0;
-  }
-  function historyFetch(forward,cursor){
-    const key=historyGen+'|'+selectedConversationId+'|'+forward+'|'+cursor;
-    const cached=historyPreloads.get(key),now=performance.now();
-    if(cached?.error&&now-cached.finished<15000)return Promise.reject(cached.error);
-    if(cached&&(!cached.done||(!cached.dirty&&now-cached.finished<15000))){
-      historyPreloads.delete(key);historyPreloads.set(key,cached);return cached.promise;
-    }
-    if(cached)historyPreloads.delete(key);
-    const item={controller:new AbortController(),started:now,forward:forward,done:false,dirty:false,attempt:0,retrying:false};
-    item.promise=readHistory(signal=>api('/api/workbench/history?limit=50&'+(forward?'after=':'before=')+encodeURIComponent(cursor),{signal,cache:'no-store'}),{
-      signal:item.controller.signal,onState:state=>{
-        Object.assign(item,state);
-        if(historyPageRequest?.cacheKey===key&&historyPreloads.get(key)===item)updateHistoryState();
-      }
-    }).then(data=>{
-      historyNetworkMs=Math.max(150,historyNetworkMs*.5+(performance.now()-item.started)*.5);return data;
-    }).catch(error=>{
-      // 失败只保留为重试状态，不能当作已经加载好的历史页。
-      item.error=error;
-      throw error;
-    }).finally(()=>{item.done=true;item.finished=performance.now();
-    });
-    item.promise.catch(function(){});historyPreloads.set(key,item);
-    if(historyPreloads.size>8){
-      const active=historyPageRequest?.cacheKey;
-      const oldest=[...historyPreloads].find(([id,value])=>id!==active&&value.done)?.[0];
-      if(oldest)historyPreloads.delete(oldest);
-    }
-    return item.promise;
-  }
-  function invalidateHistoryPreloads(forward){
-    historyPreloads.forEach((item,key)=>{
-      if(item.forward===forward){if(item.done)historyPreloads.delete(key);else item.dirty=true;}
-    });
-  }
-  function primeHistory(forward,cursor,depth=1){
-    if(!cursor)return;
-    const generation=historyGen,cid=selectedConversationId;
-    historyFetch(forward,cursor).then(data=>{
-      if(depth>0&&generation===historyGen&&cid===selectedConversationId&&!data.reset){
-        const next=forward?(data.next_cursor?data.last_cursor:null):data.next_cursor;
-        if(next&&next!==cursor)primeHistory(forward,next,depth-1);
-      }
-    }).catch(function(){});
-  }
-  function scheduleHistoryPrefetch(){
-    if(historyPrefetchScheduled)return;
-    historyPrefetchScheduled=true;
-    requestAnimationFrame(function(){
-      historyPrefetchScheduled=false;
-      if(!historyReady||loggedOut||historyLoadController||historyError||!log.clientHeight)return;
-      // Two pages are already in flight/buffered while the reader is several
-      // screens away; inserting them later never waits for a button click.
-      primeHistory(false,historyCursor);
-      const forwardCursor=historyForwardCursor||edgeCursor(true);
-      if(newerAvailable&&viewingPast)primeHistory(true,forwardCursor);
-      const lead=Math.min(10000,Math.max(1800,log.clientHeight*3,historyVelocity*(historyNetworkMs+600)));
-      const nearTop=historyCursor&&log.scrollTop<=lead;
-      const nearBottom=newerAvailable&&viewingPast&&log.scrollHeight-log.scrollTop-log.clientHeight<=lead;
-      if(!historyLoading){
-        if(nearBottom&&historyDirection>0)historyPage(true);
-        else if(nearTop&&historyDirection<0)historyPage(false);
-        else if(nearBottom&&!historyCursor&&historyDirection>=0)historyPage(true);
-      }
-    });
-  }
-  function edgeCursor(last) {
-    var rows=Array.from(log.querySelectorAll('[data-history-cursor]'));
-    return (last?rows.at(-1):rows[0])?.dataset.historyCursor;
-  }
-  function sortHistoryRows(){
-    const rows=Array.from(log.children).filter(row=>row._historyOrder);
-    rows.sort((a,b)=>a._historyOrder[0]-b._historyOrder[0]||a._historyOrder[1]-b._historyOrder[1]||a._historyOrder[2].localeCompare(b._historyOrder[2]));
-    let next=log.firstElementChild;
-    for(const row of rows){if(row!==next){if(log.moveBefore)log.moveBefore(row,next);else log.insertBefore(row,next);}next=row.nextElementSibling;}
-    syncTurnAuthors(log);
-  }
-  function updateHistoryState() {
-    document.getElementById('wb-chat').classList.toggle('history-past',viewingPast);
-    document.getElementById('wb-chat').classList.toggle('history-top',log.scrollTop<8&&!!historyCursor);
-    document.getElementById('wb-chat').classList.toggle('history-error',!!historyError);
-    const status=document.getElementById('history-loading-state');
-    const loading=historyPageRequest||historyLoadController;
-    const cached=historyPageRequest&&historyPreloads.get(historyPageRequest.cacheKey);
-    const retrying=!!(cached?.retrying||loading?.retrying);
-    const slow=!!loading&&(retrying||performance.now()-loading.started>=1600);
-    const forward=!!(historyPageRequest?.forward||historyError?.forward);
-    status.hidden=!historyError&&!loading;
-    status.setAttribute('aria-busy',String(!!loading));
-    status.dataset.state=historyError?'error':retrying?'retrying':slow?'slow':'loading';
-    status.dataset.edge=forward?'bottom':'top';
-    document.getElementById('history-retry').hidden=!historyError&&!slow;
-    document.getElementById('history-retry').textContent=historyError?(historyError.baseline?'重试加载':forward?'重试较新消息':'重试加载历史'):'立即重试';
-    document.getElementById('wb-history-state').textContent=historyError?'加载失败：'+historyError.message:
-      loading?(retrying?'网络较慢，正在重试…':slow?'正在等待历史记录…':forward?'正在加载较新消息…':'正在加载历史记录…'):newFrames?'有 '+newFrames+' 条新动态':'';
-  }
-  function historyControls(data) {
-    historyCursor=data.before ? (data.before.has_more?data.before.cursor:null) : data.next_cursor||null;
-    historyForwardCursor=data.after?.cursor||data.last_cursor||null;
-    // A source location keeps a forward window open for later live results,
-    // even if the database has no following page at the time of this snapshot.
-    newerAvailable=data.after ? (!!data.after.has_more || !!historyAnchor) : !!historyAnchor;
-    viewingPast=!!historyAnchor;
-    newFrames=0;unseenHistoryFrames.clear();
-    updateHistoryState();
-  }
-  async function historyPage(forward) {
-    var cursor=forward?(historyForwardCursor||edgeCursor(true)):historyCursor;
-    if(!cursor||historyLoading||(forward&&!newerAvailable))return;
-    var request={controller:new AbortController(),version:++historyPageVersion,generation:historyGen,cid:selectedConversationId,
-      cacheKey:historyGen+'|'+selectedConversationId+'|'+forward+'|'+cursor,newFrames:newFrames,forward,started:performance.now()};
-    historyPageRequest=request;historyLoading=true;historyError=null;updateHistoryState();
-    var current=()=>historyPageRequest===request&&request.version===historyPageVersion&&
-      request.generation===historyGen&&request.cid===selectedConversationId;
-    request.slowTimer=setTimeout(()=>{if(current())updateHistoryState();},1600);
-    try{
-      var data=await historyFetch(forward,cursor);
-      if(!current())return;
-      if(data.conversation_id&&request.cid&&data.conversation_id!==request.cid){
-        throw new Error('会话已变化，请重试加载历史');
-      }
-      if(data.reset||(Number.isSafeInteger(data.ui_generation)&&uiGeneration!==null&&data.ui_generation!==uiGeneration)){
-        historyAnchor=null;viewingPast=false;await resync(true,true);return;
-      }
-      // Capture NOW, not before the network request: the reader may have moved
-      // several screens while a slow page was in flight.
-      var anchor=scrollAnchor(),first=log.firstChild;
-      renderingHistory++;
-      try{
-        (data.messages||[]).forEach(function(m){
-          var id=m.history_key||(m.ui_message_id?'ui:'+m.ui_message_id:'history:'+m.id);
-          if(byMessageId[id])return;
-          if(m.ui_message_id&&(uiDeleted[m.ui_message_id]||m.revision<(uiRevisions[m.ui_message_id]||0)))return;
-          var entry=putHistoryFrame(m,streamEpoch);
-          if(m.ui_message_id)uiRevisions[m.ui_message_id]=m.revision;
-          if(!forward){log.insertBefore(entry.row,first);(entry.mediaEntries||[]).forEach(media=>log.insertBefore(media.row,first));}
-        });
-        if(!forward&&data.messages?.length)keepLoadedHistory=true;
-        // Restore before pruning so the visible rows are protected by the window.
-        if(historyAnchor)sortHistoryRows();
-        syncTurnAuthors(log);commandSeries.flush();
-        restoreScrollAnchor(anchor);boundMessages(!forward);
-        if(forward){historyForwardCursor=data.last_cursor||historyForwardCursor;newerAvailable=!!data.next_cursor||newFrames>request.newFrames;historyCursor=edgeCursor(false)||historyCursor;}
-        else { historyForwardCursor=edgeCursor(true)||historyForwardCursor; historyCursor=(data.messages?.length&&data.next_cursor!==cursor)?data.next_cursor||null:null; }
-        updateHistoryState();restoreScrollAnchor(anchor);await stabilizeScrollAnchor(anchor,current);
-      }finally{renderingHistory--;}
-    }catch(err){if(current()&&err.name!=='AbortError')historyError={forward:forward,message:err.message,retryable:canRetryHistory(err)};}
-    finally{
-      clearTimeout(request.slowTimer);
-      if(current()){
-        if(!historyError)historyPreloads.delete(request.cacheKey);
-        historyPageRequest=null;historyLoading=false;historyScrollTop=log.scrollTop;updateHistoryState();scheduleHistoryPrefetch();
-      }
-    }
-  }
-  function retryHistory(){
-    const baseline=!!historyError?.baseline||!!historyLoadController;
-    const direction=!!(historyError?.forward||historyPageRequest?.forward);
-    if(baseline){resync(true).catch(function(){});return;}
-    cancelHistoryPage();historyPage(direction);
-  }
-  document.getElementById('history-retry').onclick=retryHistory;
-  window.addEventListener('online',()=>{if(historyError?.retryable&&!loggedOut)retryHistory();});
-  function beginHistoryLoad(){
-    const controller=historyLoadController=new AbortController();controller.started=performance.now();
-    controller.slowTimer=setTimeout(()=>{if(historyLoadController===controller)updateHistoryState();},1600);
-    controller.signal.addEventListener('abort',()=>clearTimeout(controller.slowTimer),{once:true});
-    updateHistoryState();return controller;
-  }
-  function finishHistoryLoad(controller){
-    clearTimeout(controller.slowTimer);
-    if(historyLoadController===controller){historyLoadController=null;updateHistoryState();}
-  }
-  function readHistorySnapshot(path,controller){
-    return readHistory(signal=>api(path,{signal,cache:'no-store'}),{signal:controller.signal,onState:state=>{
-      Object.assign(controller,state);if(historyLoadController===controller)updateHistoryState();
-    }});
-  }
-  function returnToLatest(){if(location.hash.includes('?conversation=')){history.replaceState(null,'',window.XGentConversations?.href(selectedConversationId)||'#/chat');document.getElementById('source-navigation').hidden=true;}historyAnchor=null;viewingPast=false;newFrames=0;resync(true,true).then(scrollDown).catch(function(){});}
-  function loadHistory(replaceView=false) {
-    if(!selectedConversationId){
-      cancelHistoryPage();historyLoadController?.abort();historyGen++;
-      const gen=historyGen,controller=beginHistoryLoad();
-      return api('/api/events',{signal:controller.signal}).then(data=>{
-        if(gen!==historyGen||selectedConversationId)return;
-        if(data.epoch&&Number.isSafeInteger(data.cursor)){streamEpoch=data.epoch;streamCursor=data.cursor;}
-        uiGeneration=null;chatQueue.setEnabled(true);historyAnchor=null;historyControls({messages:[]});
-        const retained=new Set();retainLocalMessages(retained,null);
-        Array.from(new Set(Object.values(byMessageId))).forEach(entry=>{if(!retained.has(entry))removeEntry(entry);});
-        byMessageId={};log.replaceChildren();msgCount=0;lastStreamEntry=null;
-        retainLocalMessages(retained,null);
-        setBusy(false);hideTyping();updateEmptyState();updateHistoryState();syncSendState();
-      }).finally(()=>finishHistoryLoad(controller));
-    }
-    const visible=scrollAnchor(),row=visible?.row;
-    const readingAnchor=!replaceView&&(viewingPast||!isNearBottom())&&
-      (row?.dataset.uiMessageId?'ui:'+row.dataset.uiMessageId:row?.dataset.recordId?'history:'+row.dataset.recordId:null);
-    const oldFirst=edgeCursor(false),oldLast=edgeCursor(true);
-    cancelHistoryPage();historyLoadController?.abort();
-    var controller=beginHistoryLoad();
-    historyGen++;
-    var gen=historyGen, requestedCid=selectedConversationId;
-    var wasNearBottom=isNearBottom();
-    var top=log.scrollTop;
-    let unavailableAnchor=false;
-    const response=readHistorySnapshot(historyUrl(readingAnchor||historyAnchor),controller).catch(async function(error){
-      if([404,409].includes(error.status)&&window.XGentConversations){
-        await window.XGentConversations.refresh();
-        if(controller.signal.aborted||gen!==historyGen||requestedCid!==selectedConversationId)return;
-      }
-      if(!readingAnchor||error.status!==404||controller.signal.aborted||gen!==historyGen||requestedCid!==selectedConversationId)throw error;
-      unavailableAnchor=true;
-      return readHistorySnapshot(historyUrl(null),controller);
-    });
-    return response.then(async function(data){
-      if(gen!==historyGen || requestedCid!==selectedConversationId)return;
-      if(data.conversation_id && requestedCid && data.conversation_id!==requestedCid){
-        throw new Error('会话已变化，请重新加载');
-      }
-      if(!selectedConversationId && data.conversation_id){
-        selectedConversationId=data.conversation_id;
-        if(!input.value){try{input.value=sessionStorage.getItem(draftKey())||'';}catch(e){}}
-        syncSendState();
-      }
-      if(typeof data.queue_enabled==='boolean')chatQueue.setEnabled(data.queue_enabled);
-      const sameGeneration=uiGeneration===null || data.ui_generation==null || uiGeneration===data.ui_generation;
-      const preserveReading=!!readingAnchor&&sameGeneration&&!unavailableAnchor&&!data.reset;
-      const currentAnchor=preserveReading?scrollAnchor():null;
-      if(unavailableAnchor||!sameGeneration)historyAnchor=null;
-      if(!preserveReading){historyControls(data);keepLoadedHistory=!!historyAnchor;}
-      else keepLoadedHistory=true;
-      if(!sameGeneration){uiRevisions={};uiDeleted={};}
-      uiGeneration=Number.isSafeInteger(data.ui_generation)?data.ui_generation:null;
-      (data.ui_tombstones||[]).forEach(function(item){uiRevisions[item.ui_message_id]=item.revision;uiDeleted[item.ui_message_id]=true;});
-      const retained=new Set();
-      if((historyAnchor&&!replaceView||preserveReading)&&sameGeneration){Object.values(byMessageId).forEach(entry=>{
-        if(entry?.row.isConnected&&(entry.durable||entry.ui)&&(!entry.ui||!uiDeleted[entry.ui.id]))retained.add(entry);
-      });}
-      (data.messages||[]).forEach(function(m){
-        if(m.ui_message_id&&uiDeleted[m.ui_message_id])return;
-        const entry=putHistoryFrame(m,data.live?.epoch);
-        if(m.ui_message_id)uiRevisions[m.ui_message_id]=m.revision;
-        retained.add(entry);if(entry.row.parentNode!==log)log.appendChild(entry.row);(entry.mediaEntries||[]).forEach(child=>log.appendChild(child.row));
-      });
-      const live=data.live;
-      if(live&&Number.isSafeInteger(live.cursor)&&live.epoch){
-        snapshotWatermark={epoch:streamEpoch,cursor:streamCursor};
-        streamEpoch=live.epoch;streamCursor=live.cursor;
-        (live.frames||[]).filter(frame=>!frame.conversation_id||frame.conversation_id===selectedConversationId).forEach(function(frame){
-          rememberRun(frame);
-          if(preserveReading&&!displayedFrameEntry(frame)){
-            const key=frame.record_id!=null?'history:'+frame.record_id:frame.ui_message_id?'ui:'+frame.ui_message_id:frame.message_id;
-            if(!unseenHistoryFrames.has(key)){unseenHistoryFrames.add(key);newFrames++;}
-            newerAvailable=true;viewingPast=true;return;
-          }
-          const entry=putTextFrame('ai',frame);retained.add(entry);log.appendChild(entry.row);
-        });
-      }
-      // A snapshot taken while HTTP is still receiving cannot contain this
-      // user message yet. Keep its one optimistic bubble until acceptance.
-      retainLocalMessages(retained,requestedCid);
-      // Remove obsolete DOM only after incoming state is ready; no blank interstitial.
-      Array.from(new Set(Object.values(byMessageId))).forEach(function(entry){
-        if(!retained.has(entry)){
-          removeEntry(entry);Object.keys(byMessageId).forEach(key=>{if(byMessageId[key]===entry)delete byMessageId[key];});
-        }
-      });
-      const retainedRows=new Set();retained.forEach(entry=>{retainedRows.add(entry.row);(entry.mediaEntries||[]).forEach(child=>retainedRows.add(child.row));});
-      Array.from(log.children).forEach(row=>{if(!retainedRows.has(row))row.remove();});
-      sortHistoryRows();
-      if(preserveReading){
-        if(edgeCursor(false)!==oldFirst)historyCursor=data.before?(data.before.has_more?data.before.cursor:null):data.next_cursor||null;
-        if(edgeCursor(true)!==oldLast){historyForwardCursor=data.after?.cursor||data.last_cursor||edgeCursor(true);newerAvailable=!!data.after?.has_more;}
-      }
-      if(typeof data.busy==='boolean')setBusy(data.busy);
-      if(data.busy && !(live?.frames||[]).length && (!data.running || data.running.conversation_id===selectedConversationId))showTyping();else hideTyping();
-      if(historyAnchor&&!preserveReading){const target=byMessageId[historyAnchor];if(target){commandSeries.reveal(target.row);target.row.scrollIntoView({block:'center'});}}
-      updateEmptyState();if(preserveReading)restoreScrollAnchor(currentAnchor);boundMessages(!!historyAnchor||preserveReading);
-      if(historyAnchor&&!preserveReading){const target=byMessageId[historyAnchor];if(target){commandSeries.reveal(target.row);target.row.scrollIntoView({block:'center'});}}
-      else if(preserveReading)restoreScrollAnchor(currentAnchor);
-      else if(wasNearBottom)scrollDown();else setLogScrollTop(top);
-      if(preserveReading)await stabilizeScrollAnchor(currentAnchor,()=>gen===historyGen&&requestedCid===selectedConversationId);
-      updateHistoryState();
-      if(historyAnchor){const entry=byMessageId[historyAnchor];if(entry){entry.row.classList.add('wb-focus');setTimeout(()=>entry.row.classList.remove('wb-focus'),2000);}}
-    }).finally(function(){finishHistoryLoad(controller);});
   }
 
   function appendHistoryMedia(entry, message, role) {
@@ -2126,7 +1560,7 @@ import {createChatQueue} from './chat-queue.js';
   function updateSendAvailability(){
     var qEnabled=chatQueue.isEnabled();
     var queueable=qEnabled&&(chatUploads.hasPendingFiles()||!input.value.trim().startsWith('/'));
-    btnSend.disabled=chatQueue.isSubmitting()||chatUploads.isUploading()||!historyReady||!!currentConnState||!!window.XGentConversations?.readOnly||(conversationBusy&&!queueable);
+    btnSend.disabled=chatQueue.isSubmitting()||chatUploads.isUploading()||!chatHistory.isReady()||!!chatStream.getConnState()||!!window.XGentConversations?.readOnly||(conversationBusy&&!queueable);
     btnSend.classList.toggle('hidden',conversationBusy&&!qEnabled);
     btnSend.title=conversationBusy&&queueable?'加入待发队列 (Enter)':'发送消息 (Enter)';
   }
@@ -2139,7 +1573,7 @@ import {createChatQueue} from './chat-queue.js';
       var queuedText=input.value.trim()||chatUploads.getServerDraft(selectedConversationId)?.send_text||'';if(!queuedText||btnSend.disabled)return;
       sendQueuedText(queuedText);return;
     }
-    if(viewingPast){historyAnchor=null;viewingPast=false;newFrames=0;newerAvailable=false;updateHistoryState();}
+    if(chatHistory.isViewingPast()){chatHistory.resetToLiveView(true);}
     var text = input.value.trim()||chatUploads.getServerDraft(selectedConversationId)?.send_text||'';
     if ((!text && !hasFiles) || btnSend.disabled) return;
 
@@ -2173,26 +1607,6 @@ import {createChatQueue} from './chat-queue.js';
     });
   }
 
-  var presentationRequest=0;
-  async function refreshPresentation(requestedIds){
-    const version=++presentationRequest,cid=selectedConversationId;
-    const ids=Array.from(new Set([...Object.values(byMessageId).map(e=>Number(e.row.dataset.recordId)).filter(Number.isSafeInteger),...(requestedIds||[]).filter(Number.isSafeInteger)]));
-    if(!ids.length)return;
-    const anchor=Array.from(log.children).find(r=>r.classList.contains('msg-row')&&r.getBoundingClientRect().bottom>log.getBoundingClientRect().top);
-    const top=anchor?.getBoundingClientRect().top,stick=isNearBottom();
-    const results=[];
-    for(let i=0;i<ids.length;i+=100){
-      results.push(await api('/api/workbench/history?presentation_ids='+ids.slice(i,i+100).join(',')+'&conversation_id='+encodeURIComponent(cid)));
-      if(version!==presentationRequest||cid!==selectedConversationId)return;
-    }
-    invalidateHistoryPreloads(false);invalidateHistoryPreloads(true);
-    renderingHistory++;
-    try{for(const data of results){if(data.ui_generation!==uiGeneration)return;for(const m of data.messages)putHistoryFrame(m,streamEpoch);}}
-    finally{renderingHistory--;}
-    sortHistoryRows();updateEmptyState();
-    if(stick)scrollDown();else if(anchor?.isConnected)log.scrollTop+=anchor.getBoundingClientRect().top-top;
-  }
-
   function boot() {
     loggedOut=false;
     window.dispatchEvent(new CustomEvent("xgent-authenticated"));
@@ -2200,56 +1614,9 @@ import {createChatQueue} from './chat-queue.js';
     resync().then(()=>loadConversationLineage()).catch(function(){});
     connectStream();
   }
-  var loginChallenge = null;
-  function resetLoginFactor() {
-    loginChallenge = null;document.getElementById('login-code').value='';document.getElementById('login-code').hidden=true;
-    document.getElementById('password').value='';document.getElementById('password').hidden=false;document.getElementById('login-back').hidden=true;
-    document.getElementById('btn-login').textContent='登 录';loginSub.textContent='请输入访问密码以继续使用 '+(window.XGentBranding?.name||'XGent')+' Web';
-  }
-  function tryLogin(payload) {
-    return api('/api/login', {method:'POST',body:JSON.stringify(payload)}).then(function(data){
-      if(data.requires_2fa){
-        loginChallenge=data.challenge_id;document.getElementById('password').value='';document.getElementById('password').hidden=true;
-        document.getElementById('login-code').hidden=false;document.getElementById('login-back').hidden=false;
-        document.getElementById('btn-login').textContent='验证并登录';loginSub.textContent='请输入验证器动态验证码，或使用一次性恢复码';
-        if(!loginDlg.open)loginDlg.showModal();document.getElementById('login-code').focus();return false;
-      }
-      resetLoginFactor();boot();return true;
-    });
-  }
-  document.getElementById('login-back').onclick=resetLoginFactor;
-
-  function checkLoginSession(){
-  api("/api/session").then(function (data) {
-    if (data.authenticated) { boot(); return; }
-    var initData = tg && tg.initData ? tg.initData : "";
-    if (initData) {
-      return tryLogin({ init_data: initData }).catch(function (error) {
-        if(!error.status||error.status>=500)throw error;
-        loginErr.textContent = "Telegram 免密登录失败，请输入访问密码";
-        if(!loginDlg.open)loginDlg.showModal();
-      });
-    }
-    loginSub.textContent = '请输入访问密码以继续使用 '+(window.XGentBranding?.name||'XGent')+' Web';
-    loginDlg.showModal();
-  }).catch(function (error) {
-    if(!error.status||error.status>=500){setConnState('connecting');setTimeout(checkLoginSession,1500);return;}
-    if(!loginDlg.open)loginDlg.showModal();
-  });
-  }
-  checkLoginSession();
-
-  document.getElementById("btn-login").addEventListener("click", function () {
-    loginErr.textContent = "";
-    var payload=loginChallenge?{challenge_id:loginChallenge,code:document.getElementById('login-code').value}:{password:document.getElementById('password').value};
-    var button=document.getElementById('btn-login');button.disabled=true;
-    tryLogin(payload).catch(function(err){loginErr.textContent=err.message;if(err.status===410)resetLoginFactor();}).finally(function(){button.disabled=false;});
-  });
-  document.getElementById("password").addEventListener("keydown", function (e) {
-    if (e.key === "Enter") {e.preventDefault();document.getElementById("btn-login").click();}
-  });
-  document.getElementById('login-code').addEventListener('keydown',function(e){if(e.key==='Enter'){e.preventDefault();document.getElementById('btn-login').click();}});
-  document.getElementById('login-credentials').addEventListener('submit',event=>{event.preventDefault();document.getElementById('btn-login').click();});
+  chatHistory.installListeners();
+  chatActions.installListeners();
+  chatActions.checkLoginSession();
 
   btnSend.addEventListener("click", send);
   bindContentClicks(log);
@@ -2300,181 +1667,6 @@ import {createChatQueue} from './chat-queue.js';
     });
   });
 
-  log.addEventListener("scroll", function () {
-    const now=performance.now(),delta=log.scrollTop-historyScrollTop,elapsed=now-historyScrollAt;
-    const adjusted=adjustedScrollTop!=null&&Math.abs(log.scrollTop-adjustedScrollTop)<2;
-    adjustedScrollTop=null;
-    if(!adjusted&&Math.abs(delta)>3){historyInteraction++;historyDirection=Math.sign(delta);if(historyScrollAt&&elapsed<1500)historyVelocity=Math.abs(delta)/Math.max(16,elapsed);}
-    historyScrollTop=log.scrollTop;historyScrollAt=now;
-    document.getElementById('wb-chat').classList.toggle('history-top',log.scrollTop<8&&!!historyCursor);
-    if (isNearBottom()) hideScrollBtn(); else showScrollBtn();
-    scheduleHistoryPrefetch();
-  }, {passive: true});
-  function noteHistoryIntent(direction){
-    if(!direction)return;
-    historyInteraction++;historyDirection=Math.sign(direction);scheduleHistoryPrefetch();
-  }
-  log.addEventListener('wheel',event=>noteHistoryIntent(event.deltaY),{passive:true});
-  let historyTouchY=null;
-  log.addEventListener('touchstart',event=>{historyInteraction++;historyTouchY=event.touches[0]?.clientY??null;},{passive:true});
-  log.addEventListener('pointerdown',()=>historyInteraction++,{passive:true});
-  log.addEventListener('touchmove',event=>{
-    const y=event.touches[0]?.clientY;
-    if(historyTouchY!=null&&y!=null)noteHistoryIntent(historyTouchY-y);
-    historyTouchY=y??null;
-  },{passive:true});
-  log.addEventListener('touchend',()=>{historyTouchY=null;},{passive:true});
-  log.addEventListener('keydown',event=>{
-    if(event.target.closest('input,textarea,select,[contenteditable]'))return;
-    if(['ArrowUp','PageUp','Home'].includes(event.key))noteHistoryIntent(-1);
-    if(['ArrowDown','PageDown','End'].includes(event.key))noteHistoryIntent(1);
-  });
-  new ResizeObserver(scheduleHistoryPrefetch).observe(log);
-  scrollBtn.addEventListener("click", function () { if(viewingPast||keepLoadedHistory)returnToLatest();else scrollDown(); triggerHaptic(); });
-
-  // These essentials belong to the standalone chat entry, not to the optional
-  // admin module graph (a failed usage/settings import must not disable logout).
-  var actionDialog=document.getElementById('wb-dialog'),actionReturn=null,actionRequest=null,actionRequestPath=null;
-  var commandPanel=document.getElementById('composer-commands'),commandTrigger=null,commandSequence=0;
-  function actionNode(tag,text,cls){var node=document.createElement(tag);if(text!=null)node.textContent=text;if(cls)node.className=cls;return node;}
-  function actionButton(text,fn,cls){var node=actionNode('button',text,'wb-btn '+(cls||''));node.type='button';node.addEventListener('click',fn);return node;}
-  function actionMessage(text,error){var node=actionNode('div',text,error?'wb-error':'wb-loading');node.setAttribute('role',error?'alert':'status');return node;}
-  function showAction(title,content){
-    closeCommands(false);hideSuggest();
-    if(window.XGentWorkbench){window.XGentWorkbench.dialog(title,content);return;}
-    actionReturn=document.activeElement;actionDialog.dataset.chatFallback='1';
-    document.getElementById('wb-dialog-title').textContent=title;
-    document.getElementById('wb-dialog-body').replaceChildren(content);
-    if(!actionDialog.open)actionDialog.showModal();
-    requestAnimationFrame(()=>content.querySelector('input,button')?.focus());
-  }
-  function closeAction(){
-    if(actionRequest){actionRequest.abort();actionRequest=null;}
-    if(actionDialog.dataset.chatFallback){
-      delete actionDialog.dataset.chatFallback;actionDialog.close();
-      document.getElementById('wb-dialog-body').replaceChildren();actionReturn?.focus();
-    }else if(window.XGentWorkbench)window.XGentWorkbench.closeDialog();
-  }
-  async function actionApi(path,options){
-    if(actionRequest)actionRequest.abort();
-    var controller=new AbortController();actionRequest=controller;actionRequestPath=path;
-    var timedOut=false,timer=setTimeout(()=>{timedOut=true;controller.abort();},12000);
-    try{return await api(path,Object.assign({},options,{signal:controller.signal}));}
-    catch(err){if(timedOut)throw new Error('请求超时，请检查连接后重试。');throw err;}
-    finally{clearTimeout(timer);if(actionRequest===controller){actionRequest=null;actionRequestPath=null;}}
-  }
-  var loggingOut=false;
-  async function logoutAction(){
-    if(loggingOut)return;
-    if(window.XGentWorkbench&&!window.XGentWorkbench.beforeLogout())return;
-    loggingOut=true;
-    var box=actionNode('div');box.append(actionMessage('正在退出当前登录…'));
-    try{
-      showAction('退出登录',box);
-      await actionApi('/api/logout',{method:'POST'});
-      closeAction();window.dispatchEvent(new Event('xgent-auth-expired'));
-      // Chat still owns login if the optional workbench did not load.
-      if(!loginDlg.open)loginDlg.showModal();
-    }catch(err){if(err.name!=='AbortError'){if(box.isConnected)box.replaceChildren(actionMessage('退出失败：'+err.message,true),actionButton('重试退出',logoutAction));else toast('退出失败：'+err.message,true);}}
-    finally{loggingOut=false;}
-  }
-  function closeCommands(restoreFocus){
-    if(!commandPanel||commandPanel.hidden)return;
-    commandSequence++;commandPanel.hidden=true;
-    if(actionRequestPath==='/api/workbench/bootstrap'&&actionRequest){actionRequest.abort();actionRequest=null;actionRequestPath=null;}
-    ['btn-composer-menu'].forEach(id=>document.getElementById(id)?.setAttribute('aria-expanded','false'));
-    if(restoreFocus&&commandTrigger?.isConnected)commandTrigger.focus({preventScroll:true});
-  }
-  async function openCommands(){
-    if(!commandPanel.hidden){closeCommands(true);return;}
-    if(actionDialog.open)return;
-    commandTrigger=document.activeElement;
-    if(window.XGentWorkbench){if(!await window.XGentWorkbench.prepareChat())return;}
-    else {document.body.dataset.page='chat';if(!/^#\/?chat(?:\?|$)/.test(location.hash)&&location.hash)location.hash=window.XGentConversations?.href(window.XGentConversations.current)||'#/chat';}
-    hideSuggest();
-    const sequence=++commandSequence;
-    commandPanel.hidden=false;
-    ['btn-composer-menu'].forEach(id=>document.getElementById(id)?.setAttribute('aria-expanded','true'));
-    var list=actionNode('div',null,'composer-command-list'),feedback=actionNode('div');feedback.setAttribute('aria-live','polite');
-    var header=actionNode('div',null,'composer-command-head');
-    var dismiss=actionButton('×',()=>closeCommands(true));dismiss.id='composer-commands-close';dismiss.setAttribute('aria-label','收起命令列表');
-    header.append(actionNode('span','命令'),dismiss);
-    commandPanel.replaceChildren(header,feedback,list);
-    positionCommands();
-    var commands=window.XGentWorkbench?.commands()||null;
-    function execute(cmd){
-      var error=window.XGentChat.commandError();if(error){feedback.replaceChildren(actionMessage(error,true));return;}
-      closeCommands(false);
-      if(['/clear','/clear_memory','/restart','/update'].includes(cmd)){
-        if(window.XGentWorkbench){window.XGentWorkbench.confirmCommand(cmd);return;}
-        if(!confirm('此命令可能改变共享数据或重启服务，是否执行 '+cmd+'？'))return;
-      }
-      window.XGentChat.command(cmd);
-    }
-    function draw(){
-      var items=(commands||[]).filter(c=>c&&typeof c.cmd==='string'&&typeof c.desc==='string').slice()
-        .sort((a,b)=>a.cmd==='/start'?-1:b.cmd==='/start'?1:0);
-      list.replaceChildren();items.forEach(c=>{var btn=actionButton('',()=>execute(c.cmd));btn.className='composer-command';btn.append(actionNode('strong',c.cmd),actionNode('span',c.desc));list.append(btn);});
-      if(!items.length)list.append(actionMessage('服务端暂时没有可用命令。'));
-      // A touch tap must not open the software keyboard or move focus away from
-      // the composer. Keyboard users can immediately traverse the list.
-      if(!IS_TOUCH)list.querySelector('button')?.focus({preventScroll:true});
-    }
-    async function load(){
-      list.replaceChildren(actionMessage('正在读取命令列表…'));
-      try{var data=await actionApi('/api/workbench/bootstrap');if(!Array.isArray(data.commands))throw new Error('服务未返回命令注册表');commands=data.commands;if(sequence===commandSequence&&!commandPanel.hidden)draw();}
-      catch(err){if(err.name!=='AbortError'&&sequence===commandSequence&&!commandPanel.hidden)list.replaceChildren(actionMessage('命令列表读取失败：'+err.message,true),actionButton('重新读取',load));}
-    }
-    if(commands)draw();else await load();
-  }
-  function positionCommands(){
-    if(!commandPanel||commandPanel.hidden)return;
-    var viewport=window.visualViewport,top=viewport?viewport.offsetTop:0;
-    var available=document.getElementById('composer').getBoundingClientRect().top-Math.max(top+8,document.getElementById('header').getBoundingClientRect().bottom+8)-8;
-    commandPanel.style.maxHeight=Math.max(0,Math.min(320,available))+'px';
-  }
-  document.addEventListener('pointerdown',function(e){
-    if(commandPanel.hidden||commandPanel.contains(e.target)||e.target.closest('#btn-composer-menu'))return;
-    closeCommands(false);
-  },true);
-  document.addEventListener('keydown',function(e){
-    if(commandPanel.hidden||e.isComposing)return;
-    if(e.key==='Escape'){e.preventDefault();e.stopImmediatePropagation();closeCommands(true);return;}
-    if(['ArrowDown','ArrowUp','Home','End'].includes(e.key)&&commandPanel.contains(document.activeElement)){
-      var buttons=Array.from(commandPanel.querySelectorAll('.composer-command'));if(!buttons.length)return;
-      e.preventDefault();var i=buttons.indexOf(document.activeElement);
-      i=e.key==='Home'?0:e.key==='End'?buttons.length-1:Math.max(0,Math.min(buttons.length-1,i+(e.key==='ArrowDown'?1:-1)));
-      buttons[i].focus({preventScroll:true});buttons[i].scrollIntoView({block:'nearest'});
-    }
-  },true);
-  window.addEventListener('hashchange',()=>{if(location.hash&&!/^#\/?chat(?:\?|$)/.test(location.hash))closeCommands(false);});
-  window.addEventListener('resize',positionCommands);window.visualViewport?.addEventListener('resize',positionCommands);window.visualViewport?.addEventListener('scroll',positionCommands);
-  if(window.ResizeObserver)new ResizeObserver(positionCommands).observe(document.getElementById('composer'));
-  ['btn-composer-menu'].forEach(id=>document.getElementById(id)?.addEventListener('click',function(e){e.preventDefault();e.stopImmediatePropagation();openCommands().catch(err=>toast('菜单打开失败：'+err.message,true));},true));
-  ['wb-logout','btn-logout'].forEach(id=>document.getElementById(id)?.addEventListener('click',function(e){e.preventDefault();e.stopImmediatePropagation();logoutAction().catch(err=>toast('退出失败：'+err.message,true));},true));
-  document.getElementById('wb-dialog-close').addEventListener('click',function(e){if(actionDialog.dataset.chatFallback){e.preventDefault();e.stopImmediatePropagation();closeAction();}},true);
-  actionDialog.addEventListener('cancel',function(e){if(actionDialog.dataset.chatFallback){e.preventDefault();e.stopImmediatePropagation();closeAction();}},true);
-  document.addEventListener('keydown',function(e){if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='k'){e.preventDefault();openCommands().catch(err=>toast(err.message,true));}});
-
-
-  document.getElementById("btn-terminal").addEventListener("click", function () {
-    var modal = document.getElementById("terminal-modal");
-    var iframe = document.getElementById("terminal-iframe");
-    if (iframe.dataset.loaded !== "1") {
-      iframe.src = "/terminal";
-      iframe.dataset.loaded = "1";
-    }
-    modal.classList.add("open");
-  });
-  document.getElementById("btn-close-terminal").addEventListener("click", function () {
-    document.getElementById("terminal-modal").classList.remove("open");
-  });
-  window.addEventListener("message", function (event) {
-    if (event.origin === location.origin && event.data && event.data.type === "xgent-close-terminal") {
-      document.getElementById("terminal-modal").classList.remove("open");
-    }
-  });
-
   document.addEventListener("keydown", function (e) {
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f") {
       e.preventDefault();
@@ -2509,10 +1701,9 @@ import {createChatQueue} from './chat-queue.js';
       chatQueue.resetForConversation(false);
       if(!loggedOut){
         if(firstSend&&!firstSend.replayOverflow&&!firstSend.recoverHistory){
-          cancelHistoryPage();historyLoadController?.abort();historyGen++;
-          historyCursor=null;historyForwardCursor=null;historyAnchor=null;viewingPast=false;newerAvailable=false;newFrames=0;
+          chatHistory.resetForMaterialized();
           const frames=firstSend.earlyFrames||[];firstSend.earlyFrames=[];
-          historyReady=true;frames.forEach(handleFrame);flushPending();updateHistoryState();
+          chatHistory.setReady(true);frames.forEach(handleFrame);chatStream.flushPending();chatHistory.updateHistoryState();
         }else resync(true).catch(function(){});
         loadConversationLineage().catch(function(){});
       }
@@ -2530,8 +1721,8 @@ import {createChatQueue} from './chat-queue.js';
     input.value=conversationDrafts[draftId(next)]||'';
     try{input.value=input.value||sessionStorage.getItem(draftKey(next))||'';}catch(e){}
     chatUploads.setPendingFiles((conversationFiles[draftId(next)]||[]).slice());renderPendingFiles();
-    historyGen++;historyAnchor=null;historyCursor=null;viewingPast=false;keepLoadedHistory=false;newFrames=0;newerAvailable=false;
-    uiGeneration=null;uiRevisions={};uiDeleted={};pendingFrames=[];
+    chatHistory.resetForConversationSwitch();
+    uiGeneration=null;uiRevisions={};uiDeleted={};chatStream.clearPendingFrames();
     Array.from(new Set(Object.values(byMessageId))).forEach(removeEntry);
     byMessageId={};log.replaceChildren();msgCount=0;lastStreamEntry=null;
     updateEmptyState();syncSendState();
@@ -2559,30 +1750,12 @@ import {createChatQueue} from './chat-queue.js';
     const cid=event.detail.conversation_id;delete conversationDrafts[cid];try{sessionStorage.removeItem(draftKey(cid));}catch{}
     if(cardScrollIntent?.cid===cid)cancelCardFollow();
   });
-  // The compact launcher is anchored at the bottom-left, not another navigation rail.
-  const workspaceMenu=document.getElementById('workspace-menu'),workspaceTrigger=document.getElementById('workspace-settings');
-  function positionWorkspaceMenu(){
-    const box=workspaceTrigger.getBoundingClientRect(),viewport=window.visualViewport;
-    const top=viewport?.offsetTop||0,height=viewport?.height||innerHeight;
-    workspaceMenu.style.left=Math.max(8,Math.min(box.left,innerWidth-268))+'px';
-    workspaceMenu.style.bottom=Math.max(8,innerHeight-box.top+6)+'px';
-    workspaceMenu.style.maxHeight=Math.max(100,box.top-top-16)+'px';
-  }
-  function closeWorkspaceMenu(restore){workspaceMenu.hidden=true;workspaceTrigger.setAttribute('aria-expanded','false');if(restore)workspaceTrigger.focus();}
-  workspaceTrigger.addEventListener('click',()=>{if(!workspaceMenu.hidden){closeWorkspaceMenu(true);return;}workspaceMenu.hidden=false;workspaceTrigger.setAttribute('aria-expanded','true');positionWorkspaceMenu();workspaceMenu.querySelector('a,button')?.focus();});
-  document.addEventListener('click',event=>{if(!workspaceMenu.hidden&&!workspaceMenu.contains(event.target)&&!workspaceTrigger.contains(event.target))closeWorkspaceMenu(false);});
-  workspaceMenu.addEventListener('click',event=>{if(event.target.closest('a,button'))closeWorkspaceMenu(false);});
-  workspaceMenu.addEventListener('keydown',event=>{const items=Array.from(workspaceMenu.querySelectorAll('a,button')).filter(node=>!node.hidden&&!node.disabled);let at=items.indexOf(document.activeElement);if(event.key==='Escape'){event.preventDefault();event.stopPropagation();closeWorkspaceMenu(true);}else if(['ArrowDown','ArrowUp','Home','End'].includes(event.key)){event.preventDefault();at=event.key==='Home'?0:event.key==='End'?items.length-1:(at+(event.key==='ArrowUp'?-1:1)+items.length)%items.length;items[at]?.focus();}});
-  window.addEventListener('resize',()=>{if(!workspaceMenu.hidden)positionWorkspaceMenu();});
-  window.addEventListener('hashchange',()=>closeWorkspaceMenu(false));
-  window.addEventListener('xgent-auth-expired',()=>closeWorkspaceMenu(false));
-  window.XGentWorkspaceMenu={close:restore=>closeWorkspaceMenu(!!restore)};
   window.XGentChat = {
     attachmentChanged: frame=>handleFrame({...frame,type:'attachment_changed'}),
     openCommands:openCommands,logout:logoutAction,
     commandError: function(){
       if(conversationBusy||chatUploads.isUploading())return '当前正在生成或上传，请先停止或等待完成后再执行命令。';
-      if(!historyReady||currentConnState)return '连接或历史同步尚未完成，请稍后再试。';
+      if(!chatHistory.isReady()||chatStream.getConnState())return '连接或历史同步尚未完成，请稍后再试。';
       if(chatUploads.hasPendingFiles())return '请先发送或移除待上传附件，再执行命令。';
       return '';
     },
@@ -2590,11 +1763,11 @@ import {createChatQueue} from './chat-queue.js';
       const error=window.XGentChat.commandError();if(error){toast(error,true);return false;}
       input.value=command;syncSendState();send();return true;
     },
-    reload: function(){historyAnchor=null;viewingPast=false;newFrames=0;return resync(false,true);},
+    reload: function(){chatHistory.resetToLiveView(false);return resync(false,true);},
     locate: async function(key){
       if(document.body.dataset.page!=='chat')location.hash='/chat';
       const cid=selectedConversationId;
-      if(key&&!byMessageId[key]){historyAnchor=key;await resync(true,true);}
+      if(key&&!byMessageId[key]){chatHistory.setAnchor(key);await resync(true,true);}
       const entry=cid===selectedConversationId&&key&&byMessageId[key];
       if(entry){commandSeries.reveal(entry.row);entry.row.classList.add('source-target');entry.row.scrollIntoView({block:'center'});noteScrollAdjustment();setTimeout(()=>entry.row.classList.remove('source-target'),3500);}
     },
@@ -2633,16 +1806,14 @@ import {createChatQueue} from './chat-queue.js';
   input.addEventListener("input",function(){try{sessionStorage.setItem(draftKey(),input.value);}catch(e){}});
   window.addEventListener('xgent-auth-expired',function(){
     cancelLocalMessages();
-    closeCommands(false);
-    if(actionRequest){actionRequest.abort();actionRequest=null;}
-    if(actionDialog.open)closeAction();
-    loggedOut=true;stopLiveTransport();cancelHistoryPage();historyLoadController?.abort();historyGen++;historyReady=false;pendingFrames=[];
+    chatActions.resetForLogout();
+    loggedOut=true;chatStream.resetForLogout();chatHistory.resetForLogout();
     chatQueue.resetForLogout();
     observedRuns.clear();finishedRuns.clear();
     document.getElementById('media-preview-dialog')?.close();
     cancelUploads('已退出登录');conversationFiles=Object.create(null);chatUploads.resetForLogout();input.value='';try { sessionStorage.removeItem(draftKey()); } catch(e) {}
     Array.from(new Set(Object.values(byMessageId))).forEach(removeEntry);
-    log.replaceChildren();byMessageId={};uiRevisions={};uiDeleted={};uiGeneration=null;streamEpoch=null;streamCursor=null;
+    log.replaceChildren();byMessageId={};uiRevisions={};uiDeleted={};uiGeneration=null;
     hideSuggest();setBusy(false);document.getElementById('terminal-iframe').src='about:blank';
     delete document.getElementById('terminal-iframe').dataset.loaded;
     document.getElementById('terminal-modal').classList.remove('open');
