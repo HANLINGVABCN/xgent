@@ -24,7 +24,7 @@ const paths = {
   branch: 'M3 17h5l8-10h5M17 3l4 4-4 4M3 7h5M17 14v7h-7',
 };
 let state = {current_chat_id: null, telegram_conversation_id: null, revision: -1, items: [], running: null};
-let authenticated = false, authEpoch = 0, request = null, mutation = null;
+let authenticated = false, authEpoch = 0, request = null, mutation = null, liveConnected = false, lastSyncedAt = 0;
 let listSignature = '', menuTarget = null, menuTrigger = null;
 let groupView = 'ungrouped';
 let moveSubmenu = null, moveTrigger = null, moveHideTimer = null;
@@ -186,6 +186,7 @@ async function groupMutation(resource, data = {}) {
 
 function accept(next) {
   if (!Array.isArray(next?.items) || Number(next.revision) < state.revision) return;
+  lastSyncedAt = Date.now();
   $('conversation-sync-error').hidden = true;
   const previous = state.current_chat_id;
   itemIndex = new Map(next.items.map(item => [item.id, item]));
@@ -889,7 +890,15 @@ $('conversation-group-edit')?.addEventListener('click',()=>{
 });
 function start() { authenticated = true; render(); refresh(); }
 window.addEventListener('xgent-authenticated', start);
+window.addEventListener('xgent-live-state', event => {
+  const nextConnected = Boolean(event.detail?.connected);
+  const reconnected = nextConnected && !liveConnected && listReady;
+  liveConnected = nextConnected;
+  if (reconnected && authenticated && !document.hidden) refresh();
+});
 window.addEventListener('xgent-auth-expired', () => {
+  liveConnected = false;
+  lastSyncedAt = 0;
   knownRuns.clear();completedRuns.clear();completionTimers.forEach(clearTimeout);completionTimers.clear();$('conversation-completions').replaceChildren();
   enteredArchives.clear();try{sessionStorage.removeItem('xgent-entered-archives');}catch{}
   globalResults.reset();
@@ -906,8 +915,11 @@ window.addEventListener('xgent-auth-expired', () => {
   list.replaceChildren(); render();
 });
 api('/api/session').then(data => { if (data.authenticated) start(); }).catch(() => {});
-setInterval(() => { if (authenticated && !document.hidden) refresh(); }, 3000);
-document.addEventListener('visibilitychange', () => { if (authenticated && !document.hidden) refresh(); });
+// 实时对话列表变更由 SSE conversation_state 主动推送；仅在实时通道断连时低频兜底。
+setInterval(() => { if (authenticated && !document.hidden && !liveConnected) refresh(); }, 15000);
+document.addEventListener('visibilitychange', () => {
+  if (authenticated && !document.hidden && (!liveConnected || Date.now() - lastSyncedAt > 15000)) refresh();
+});
 
 function syncConversationToggle(){
   sidebar.inert=mobile.matches&&!drawerOpen;

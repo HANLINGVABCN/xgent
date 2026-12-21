@@ -2481,7 +2481,13 @@ async def _conversation_state_changed(state):
         if previous != selected:
             UserDataManager.clear_ui_state(side)
     db = await BotMemoryDB.get_instance()
-    frame = {'type': 'conversation_state', **state, 'items': await db.get_all_sessions()}
+    frame = {
+        'type': 'conversation_state',
+        **state,
+        'items': await db.get_all_sessions(),
+        'groups': await db.get_conversation_groups(),
+        'telegram_configured': bool(BotConfig.TOKEN),
+    }
     outbox = get_web_outbox() if 'get_web_outbox' in globals() else None
     outbox = outbox or globals().get('_web_external_outbox')
     if outbox is not None:

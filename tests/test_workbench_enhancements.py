@@ -392,6 +392,58 @@ asyncio.run(run())
         self.assertEqual(result['renamed_green'], '🟢')
         self.assertTrue(result['cleared_on_delete'])
 
+    def test_conversation_state_sse_frame_includes_groups_and_no_3s_poll(self):
+        from pathlib import Path
+        conv_js = Path('xgent_app/webui/assets/conversations.js').read_text(encoding='utf-8')
+        self.assertNotIn('3000', conv_js)
+        self.assertIn('xgent-live-state', conv_js)
+
+        result = self.run_probe(self.SECTIONS_PREAMBLE + r'''
+import asyncio
+from xgent_app.web_bridge import WebOutbox
+from xgent_app.workbench import Workbench
+
+async def run():
+    await ns['UserDataManager'].init()
+    outbox = WebOutbox()
+    ns['_web_external_outbox'] = outbox
+    w = Workbench(ns)
+    db = await w.db()
+    sub = outbox.subscribe()
+    try:
+        before = await w.conversations({})
+        created_group = await w.handle('POST', 'conversation-groups/create', {
+            'name': 'SSE 实时分组',
+            'revision': before['revision'],
+        })
+        frames = []
+        while True:
+            item = sub.get(timeout=0.05)
+            if item is None:
+                break
+            frames.append(item)
+    finally:
+        sub.close()
+        ns['_web_external_outbox'] = None
+        await db.close()
+    conv_frames = [f for f in frames if f.get('type') == 'conversation_state']
+    last = conv_frames[-1] if conv_frames else {}
+    print(json.dumps({
+        'frame_count': len(conv_frames),
+        'has_groups': isinstance(last.get('groups'), list) and any(g.get('name') == 'SSE 实时分组' for g in last['groups']),
+        'has_items': isinstance(last.get('items'), list) and len(last['items']) >= 1,
+        'has_tg_flag': isinstance(last.get('telegram_configured'), bool),
+        'revision_matches': last.get('revision') == created_group['revision'],
+    }, ensure_ascii=False))
+
+asyncio.run(run())
+''')
+        self.assertGreaterEqual(result['frame_count'], 1)
+        self.assertTrue(result['has_groups'])
+        self.assertTrue(result['has_items'])
+        self.assertTrue(result['has_tg_flag'])
+        self.assertTrue(result['revision_matches'])
+
 
 if __name__ == '__main__':
     unittest.main()

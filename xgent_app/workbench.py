@@ -1625,6 +1625,7 @@ class Workbench:
         else:
             changed = await get_conversations().manage(action, data.get('id'), data.get('name'))
             result.update({key:changed[key] for key in ('conversation_id','archived_conversation_ids','restored_conversation_ids') if key in changed})
+        await get_conversations().poll_once()
         return {**await self.conversations({}), **result}
 
     async def conversation_delete_info(self, data):

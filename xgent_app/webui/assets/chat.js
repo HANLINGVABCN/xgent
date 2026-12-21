@@ -1688,6 +1688,7 @@ import {createChatBranching} from './chat-branching.js';
   }
 
   function setConnState(state) {
+    var prev = currentConnState;
     currentConnState = state || "";
     var cls = "conn-dot" + (state ? " " + state : "");
     if (state === "connecting") statusText.innerHTML = '<span class="' + cls + '"></span> 连接中…';
@@ -1696,6 +1697,11 @@ import {createChatBranching} from './chat-branching.js';
     else statusText.innerHTML = '<span class="' + cls + '"></span> 在线';
     statusText.classList.toggle("busy", conversationBusy && !state);
     updateSendAvailability();
+    if (prev !== currentConnState) {
+      window.dispatchEvent(new CustomEvent('xgent-live-state', {
+        detail: { state: currentConnState, previous: prev, connected: currentConnState === '' }
+      }));
+    }
   }
 
   function stopLiveTransport() {
@@ -1708,6 +1714,7 @@ import {createChatBranching} from './chat-branching.js';
 
   function receiveEvent(epoch,id,frame){
     if(!historyReady){
+      if(frame&&frame.type==='conversation_state')window.XGentConversations?.accept(frame);
       pendingFrames.push({epoch:epoch,id:id,frame:frame});
       if(pendingFrames.length>2000){pendingFrames=[];startPolling();}
       return;
