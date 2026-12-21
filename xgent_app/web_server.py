@@ -2091,6 +2091,56 @@ def _build_asgi_app(
             resp.headers.append(key, value)
         return resp
 
+    async def _asgi_events(request: Request) -> Response:
+        """原生异步长轮询事件批次接口：等待新帧期间不占用任何线程池线程。"""
+        ctx = _Handler(state, "GET", _request_full_path(request), request.headers, _peer_address(request.client))
+
+        def _precheck():
+            if not ctx._require_service_ready():
+                return None
+            if not ctx._prepare_access("/api/events"):
+                return None
+            if not ctx._require_auth() or not ctx._require_web_enabled():
+                return None
+            raw_cursor = request.query_params.get("after")
+            if raw_cursor is not None and not re.fullmatch(r"\d{1,16}", raw_cursor):
+                ctx._send_json({"error": "invalid event cursor"}, status=400)
+                return None
+            epoch = request.query_params.get("epoch") or ""
+            try:
+                wait = min(20, max(0, int(request.query_params.get("wait") or "0")))
+            except ValueError:
+                ctx._send_json({"error": "invalid wait"}, status=400)
+                return None
+            return (int(raw_cursor) if raw_cursor is not None else None, epoch, wait)
+
+        try:
+            parsed = await asyncio.to_thread(_precheck)
+        except WebOperationTimeout as exc:
+            ctx._send_json({"error": str(exc)}, status=504)
+            return ctx._response  # type: ignore[return-value]
+        if parsed is None:
+            return ctx._response or Response(status_code=401)
+
+        after_val, epoch, wait = parsed
+        payload = await state.outbox.read_events_async(after_val, epoch, wait_seconds=wait)
+
+        def _finalize():
+            if not ctx._require_auth() or not ctx._require_web_enabled():
+                return
+            ctx._send_json(payload, extra_headers={"Cache-Control": "private, no-store, no-transform"})
+
+        try:
+            await asyncio.to_thread(_finalize)
+        except WebOperationTimeout as exc:
+            ctx._send_json({"error": str(exc)}, status=504)
+        resp = ctx._response or Response(status_code=500)
+        if request.method.upper() == "HEAD":
+            head_resp = Response(content=b"", status_code=resp.status_code)
+            head_resp.raw_headers = list(resp.raw_headers)
+            return head_resp
+        return resp
+
     async def _asgi_term_output(request: Request) -> Response:
         full_path = _request_full_path(request)
         ctx = _Handler(state, "GET", full_path, request.headers, _peer_address(request.client))
@@ -2329,7 +2379,7 @@ def _build_asgi_app(
             _peer_address(request.client),
             rfile=reader,
         )
-        if method == "GET":
+        if method in {"GET", "HEAD"}:
             await asyncio.to_thread(ctx.do_GET)
         elif method == "POST":
             await asyncio.to_thread(ctx.do_POST)
@@ -2344,6 +2394,13 @@ def _build_asgi_app(
             status_code=500,
             media_type="application/json; charset=utf-8",
         )
+        if method == "HEAD":
+            if isinstance(resp, StreamingResponse) and hasattr(resp.body_iterator, "aclose"):
+                with contextlib.suppress(Exception):
+                    await resp.body_iterator.aclose()
+            head_resp = Response(content=b"", status_code=resp.status_code)
+            head_resp.raw_headers = list(resp.raw_headers)
+            return head_resp
         # Drain small unread POST bodies on 4xx/5xx so Windows/proxies do not emit TCP RST
         # before the client reads the JSON error response (while never draining >64 KiB bodies!).
         if method == "POST" and resp.status_code >= 400 and not ctx._body_consumed:
@@ -2366,9 +2423,10 @@ def _build_asgi_app(
     routes = [
         WebSocketRoute("/api/term/ws", _asgi_term_ws),
         Route("/api/stream", _asgi_stream, methods=["GET"]),
+        Route("/api/events", _asgi_events, methods=["GET", "HEAD"]),
         Route("/api/term/output", _asgi_term_output, methods=["GET"]),
-        Route("/", _asgi_http, methods=["GET", "POST"]),
-        Route("/{path:path}", _asgi_http, methods=["GET", "POST"]),
+        Route("/", _asgi_http, methods=["GET", "HEAD", "POST"]),
+        Route("/{path:path}", _asgi_http, methods=["GET", "HEAD", "POST"]),
     ]
     return Starlette(routes=routes, lifespan=_lifespan)
 

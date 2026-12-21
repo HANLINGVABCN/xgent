@@ -516,6 +516,10 @@ class BotMemoryDB(ConversationStore):
             logger.warning(f"token 用量统计历史迁移失败（下次启动重试）: {e}")
 
         await self.migrate_conversations()
+        await conn.execute(
+            'CREATE INDEX IF NOT EXISTS idx_global_active_activity '
+            'ON global_messages(session_id, timestamp DESC, id DESC) WHERE withdrawn=0'
+        )
         await self.repair_compression_archive_presentations()
         from xgent_app.text_stitch import ensure as ensure_text_stitch
         await ensure_text_stitch(conn)
@@ -1661,12 +1665,14 @@ class BotMemoryDB(ConversationStore):
         conn = await self._get_conn()
         cursor = await conn.execute('''
             SELECT s.*,
-                (SELECT substr(m.content, 1, 160) FROM global_messages m
-                 WHERE m.session_id=s.id AND m.withdrawn=0 AND m.role='user' AND m.msg_type='user_text'
-                   AND m.content NOT LIKE '[后台任务结果]%'
-                   AND m.content NOT LIKE '[用户已取消表单]%'
-                   AND m.content NOT LIKE '/%'
-                 ORDER BY m.timestamp, m.id LIMIT 1) AS first_user_text,
+                CASE WHEN s.title_auto_pending=1 THEN
+                    (SELECT substr(m.content, 1, 160) FROM global_messages m
+                     WHERE m.session_id=s.id AND m.withdrawn=0 AND m.role='user' AND m.msg_type='user_text'
+                       AND m.content NOT LIKE '[后台任务结果]%'
+                       AND m.content NOT LIKE '[用户已取消表单]%'
+                       AND m.content NOT LIKE '/%'
+                     ORDER BY m.timestamp, m.id LIMIT 1)
+                ELSE NULL END AS first_user_text,
                 COALESCE((SELECT m.timestamp FROM global_messages m
                           WHERE m.session_id=s.id AND m.withdrawn=0 AND m.msg_type IN
                             ('user_text','user_file','user_photo','ai_reply','media_reply')

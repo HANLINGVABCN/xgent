@@ -316,6 +316,7 @@ class WebOutbox:
         self._inflight_bytes = 0
         self._queues: Dict["queue.Queue[Optional[Dict[str, Any]]]", bool] = {}
         self._async_subs: Dict[Tuple[asyncio.AbstractEventLoop, "asyncio.Queue[Optional[Dict[str, Any]]]"], bool] = {}
+        self._async_waiters: set[Tuple[asyncio.AbstractEventLoop, asyncio.Event]] = set()
         self._closed = threading.Event()
 
     def subscribe(self, *, numbered: bool = False) -> "WebSubscription":
@@ -398,6 +399,9 @@ class WebOutbox:
                 _offer(q, event if numbered else saved)
             for (sub_loop, aq), numbered in self._async_subs.items():
                 _offer_async(sub_loop, aq, event if numbered else saved)
+            for wait_loop, wait_event in list(self._async_waiters):
+                with contextlib.suppress(RuntimeError):
+                    wait_loop.call_soon_threadsafe(wait_event.set)
 
     @staticmethod
     def _has_stop_button(frame):
@@ -446,6 +450,27 @@ class WebOutbox:
                     'frames': [copy.deepcopy(frame) for frame, _ in self._inflight.values()
                                if conversation_id is None or frame.get('conversation_id') == conversation_id]}
 
+    def _collect_events_locked(self, after: Optional[int], epoch: str, limit: int) -> Dict[str, Any]:
+        oldest = self._events[0][0]['id'] if self._events else self._sequence + 1
+        reset = after is not None and (
+            epoch != self._epoch or after < oldest - 1 or after > self._sequence
+        )
+        events = []
+        cursor = self._sequence if after is None or reset else after
+        if after is not None and not reset:
+            size = 0
+            for event, length in self._events:
+                if event['id'] <= after:
+                    continue
+                events.append(event)
+                size += length
+                if len(events) >= max(1, min(limit, 100)) or size >= 512 * 1024:
+                    break
+            if events:
+                cursor = events[-1]['id']
+        return {'epoch': self._epoch, 'cursor': cursor, 'events': events,
+                'reset': reset, 'more': cursor < self._sequence}
+
     def read_events(self, after: Optional[int] = None, epoch: str = '',
                     limit: int = 100, wait_seconds: float = 0) -> Dict[str, Any]:
         """A finite, repeatable event batch; reading never consumes another tab's events."""
@@ -453,25 +478,31 @@ class WebOutbox:
             if after is not None and epoch == self._epoch and after == self._sequence and wait_seconds > 0:
                 self._changed.wait_for(lambda: self._closed.is_set() or self._sequence != after or self._epoch != epoch,
                                        timeout=min(20.0, max(0.0, wait_seconds)))
-            oldest = self._events[0][0]['id'] if self._events else self._sequence + 1
-            reset = after is not None and (
-                epoch != self._epoch or after < oldest - 1 or after > self._sequence
-            )
-            events = []
-            cursor = self._sequence if after is None or reset else after
-            if after is not None and not reset:
-                size = 0
-                for event, length in self._events:
-                    if event['id'] <= after:
-                        continue
-                    events.append(event)
-                    size += length
-                    if len(events) >= max(1, min(limit, 100)) or size >= 512 * 1024:
-                        break
-                if events:
-                    cursor = events[-1]['id']
-            return {'epoch': self._epoch, 'cursor': cursor, 'events': events,
-                    'reset': reset, 'more': cursor < self._sequence}
+            return self._collect_events_locked(after, epoch, limit)
+
+    async def read_events_async(self, after: Optional[int] = None, epoch: str = '',
+                                limit: int = 100, wait_seconds: float = 0) -> Dict[str, Any]:
+        """Asyncio-native long-poll batch reader that holds zero worker threads while waiting."""
+        wait = min(20.0, max(0.0, float(wait_seconds)))
+        loop = asyncio.get_running_loop()
+        event = asyncio.Event()
+        waiter = (loop, event)
+        should_wait = False
+        with self._lock:
+            if after is not None and epoch == self._epoch and after == self._sequence and wait > 0 and not self._closed.is_set():
+                self._async_waiters.add(waiter)
+                should_wait = True
+            else:
+                return self._collect_events_locked(after, epoch, limit)
+        try:
+            if should_wait:
+                with contextlib.suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(event.wait(), timeout=wait)
+        finally:
+            with self._lock:
+                self._async_waiters.discard(waiter)
+                result = self._collect_events_locked(after, epoch, limit)
+        return result
 
     def close(self) -> None:
         self._closed.set()
@@ -482,12 +513,16 @@ class WebOutbox:
             self._inflight_bytes = 0
             targets = list(self._queues)
             async_targets = list(self._async_subs)
+            async_waiters = list(self._async_waiters)
             self._events.clear()
             self._event_bytes = 0
         for q in targets:
             _offer(q, None)
         for sub_loop, aq in async_targets:
             _offer_async(sub_loop, aq, None)
+        for wait_loop, wait_event in async_waiters:
+            with contextlib.suppress(RuntimeError):
+                wait_loop.call_soon_threadsafe(wait_event.set)
 
     @property
     def closed(self) -> bool:

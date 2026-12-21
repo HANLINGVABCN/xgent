@@ -239,6 +239,49 @@ class WebTerminalWebSocketTests(unittest.IsolatedAsyncioTestCase):
                 closed_msg = json.loads(await asyncio.wait_for(ws.recv(), timeout=3))
                 self.assertEqual(closed_msg["type"], "close")
 
+    async def test_head_requests_and_async_long_poll_events(self):
+        import time
+
+        # 1. HEAD requests succeed with headers and empty body
+        for path in ("/healthz", "/", "/assets/chat.js", "/vendor/marked.umd.js"):
+            conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+            try:
+                conn.request("HEAD", path)
+                resp = conn.getresponse()
+                body = resp.read()
+                self.assertEqual(200, resp.status, path)
+                self.assertEqual(b"", body, path)
+                self.assertGreater(int(resp.getheader("Content-Length") or "0"), 0, path)
+            finally:
+                conn.close()
+
+        # 2. /api/events?wait=15 wakes up immediately on outbox.put without holding threads
+        snap = self.server.outbox.snapshot()
+
+        def _long_poll():
+            c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+            try:
+                c.request(
+                    "GET",
+                    f"/api/events?after={snap['cursor']}&epoch={snap['epoch']}&wait=15",
+                    headers={"Cookie": self.cookie},
+                )
+                r = c.getresponse()
+                return r.status, json.loads(r.read())
+            finally:
+                c.close()
+
+        t0 = time.monotonic()
+        poll_task = asyncio.create_task(asyncio.to_thread(_long_poll))
+        await asyncio.sleep(0.15)
+        self.server.outbox.put({"type": "message", "message_id": 999, "text": "async-wake"})
+        status, data = await asyncio.wait_for(poll_task, timeout=3)
+        elapsed = time.monotonic() - t0
+        self.assertEqual(200, status)
+        self.assertLess(elapsed, 2.5)
+        self.assertEqual(len(data["events"]), 1)
+        self.assertEqual(data["events"][0]["frame"]["text"], "async-wake")
+
 
 if __name__ == "__main__":
     unittest.main()

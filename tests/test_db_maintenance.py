@@ -79,9 +79,10 @@ class EphemeralPruningTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual({'q-old-pend', 'q-new-done'}, queue_ids)
         mut_ids = {r[0] for r in await (await conn.execute('SELECT request_id FROM conversation_mutation_requests')).fetchall()}
         self.assertEqual({'m-new'}, mut_ids)
-        # Verify trigger_tasks created_at index exists.
+        # Verify trigger_tasks created_at index and active message activity index exist.
         indexes = {r[0] for r in await (await conn.execute("SELECT name FROM sqlite_master WHERE type='index'")).fetchall()}
         self.assertIn('idx_trigger_tasks_created', indexes)
+        self.assertIn('idx_global_active_activity', indexes)
 
     async def _db_coro(self):
         return self.db

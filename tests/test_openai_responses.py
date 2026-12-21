@@ -359,6 +359,99 @@ asyncio.run(main())
         self.assertEqual(result['tested_preview'], 'OK')
         self.assertEqual(result['tested_usage']['total_tokens'], 12)
 
+    def test_chat_completions_reasoning_model_params_and_responses_prompt_cache_key(self):
+        result = self.run_probe(self.SECTIONS_PREAMBLE + r'''
+import asyncio, contextlib, json
+import httpx
+from xgent_app.conversations import ConversationScope, bind_conversation
+
+async def main():
+    await ns['UserDataManager'].init()
+    MC = ns['ModelClient']
+    orig_ctx = MC._http_client_context
+
+    # 1. openai_compatible with o3-mini automatically uses max_completion_tokens and omits temperature
+    seen_o3 = []
+    def o3_handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode('utf-8'))
+        seen_o3.append(body)
+        return httpx.Response(200, json={'choices': [{'message': {'content': 'o3 ok'}, 'finish_reason': 'stop'}]})
+
+    # 2. openai_compatible with custom reasoning model rejects max_tokens + temperature -> auto retries!
+    seen_custom = []
+    def custom_handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode('utf-8'))
+        seen_custom.append(body)
+        if 'max_tokens' in body:
+            return httpx.Response(400, json={'error': {'message': "Unsupported parameter: 'max_tokens'. Use 'max_completion_tokens' instead."}})
+        if 'temperature' in body:
+            return httpx.Response(400, json={'error': {'message': "Unsupported value: 'temperature' does not support 0.7"}})
+        return httpx.Response(200, json={'choices': [{'message': {'content': 'custom ok'}, 'finish_reason': 'stop'}]})
+
+    # 3. openai_responses inside ConversationScope sends deterministic prompt_cache_key and auto-strips if rejected
+    seen_cache = []
+    def cache_handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode('utf-8'))
+        seen_cache.append(body)
+        if 'prompt_cache_key' in body:
+            return httpx.Response(400, json={'error': {'message': "Unknown parameter: 'prompt_cache_key'"}})
+        return httpx.Response(200, json={
+            'id': 'resp_ck_1', 'status': 'completed',
+            'output': [{'type': 'message', 'role': 'assistant', 'content': [{'type': 'output_text', 'text': 'ck ok'}]}],
+        })
+
+    @contextlib.asynccontextmanager
+    async def ctx_for(handler):
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            yield client
+
+    try:
+        MC._http_client_context = staticmethod(lambda: ctx_for(o3_handler))
+        r1, e1 = await MC.think_and_reply('P1', 'sk-1', 'https://api.example.com/v1', 'o3-mini', '', [{'role': 'user', 'content': 'hi'}], max_tokens=64, api_format='openai_compatible')
+
+        MC._http_client_context = staticmethod(lambda: ctx_for(custom_handler))
+        r2, e2 = await MC.think_and_reply('P2', 'sk-2', 'https://api.example.com/v1', 'my-reasoner-v1', '', [{'role': 'user', 'content': 'hi'}], max_tokens=128, api_format='openai_compatible')
+
+        MC._http_client_context = staticmethod(lambda: ctx_for(cache_handler))
+        with bind_conversation(ConversationScope('conv-cache-demo', 1)):
+            r3, e3 = await MC.think_and_reply('P3', 'sk-3', 'https://api.example.com/v1', 'gpt-5', '', [{'role': 'user', 'content': 'hi'}], max_tokens=128, api_format='openai_responses')
+            # Second call should remember unsupported prompt_cache_key and succeed in 1 request!
+            r4, e4 = await MC.think_and_reply('P3', 'sk-3', 'https://api.example.com/v1', 'gpt-5', '', [{'role': 'user', 'content': 'hi again'}], max_tokens=128, api_format='openai_responses')
+    finally:
+        MC._http_client_context = orig_ctx
+
+    print(json.dumps({
+        'o3_reply': str(r1 or ''), 'o3_err': e1,
+        'o3_has_mct': seen_o3[0].get('max_completion_tokens') == 64 and 'max_tokens' not in seen_o3[0],
+        'o3_no_temp': 'temperature' not in seen_o3[0],
+        'custom_reply': str(r2 or ''), 'custom_err': e2, 'custom_attempts': len(seen_custom),
+        'custom_final_mct': seen_custom[-1].get('max_completion_tokens') == 128 and 'temperature' not in seen_custom[-1],
+        'cache_reply': str(r3 or ''), 'cache_err': e3,
+        'cache_first_had_key': str(seen_cache[0].get('prompt_cache_key') or '').startswith('xgent-'),
+        'cache_second_stripped': 'prompt_cache_key' not in seen_cache[1],
+        'cache_third_remembered': len(seen_cache) == 3 and 'prompt_cache_key' not in seen_cache[2],
+        'r4_ok': str(r4 or '') == 'ck ok' and e4 is None,
+    }))
+    db = await ns['BotMemoryDB'].get_instance()
+    await db.close()
+
+asyncio.run(main())
+''')
+        self.assertEqual(result['o3_reply'], 'o3 ok')
+        self.assertIsNone(result['o3_err'])
+        self.assertTrue(result['o3_has_mct'])
+        self.assertTrue(result['o3_no_temp'])
+        self.assertEqual(result['custom_reply'], 'custom ok')
+        self.assertIsNone(result['custom_err'])
+        self.assertEqual(result['custom_attempts'], 3)
+        self.assertTrue(result['custom_final_mct'])
+        self.assertEqual(result['cache_reply'], 'ck ok')
+        self.assertIsNone(result['cache_err'])
+        self.assertTrue(result['cache_first_had_key'])
+        self.assertTrue(result['cache_second_stripped'])
+        self.assertTrue(result['cache_third_remembered'])
+        self.assertTrue(result['r4_ok'])
+
 
 if __name__ == '__main__':
     unittest.main()

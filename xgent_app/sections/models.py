@@ -746,6 +746,8 @@ class ModelClient:
     _thinking_unsupported: set = set()
     # 提供商拒绝过 Claude 显式 Prompt Caching (cache_control) 的 (provider_key, model) 组合。
     _prompt_cache_unsupported: set = set()
+    # 提供商拒绝过 Responses API prompt_cache_key 的 (provider_key, model) 组合。
+    _responses_cache_key_unsupported: set = set()
 
     @staticmethod
     def _should_apply_claude_prompt_cache(prov_name: str, model: str) -> bool:
@@ -1111,6 +1113,39 @@ class ModelClient:
         return [], "未在提供商接口端点发现模型列表服务 (HTTP 404)。您可以点击『➕ 手写』直接手动添加模型名称。"
 
     @staticmethod
+    def _apply_openai_chat_params(body: Dict[str, Any], model: str, max_tokens: Optional[int]) -> None:
+        """按模型家族设置 temperature 与 max_tokens / max_completion_tokens。"""
+        if ModelClient._responses_model_disallows_temperature(model):
+            if max_tokens is not None:
+                body["max_completion_tokens"] = max_tokens
+        else:
+            body["temperature"] = 0.7
+            if max_tokens is not None:
+                body["max_tokens"] = max_tokens
+
+    @staticmethod
+    def _retry_adjust_openai_chat_body(body: Dict[str, Any], thinking_params: Dict[str, Any],
+                                       error_text: str, prov_name: str, model: str) -> bool:
+        """针对 Chat Completions 上游 4xx 自动转换 max_tokens/max_completion_tokens、剔除 temperature 或思考参数。"""
+        lowered = str(error_text or "").lower()
+        if "max_tokens" in body and "max_completion_tokens" in lowered:
+            body["max_completion_tokens"] = body.pop("max_tokens")
+            logger.info(f"Provider {prov_name or '?'} / {model} 要求使用 max_completion_tokens，已自动切换重试")
+            return True
+        if "max_completion_tokens" in body and "max_completion_tokens" in lowered:
+            body["max_tokens"] = body.pop("max_completion_tokens")
+            logger.info(f"Provider {prov_name or '?'} / {model} 不支持 max_completion_tokens，已回退为 max_tokens 重试")
+            return True
+        if "temperature" in body and "temperature" in lowered:
+            body.pop("temperature", None)
+            logger.info(f"Provider {prov_name or '?'} / {model} 不支持 temperature 参数，已移除重试")
+            return True
+        if ModelClient._is_thinking_rejection(lowered):
+            if ModelClient._strip_thinking_params(body, thinking_params, prov_name, model):
+                return True
+        return False
+
+    @staticmethod
     async def _complete_openai_compatible_http(api_key: str, base_url: str, model: str,
                                               system_prompt: str, history: list,
                                               max_tokens: Optional[int] = None,
@@ -1122,11 +1157,9 @@ class ModelClient:
         body: Dict[str, Any] = {
             "model": model,
             "messages": ModelClient._build_openai_messages(system_prompt, history),
-            "temperature": 0.7,
             "stream": False,
         }
-        if max_tokens is not None:
-            body["max_tokens"] = max_tokens
+        ModelClient._apply_openai_chat_params(body, model, max_tokens)
         thinking_params = ModelClient._build_thinking_params(
             'openai_compatible', model, base_url, prov_name
         )
@@ -1144,23 +1177,21 @@ class ModelClient:
 
         try:
             async with ModelClient._http_client_context() as client:
-                await ModelClient._before_request(history)
-                resp = await client.post(
-                    url,
-                    json=body,
-                    headers=ModelClient._openai_compatible_headers(api_key),
-                    timeout=ModelClient._build_stream_timeout(),
-                )
-                # 提供商拒绝思考参数时去掉重发一次，避免整轮对话失败。
-                if resp.status_code >= 400 and ModelClient._is_thinking_rejection(resp.text or ''):
-                    if ModelClient._strip_thinking_params(body, thinking_params, prov_name, model):
-                        await ModelClient._before_request(history)
-                        resp = await client.post(
-                            url,
-                            json=body,
-                            headers=ModelClient._openai_compatible_headers(api_key),
-                            timeout=ModelClient._build_stream_timeout(),
-                        )
+                resp = None
+                for attempt in range(4):
+                    await ModelClient._before_request(history)
+                    resp = await client.post(
+                        url,
+                        json=body,
+                        headers=ModelClient._openai_compatible_headers(api_key),
+                        timeout=ModelClient._build_stream_timeout(),
+                    )
+                    if resp.status_code >= 400 and attempt < 3:
+                        if ModelClient._retry_adjust_openai_chat_body(
+                            body, thinking_params, resp.text or '', prov_name, model
+                        ):
+                            continue
+                    break
             if resp.status_code >= 400:
                 return None, ModelClient._record_http_error(
                     label="OpenAI compatible",
@@ -1231,11 +1262,9 @@ class ModelClient:
         body: Dict[str, Any] = {
             "model": model,
             "messages": ModelClient._build_openai_messages(system_prompt, history),
-            "temperature": 0.7,
             "stream": True,
         }
-        if max_tokens is not None:
-            body["max_tokens"] = max_tokens
+        ModelClient._apply_openai_chat_params(body, model, max_tokens)
         thinking_params = ModelClient._build_thinking_params(
             'openai_compatible', model, base_url, prov_name
         )
@@ -1256,8 +1285,8 @@ class ModelClient:
         last_response = None
         try:
             async with ModelClient._http_client_context() as client:
-                # 最多两轮：第一轮带思考参数，被拒时去掉参数重开一次流。
-                for attempt in range(2):
+                # 最多 4 轮：按需依次兼容 max_completion_tokens / temperature / 思考参数拒绝。
+                for attempt in range(4):
                     await ModelClient._before_request(history)
                     async with client.stream(
                         "POST",
@@ -1269,10 +1298,8 @@ class ModelClient:
                         if resp.status_code >= 400:
                             error_body = await resp.aread()
                             error_text = redact_sensitive_text(error_body.decode(errors='replace'))
-                            if (
-                                attempt == 0
-                                and ModelClient._is_thinking_rejection(error_text)
-                                and ModelClient._strip_thinking_params(body, thinking_params, prov_name, model)
+                            if attempt < 3 and ModelClient._retry_adjust_openai_chat_body(
+                                body, thinking_params, error_text, prov_name, model
                             ):
                                 continue
                             yield ModelClient._record_http_error(
@@ -1344,6 +1371,17 @@ class ModelClient:
             yield formatted
 
     @staticmethod
+    def _responses_cache_key(prov_name: str, model: str) -> Optional[str]:
+        if prov_name and ModelClient._thinking_reject_key(prov_name, model) in ModelClient._responses_cache_key_unsupported:
+            return None
+        from xgent_app.conversations import current_scope
+        scope = current_scope(required=False)
+        if scope is None or not scope.conversation_id:
+            return None
+        digest = hashlib.sha256(f"{prov_name}\x00{model}\x00{scope.conversation_id}".encode("utf-8")).hexdigest()[:24]
+        return f"xgent-{digest}"
+
+    @staticmethod
     def _build_openai_responses_body(model: str, system_prompt: str, history: list,
                                      max_tokens: Optional[int], base_url: str, prov_name: str,
                                      *, stream: bool) -> Tuple[Dict[str, Any], Dict[str, Any]]:
@@ -1356,6 +1394,9 @@ class ModelClient:
             body["instructions"] = system_prompt
         if max_tokens is not None:
             body["max_output_tokens"] = max_tokens
+        cache_key = ModelClient._responses_cache_key(prov_name, model)
+        if cache_key:
+            body["prompt_cache_key"] = cache_key
         thinking_params = ModelClient._build_thinking_params(
             'openai_responses', model, base_url, prov_name
         )
@@ -1369,6 +1410,14 @@ class ModelClient:
     def _retry_adjust_openai_responses_body(body: Dict[str, Any], thinking_params: Dict[str, Any],
                                             error_text: str, prov_name: str, model: str) -> bool:
         lowered = str(error_text or '').lower()
+        if 'prompt_cache_key' in body and 'prompt_cache_key' in lowered:
+            body.pop('prompt_cache_key', None)
+            if prov_name:
+                ModelClient._responses_cache_key_unsupported.add(
+                    ModelClient._thinking_reject_key(prov_name, model)
+                )
+            logger.info(f"Provider {prov_name or '?'} / {model} 不支持 prompt_cache_key，已移除重试并记住该组合")
+            return True
         reasoning = body.get('reasoning')
         if isinstance(reasoning, dict) and 'summary' in reasoning and 'summary' in lowered:
             updated = {k: v for k, v in reasoning.items() if k != 'summary'}
@@ -1486,7 +1535,7 @@ class ModelClient:
         try:
             async with ModelClient._http_client_context() as client:
                 resp = None
-                for attempt in range(3):
+                for attempt in range(4):
                     await ModelClient._before_request(history)
                     resp = await client.post(
                         url,
@@ -1494,7 +1543,7 @@ class ModelClient:
                         headers=ModelClient._openai_compatible_headers(api_key),
                         timeout=ModelClient._build_stream_timeout(),
                     )
-                    if resp.status_code >= 400 and attempt < 2:
+                    if resp.status_code >= 400 and attempt < 3:
                         if ModelClient._retry_adjust_openai_responses_body(
                             body, thinking_params, resp.text or '', prov_name, model
                         ):
@@ -1592,7 +1641,7 @@ class ModelClient:
         last_response = None
         try:
             async with ModelClient._http_client_context() as client:
-                for attempt in range(3):
+                for attempt in range(4):
                     await ModelClient._before_request(history)
                     async with client.stream(
                         "POST",
@@ -1604,7 +1653,7 @@ class ModelClient:
                         if resp.status_code >= 400:
                             error_body = await resp.aread()
                             error_text = redact_sensitive_text(error_body.decode(errors='replace'))
-                            if attempt < 2 and ModelClient._retry_adjust_openai_responses_body(
+                            if attempt < 3 and ModelClient._retry_adjust_openai_responses_body(
                                 body, thinking_params, error_text, prov_name, model
                             ):
                                 continue
@@ -2216,11 +2265,9 @@ class ModelClient:
             request_kwargs = {
                 "model": model,
                 "messages": messages,
-                "temperature": 0.7,
                 "stream": True,
             }
-            if max_tokens is not None:
-                request_kwargs["max_tokens"] = max_tokens
+            ModelClient._apply_openai_chat_params(request_kwargs, model, max_tokens)
             thinking_params = ModelClient._build_thinking_params(
                 api_format, model, base_url, prov_name
             )
@@ -2238,39 +2285,33 @@ class ModelClient:
                 "request": request_kwargs,
                 "stream_options": {"include_usage": True},
             })
-            try:
-                await ModelClient._before_request(history)
-                stream = await ModelClient._chat_completions_api(client).create(
-                    **request_kwargs,
-                    stream_options={"include_usage": True}
-                )
-            except Exception as e:
-                err_text = str(e).lower()
-                # 思考参数被拒：去掉后重试一次；若中转同时不支持 stream_options，再兜底去掉 stream_options。
-                if ModelClient._is_thinking_rejection(err_text) and ModelClient._strip_thinking_params(
-                    request_kwargs, thinking_params, prov_name, model
-                ):
-                    if max_tokens is None:
-                        request_kwargs.pop("max_tokens", None)
+            include_stream_usage = True
+            stream = None
+            for attempt in range(5):
+                try:
                     await ModelClient._before_request(history)
-                    try:
-                        stream = await ModelClient._chat_completions_api(client).create(
-                            **request_kwargs,
-                            stream_options={"include_usage": True}
-                        )
-                    except Exception as retry_err:
-                        retry_text = str(retry_err).lower()
-                        if "stream_options" not in retry_text and "include_usage" not in retry_text:
-                            raise
+                    extra_opts = {"stream_options": {"include_usage": True}} if include_stream_usage else {}
+                    stream = await ModelClient._chat_completions_api(client).create(
+                        **request_kwargs,
+                        **extra_opts,
+                    )
+                    break
+                except Exception as e:
+                    err_text = str(e).lower()
+                    if attempt >= 4:
+                        raise
+                    if ModelClient._retry_adjust_openai_chat_body(
+                        request_kwargs, thinking_params, err_text, prov_name, model
+                    ):
+                        if max_tokens is None:
+                            request_kwargs.pop("max_tokens", None)
+                            request_kwargs.pop("max_completion_tokens", None)
+                        continue
+                    if include_stream_usage and ("stream_options" in err_text or "include_usage" in err_text):
                         logger.info(f"Provider {prov_name} does not support stream usage metadata; retrying without it")
-                        await ModelClient._before_request(history)
-                        stream = await ModelClient._chat_completions_api(client).create(**request_kwargs)
-                elif "stream_options" not in err_text and "include_usage" not in err_text:
+                        include_stream_usage = False
+                        continue
                     raise
-                else:
-                    logger.info(f"Provider {prov_name} does not support stream usage metadata; retrying without it")
-                    await ModelClient._before_request(history)
-                    stream = await ModelClient._chat_completions_api(client).create(**request_kwargs)
             
             # 用 async with 持有 stream：async for 中途抛错或生成器被提前关闭时，
             # 底层响应也能确定性释放，不依赖 GC。
@@ -2615,10 +2656,8 @@ class ModelClient:
             request_kwargs = {
                 "model": model,
                 "messages": messages,
-                "temperature": 0.7,
             }
-            if max_tokens is not None:
-                request_kwargs["max_tokens"] = max_tokens
+            ModelClient._apply_openai_chat_params(request_kwargs, model, max_tokens)
             thinking_params = ModelClient._build_thinking_params(
                 api_format, model, base_url, prov_name
             )
@@ -2634,26 +2673,23 @@ class ModelClient:
             })
             # 必须显式设超时：连接静默中断（TCP 半开、代理丢包）时 SDK 默认会
             # 一直挂着，非流式又没有增量输出，界面会永远停在“非流式输出中...”。
-            try:
-                await ModelClient._before_request(history)
-                completion = await ModelClient._chat_completions_api(client).create(
-                    **request_kwargs,
-                    timeout=ModelClient._build_stream_timeout(),
-                )
-            except Exception as e:
-                # 思考参数被拒：去掉后重试一次，避免整轮对话失败。
-                if not (
-                    ModelClient._is_thinking_rejection(str(e))
-                    and ModelClient._strip_thinking_params(request_kwargs, thinking_params, prov_name, model)
-                ):
-                    raise
-                if max_tokens is None:
-                    request_kwargs.pop("max_tokens", None)
-                await ModelClient._before_request(history)
-                completion = await ModelClient._chat_completions_api(client).create(
-                    **request_kwargs,
-                    timeout=ModelClient._build_stream_timeout(),
-                )
+            completion = None
+            for attempt in range(4):
+                try:
+                    await ModelClient._before_request(history)
+                    completion = await ModelClient._chat_completions_api(client).create(
+                        **request_kwargs,
+                        timeout=ModelClient._build_stream_timeout(),
+                    )
+                    break
+                except Exception as e:
+                    if attempt >= 3 or not ModelClient._retry_adjust_openai_chat_body(
+                        request_kwargs, thinking_params, str(e), prov_name, model
+                    ):
+                        raise
+                    if max_tokens is None:
+                        request_kwargs.pop("max_tokens", None)
+                        request_kwargs.pop("max_completion_tokens", None)
             if not completion or not completion.choices:
                 ModelClient._raise_conversation_request_error(history, "模型未返回有效内容。")
                 return None, "对方暂时没反应，用户稍后再试试？"

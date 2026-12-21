@@ -657,8 +657,11 @@ async def _web_external_record_watcher() -> None:
     """
     db = await BotMemoryDB.get_instance()
     cursor_id = await db.seed_relay_cursor()
+    idle_since = time.monotonic()
     while True:
-        await asyncio.sleep(0.3)
+        idle_elapsed = time.monotonic() - idle_since
+        poll_interval = 0.15 if idle_elapsed < 3.0 else (0.35 if idle_elapsed < 15.0 else 1.0)
+        await asyncio.sleep(poll_interval)
         if not _cli_relay_enabled():
             # 关掉同步时游标要跟着走，否则重新打开的瞬间会把积压的操作
             # 一次性全放出来（对着 Telegram 刷屏）。同样按时间划界——只丢
@@ -673,6 +676,7 @@ async def _web_external_record_watcher() -> None:
             continue
         if not ops:
             continue
+        idle_since = time.monotonic()
         for item in ops:
             cursor_id = max(cursor_id, int(item.get('id') or 0))
             payload = item.get('payload')
