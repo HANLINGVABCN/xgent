@@ -305,6 +305,93 @@ asyncio.run(run())
         self.assertFalse(result['mcp_secret_leaked'])
         self.assertTrue(result['bad_args'])
 
+    def test_web_fetch_and_save_sync_model_fetch_status_for_telegram(self):
+        result = self.run_probe(self.SECTIONS_PREAMBLE + r'''
+import asyncio
+from unittest.mock import AsyncMock
+from xgent_app.workbench import Workbench
+
+async def run():
+    await ns['UserDataManager'].init()
+    w = Workbench(ns)
+    db = await w.db()
+
+    # 1. Create a brand new provider in Web after fetching candidate models
+    await w.save_provider({
+        'create': True,
+        'name': 'WebProv',
+        'base_url': 'https://api.example.com/v1',
+        'api_format': 'openai_compatible',
+        'api_key': 'sk-web-123',
+        'models': ['m-alpha', 'm-manual'],
+        'fetched_models': ['m-alpha', 'm-beta'],
+    })
+    fn1 = ns['make_model_status_fn']('WebProv')
+    s_new_alpha = fn1('m-alpha') if fn1 else None
+    s_new_manual = fn1('m-manual') if fn1 else None
+
+    # 2. Live connectivity test passing on m-manual upgrades it from red to green
+    orig_think = ns['ModelClient'].think_and_reply
+    ns['ModelClient'].think_and_reply = AsyncMock(return_value=('OK', None))
+    try:
+        await w.test_provider_model({'name': 'WebProv', 'model': 'm-manual'})
+    finally:
+        ns['ModelClient'].think_and_reply = orig_think
+    fn2 = ns['make_model_status_fn']('WebProv')
+    s_after_test = fn2('m-manual') if fn2 else None
+
+    # 3. Web fetch_models on existing provider refreshes model_fetch_status directly
+    orig_fetch = ns['ModelClient'].fetch_knowledge_detailed
+    ns['ModelClient'].fetch_knowledge_detailed = AsyncMock(return_value=(['m-gamma', 'm-alpha'], None))
+    try:
+        await w.fetch_models({
+            'name': 'WebProv',
+            'connection': {'name': 'WebProv', 'base_url': 'https://api.example.com/v1', 'api_format': 'openai_compatible'},
+        })
+    finally:
+        ns['ModelClient'].fetch_knowledge_detailed = orig_fetch
+    fn3 = ns['make_model_status_fn']('WebProv')
+    s_after_fetch_gamma = fn3('m-gamma') if fn3 else None
+    s_after_fetch_beta = fn3('m-beta') if fn3 else None
+
+    # 4. Rename migrates model_fetch_status cleanly; delete removes it
+    await w.save_provider({
+        'original_name': 'WebProv',
+        'name': 'WebProv2',
+        'base_url': 'https://api.example.com/v1',
+        'api_format': 'openai_compatible',
+        'models': ['m-gamma'],
+    })
+    fn4_old = ns['make_model_status_fn']('WebProv')
+    fn4_new = ns['make_model_status_fn']('WebProv2')
+    s_renamed = fn4_new('m-gamma') if fn4_new else None
+
+    await w.delete_provider({'name': 'WebProv2', 'confirm': True})
+    fn5 = ns['make_model_status_fn']('WebProv2')
+
+    await db.close()
+    print(json.dumps({
+        'new_alpha': s_new_alpha,
+        'new_manual': s_new_manual,
+        'after_test': s_after_test,
+        'after_fetch_gamma': s_after_fetch_gamma,
+        'after_fetch_beta': s_after_fetch_beta,
+        'old_cleared_on_rename': fn4_old is None,
+        'renamed_green': s_renamed,
+        'cleared_on_delete': fn5 is None,
+    }, ensure_ascii=False))
+
+asyncio.run(run())
+''')
+        self.assertEqual(result['new_alpha'], '🟢')
+        self.assertEqual(result['new_manual'], '🔴')
+        self.assertEqual(result['after_test'], '🟢')
+        self.assertEqual(result['after_fetch_gamma'], '🟢')
+        self.assertEqual(result['after_fetch_beta'], '🔴')
+        self.assertTrue(result['old_cleared_on_rename'])
+        self.assertEqual(result['renamed_green'], '🟢')
+        self.assertTrue(result['cleared_on_delete'])
+
 
 if __name__ == '__main__':
     unittest.main()

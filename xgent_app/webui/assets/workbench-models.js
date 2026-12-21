@@ -150,6 +150,7 @@ export function createViews(context) {
     form.elements.api_key.autocomplete='new-password';
     const candidates=el('div',{class:'wb-model-candidates'});
     const formTestOut=el('div',{class:'v3-provider-test-result','aria-live':'polite'});
+    let lastFetchedModels=null,lastFetchedSig='';
     const buildConnection=()=>{
       const values=formData(form);
       const connection={name:values.name.trim()||provider?.name||'新提供商',base_url:values.base_url,api_format:values.api_format,clear_key:!!values.clear_key};
@@ -162,6 +163,10 @@ export function createViews(context) {
       try{
         const {connection}=buildConnection();
         const d=await wb('providers/fetch',{data:{name:provider?.name,connection}});
+        if(Array.isArray(d.models)&&d.models.length){
+          lastFetchedModels=[...d.models];
+          lastFetchedSig=`${connection.base_url.trim()}|${connection.api_format}`;
+        }
         const choices=el('div',{class:'wb-candidate-list'});const selected=new Set(form.elements.models.value.split('\n').map(s=>s.trim()).filter(Boolean));
         const candidateSet=new Set(d.models);
         d.models.forEach(model=>choices.append(check(model,model,selected.has(model))));
@@ -208,6 +213,7 @@ export function createViews(context) {
     dirtyForm(form);if(isClone)state.dirty=true;form.onsubmit=e=>{e.preventDefault();submit(form,async d=>{
       const data={...d,create:!provider,original_name:provider?.name,models:d.models.split('\n').map(v=>v.trim()).filter(Boolean)};
       if(!d.api_key)delete data.api_key;
+      if(lastFetchedModels&&lastFetchedSig===`${(d.base_url||'').trim()}|${d.api_format}`)data.fetched_models=lastFetchedModels;
       await wb('providers/save',{data});form.elements.api_key.value='';state.dirty=false;closeDialog();await refreshBootstrap();await render();
     });};dialog(provider?'编辑提供商':isClone?`复制提供商 · ${template.name}`:'添加提供商',form);
   }

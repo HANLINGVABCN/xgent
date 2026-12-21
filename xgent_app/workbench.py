@@ -841,6 +841,17 @@ class Workbench:
             for field in ('provider', 'model'):
                 value = await db.get_config_fresh(meta[field + '_config_key'])
                 self.ns['UserDataManager'].set(meta[field + '_state_key'], value)
+        status_raw = await db.get_config_fresh('model_fetch_status', {})
+        self.ns['UserDataManager'].set(
+            'model_fetch_status',
+            status_raw if isinstance(status_raw, dict) else {},
+        )
+
+    async def _update_model_fetch_status(self, db, updater):
+        raw = await db.get_config_fresh('model_fetch_status', {})
+        status_map = dict(raw) if isinstance(raw, dict) else {}
+        if updater(status_map):
+            await self.ns['UserDataManager'].save_config('model_fetch_status', status_map)
 
     def validate_provider(self, data, old=None):
         name = str(data.get('name') or '').strip()
@@ -864,10 +875,16 @@ class Workbench:
         async with self._mutation_lock:
             db = await self.db(); db._providers_cache = None; providers = await db.get_providers()
             old_name = str(data.get('original_name') or data.get('name') or '')
-            name, base, key, models, fmt = self.validate_provider(data, providers.get(old_name))
+            old_provider = providers.get(old_name)
+            name, base, key, models, fmt = self.validate_provider(data, old_provider)
             self.ns['register_runtime_secret'](key)
             if data.get('create') and name in providers: raise WorkbenchError('提供商已存在，请编辑现有配置')
             if old_name != name and name in providers: raise WorkbenchError('提供商名称已存在')
+            fetched_models = None
+            if isinstance(data.get('fetched_models'), list):
+                cleaned = [m.strip() for m in data['fetched_models'] if isinstance(m, str) and 0 < len(m.strip()) < 512]
+                if cleaned:
+                    fetched_models = list(dict.fromkeys(cleaned))
             async with db._transaction() as conn:
                 if old_name != name and old_name in providers:
                     await conn.execute('DELETE FROM providers WHERE name=?',(old_name,))
@@ -877,6 +894,25 @@ class Workbench:
                 await conn.execute('INSERT OR REPLACE INTO providers(name,base_url,api_key,models,api_format) VALUES(?,?,?,?,?)',
                                    (name,base,key,json.dumps(models),fmt))
             db._providers_cache = None
+            endpoint_changed = bool(
+                old_provider is not None and (
+                    old_provider.get('base_url') != base or old_provider.get('api_format') != fmt
+                )
+            )
+            def _sync_fetch_status(status_map):
+                changed = False
+                if old_name and old_name != name and old_name in status_map:
+                    moved = status_map.pop(old_name)
+                    status_map[name] = moved
+                    changed = True
+                if fetched_models:
+                    status_map[name] = {'models': fetched_models, 'ts': int(time.time())}
+                    changed = True
+                elif endpoint_changed and name in status_map:
+                    status_map.pop(name, None)
+                    changed = True
+                return changed
+            await self._update_model_fetch_status(db, _sync_fetch_status)
             await self.refresh_providers([old_name,name])
             for target in ('chat', 'media'):
                 if self.ns['get_model_target_provider_name'](target) == name and self.ns['get_model_target_name'](target) not in models:
@@ -893,6 +929,7 @@ class Workbench:
             if name not in await db.get_providers(): raise WorkbenchError('提供商不存在', 404)
             targets = [t for t in ('chat','media') if self.ns['get_model_target_provider_name'](t) == name]
             await db.delete_provider(name)
+            await self._update_model_fetch_status(db, lambda m: m.pop(name, None) is not None)
             for target in targets:
                 await self.ns['save_model_target_selection'](target, None, None)
                 if target == 'chat': await self.ns['sync_chat_session_model'](None)
@@ -900,14 +937,30 @@ class Workbench:
         return {'ok': True}
 
     async def fetch_models(self,data):
-        db=await self.db(); providers=await db.get_providers(); name=str(data.get('name') or ''); provider=providers.get(name)
-        if isinstance(data.get('connection'), dict):
-            name,base,key,_,fmt=self.validate_provider(data['connection'],provider)
+        db=await self.db(); providers=await db.get_providers(); saved_name=str(data.get('name') or ''); saved_provider=providers.get(saved_name)
+        name, provider = saved_name, saved_provider
+        has_override = isinstance(data.get('connection'), dict)
+        if has_override:
+            name,base,key,_,fmt=self.validate_provider(data['connection'],saved_provider)
             self.ns['register_runtime_secret'](key)
             provider={'api_key':key,'base_url':base,'api_format':fmt}
         if provider is None: raise WorkbenchError('提供商不存在',404)
         models,error=await self.ns['ModelClient'].fetch_knowledge_detailed(name,provider['api_key'],provider['base_url'],provider.get('api_format','openai'))
         if error: raise WorkbenchError(self.ns['redact_sensitive_text'](error),502)
+        if models and saved_provider is not None:
+            same_endpoint = (
+                not has_override
+                or (
+                    saved_provider.get('base_url') == provider.get('base_url')
+                    and saved_provider.get('api_format', 'openai') == provider.get('api_format', 'openai')
+                )
+            )
+            if same_endpoint:
+                cleaned = list(dict.fromkeys(models))
+                await self._update_model_fetch_status(
+                    db,
+                    lambda m: (m.__setitem__(saved_name, {'models': cleaned, 'ts': int(time.time())}) or True),
+                )
         return {'models':models}
 
     async def test_provider_model(self, data):
@@ -974,6 +1027,26 @@ class Workbench:
                 if raw_usage.get(field) is not None:
                     usage[field] = int(raw_usage[field])
         preview = ' '.join(str(reply or '').split())[:120]
+        if saved_provider is not None:
+            same_endpoint = (
+                not is_transient_conn
+                or (
+                    saved_provider.get('base_url') == provider.get('base_url')
+                    and saved_provider.get('api_format', 'openai') == provider.get('api_format', 'openai')
+                )
+            )
+            if same_endpoint:
+                def _mark_verified(status_map):
+                    rec = status_map.get(saved_name)
+                    if not isinstance(rec, dict):
+                        return False
+                    known = list(rec.get('models') or [])
+                    if model in known:
+                        return False
+                    known.append(model)
+                    status_map[saved_name] = {'models': known, 'ts': int(time.time())}
+                    return True
+                await self._update_model_fetch_status(db, _mark_verified)
         return {
             'ok': True,
             'provider': name,
