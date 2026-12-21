@@ -13,7 +13,23 @@ export async function usageView(read,{filter,render,heading,card,actions,priceSe
   const range=filter('range')||'7',model=filter('model')||'';
   const data=await read('usage'+query({range,start_date:filter('start_date'),end_date:filter('end_date'),model}));
   const zone=data.timezone||'Asia/Shanghai',a=data.summary;
-  const page=el('div',{class:'wb-usage-page'},heading('用量与成本','对照 Token 报表查看调用、缓存、思考与费用；清空聊天不会清空用量。',[button('刷新',()=>{state.dirty=false;render();}),button('配置价格与合并规则',priceSettings)]));
+  const exportFeedback=el('div',{'aria-live':'polite'});
+  const exportCsvBtn=button('导出 CSV',async()=>{
+    exportCsvBtn.disabled=true;const prev=exportCsvBtn.textContent;exportCsvBtn.textContent='导出中…';exportFeedback.replaceChildren();
+    try{
+      const url='/api/workbench/usage/export'+query({range,start_date:filter('start_date'),end_date:filter('end_date'),model});
+      const res=await fetch(url,{credentials:'same-origin',cache:'no-store'});
+      if(res.status===401){window.dispatchEvent(new Event('xgent-auth-expired'));return;}
+      if(!res.ok){const err=await res.json().catch(()=>({}));throw new Error(err.error||`导出失败 (${res.status})`);}
+      const blob=await res.blob();
+      const match=/filename\*=UTF-8''([^;]+)/i.exec(res.headers.get('Content-Disposition')||'');
+      const dlUrl=URL.createObjectURL(blob),a=el('a',{href:dlUrl,download:match?decodeURIComponent(match[1]):'xgent-usage.csv'});
+      document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(dlUrl),60000);
+      exportFeedback.replaceChildren(message('用量报表 CSV 已开始下载。','success'));
+    }catch(e){exportFeedback.replaceChildren(message(e.message||'导出失败'));}
+    finally{exportCsvBtn.disabled=false;exportCsvBtn.textContent=prev;}
+  });
+  const page=el('div',{class:'wb-usage-page'},heading('用量与成本','对照 Token 报表查看调用、缓存、思考与费用；清空聊天不会清空用量。',[button('刷新',()=>{state.dirty=false;render();}),exportCsvBtn,button('配置价格与合并规则',priceSettings)]),exportFeedback);
   const controls=el('section',{class:'wb-usage-controls','aria-label':'统计筛选'}),presets=el('div',{class:'wb-range-options',role:'group','aria-label':'时间范围'});
   const dateForm=el('form',{class:'wb-usage-dates'},field('开始日期','start_date',localDate(data.start,zone),'date'),field('结束日期','end_date',localDate(data.end,zone),'date'));
   const apply=el('button',{class:'wb-btn primary',type:'submit'},'应用日期');

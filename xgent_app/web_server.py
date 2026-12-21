@@ -809,14 +809,17 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             # after this watermark is replayable even when DB/HTTP reads are slow.
             live = self.server.outbox.snapshot() if method == 'GET' and resource == 'history' else None
             if self.config.workbench is not None:
-                result = self._run_coro(self.config.workbench(method, resource, data), timeout=120 if resource in {'conversations/export', 'mcp/test', 'mcp/refresh'} else 45)
+                result = self._run_coro(self.config.workbench(method, resource, data), timeout=120 if resource in {'conversations/export', 'usage/export', 'mcp/test', 'mcp/refresh'} else 45)
                 from .visual_pages import VisualSourceDownload
                 if isinstance(result,VisualSourceDownload):
                     self._serve_media_file(str(result.path),result.filename,result.mime_type)
                     return
                 from .conversation_export import ConversationDownload
                 if isinstance(result, ConversationDownload):
-                    self._serve_media_file(str(result.path), result.filename, 'application/zip')
+                    if result.content is not None:
+                        self._send_bytes_download(result.content, result.filename, result.mime_type)
+                    else:
+                        self._serve_media_file(str(result.path), result.filename, result.mime_type)
                     return
                 from .data_operations import BackupDownload
                 if isinstance(result, BackupDownload):
@@ -1268,6 +1271,17 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             self._send_json({'error': str(exc), 'code': getattr(exc, 'code', 'conflict')}, status=409)
             return
         self._send_json(result)
+
+    def _send_bytes_download(self, content: bytes, filename: str, mime_type: str):
+        self.send_response(200)
+        self.send_header('Content-Type', mime_type)
+        self.send_header('Content-Length', str(len(content)))
+        self.send_header('Content-Disposition', "attachment; filename*=UTF-8''" + urllib.parse.quote(filename, safe=''))
+        self.send_header('Cache-Control', 'private, no-store')
+        self.send_header('X-Content-Type-Options', 'nosniff')
+        self.send_header('Content-Security-Policy', "default-src 'none'; sandbox")
+        self.end_headers()
+        self.wfile.write(content)
 
     def _send_version_download(self, result):
         # Serve the bytes already checksum-verified under the version lock, not

@@ -28,6 +28,7 @@ let authenticated = false, authEpoch = 0, request = null, mutation = null;
 let listSignature = '', menuTarget = null, menuTrigger = null;
 let groupView = 'ungrouped';
 let moveSubmenu = null, moveTrigger = null, moveHideTimer = null;
+let exportSubmenu = null, exportTrigger = null, exportHideTimer = null;
 const exporting = new Set();
 const expansionKey = 'xgent-conversation-children';
 const expandedChildren = new Set();
@@ -545,7 +546,17 @@ function closeMenu(restore = true) {
   if (trigger) trigger.setAttribute('aria-expanded', 'false');
   menu.hidden = true; menuTarget = null; menuTrigger = null;
   clearTimeout(moveHideTimer);moveSubmenu=null;moveTrigger=null;
+  clearTimeout(exportHideTimer);exportSubmenu=null;exportTrigger=null;
   if (restore && trigger?.isConnected) trigger.focus({preventScroll: true});
+}
+function positionSubmenu(submenu, trigger, desktopWidth = '180px') {
+  if(!submenu||submenu.hidden||!trigger?.isConnected)return;
+  const anchor=trigger.getBoundingClientRect();
+  submenu.style.position=mobile.matches?'static':'fixed';submenu.style.width=mobile.matches?'100%':desktopWidth;
+  if(mobile.matches)return;
+  const bounds=submenu.getBoundingClientRect(),right=anchor.right+5;
+  submenu.style.left=Math.max(8,Math.min(innerWidth-bounds.width-8,right+bounds.width<=innerWidth-8?right:anchor.left-bounds.width-5))+'px';
+  submenu.style.top=Math.max(8,Math.min(innerHeight-bounds.height-8,anchor.top))+'px';
 }
 function positionMenu() {
   if(menu.hidden)return;
@@ -553,42 +564,45 @@ function positionMenu() {
   const anchor = menuTrigger.getBoundingClientRect(), bounds = menu.getBoundingClientRect();
   menu.style.left = Math.max(8, Math.min(innerWidth - bounds.width - 8, anchor.right - bounds.width)) + 'px';
   menu.style.top = Math.max(8, Math.min(innerHeight - bounds.height - 8, anchor.bottom + 5)) + 'px';
-  positionMoveMenu();
-}
-function positionMoveMenu(){
-  if(!moveSubmenu||moveSubmenu.hidden||!moveTrigger?.isConnected)return;
-  const anchor=moveTrigger.getBoundingClientRect();
-  moveSubmenu.style.position=mobile.matches?'static':'fixed';moveSubmenu.style.width=mobile.matches?'100%':'180px';
-  if(mobile.matches)return;
-  const bounds=moveSubmenu.getBoundingClientRect(),right=anchor.right+5;
-  moveSubmenu.style.left=Math.max(8,Math.min(innerWidth-bounds.width-8,right+bounds.width<=innerWidth-8?right:anchor.left-bounds.width-5))+'px';
-  moveSubmenu.style.top=Math.max(8,Math.min(innerHeight-bounds.height-8,anchor.top))+'px';
+  positionSubmenu(moveSubmenu, moveTrigger, '180px');
+  positionSubmenu(exportSubmenu, exportTrigger, '196px');
 }
 function showMoveMenu(focus=false){
-  if(!moveSubmenu||moveTrigger?.disabled)return;clearTimeout(moveHideTimer);moveSubmenu.hidden=false;moveTrigger.setAttribute('aria-expanded','true');positionMenu();
+  if(!moveSubmenu||moveTrigger?.disabled)return;hideExportMenu(false);clearTimeout(moveHideTimer);moveSubmenu.hidden=false;moveTrigger.setAttribute('aria-expanded','true');positionMenu();
   if(focus)(moveSubmenu.querySelector('button:not(:disabled)')||moveSubmenu).focus();
 }
 function hideMoveMenu(focus=false){
   clearTimeout(moveHideTimer);if(moveSubmenu)moveSubmenu.hidden=true;if(moveTrigger)moveTrigger.setAttribute('aria-expanded','false');
   if(focus)moveTrigger?.focus();positionMenu();
 }
-async function exportConversation(item){
+function showExportMenu(focus=false){
+  if(!exportSubmenu||exportTrigger?.disabled)return;hideMoveMenu(false);clearTimeout(exportHideTimer);exportSubmenu.hidden=false;exportTrigger.setAttribute('aria-expanded','true');positionMenu();
+  if(focus)(exportSubmenu.querySelector('button:not(:disabled)')||exportSubmenu).focus();
+}
+function hideExportMenu(focus=false){
+  clearTimeout(exportHideTimer);if(exportSubmenu)exportSubmenu.hidden=true;if(exportTrigger)exportTrigger.setAttribute('aria-expanded','false');
+  if(focus)exportTrigger?.focus();positionMenu();
+}
+async function exportConversation(item, format = 'zip'){
   if(exporting.has(item.id))return;
   closeMenu(false);exporting.add(item.id);
+  const isMd = format === 'markdown';
   const controller=new AbortController(),epoch=authEpoch;controllers.add(controller);
   const timeout=setTimeout(()=>controller.abort(),120000);
-  notify('正在导出「'+title(item)+'」…');
+  notify((isMd ? '正在导出 Markdown：「' : '正在导出完整记忆包：「')+title(item)+'」…');
   try{
     const response=await fetch('/api/workbench/conversations/export',{method:'POST',credentials:'same-origin',signal:controller.signal,
-      headers:{'Content-Type':'application/json'},body:JSON.stringify({id:item.id})});
+      headers:{'Content-Type':'application/json'},body:JSON.stringify({id:item.id, format})});
     if(response.status===401){window.dispatchEvent(new Event('xgent-auth-expired'));return;}
     if(!response.ok){const error=await response.json().catch(()=>({}));throw new Error(error.error||'导出失败');}
-    if(!(response.headers.get('Content-Type')||'').includes('application/zip'))throw new Error('导出未返回ZIP文件，请检查登录后重试');
+    const contentType = response.headers.get('Content-Type') || '';
+    if(isMd ? !contentType.includes('text/markdown') : !contentType.includes('application/zip'))throw new Error(isMd ? '导出未返回 Markdown 文件，请检查登录后重试' : '导出未返回ZIP文件，请检查登录后重试');
     const blob=await response.blob();if(epoch!==authEpoch||!authenticated)return;
     const match=/filename\*=UTF-8''([^;]+)/i.exec(response.headers.get('Content-Disposition')||'');
-    const url=URL.createObjectURL(blob),link=node('a',{href:url,download:match?decodeURIComponent(match[1]):'系统记忆.zip'});
+    const fallbackName = isMd ? (title(item)+'.md') : '系统记忆.zip';
+    const url=URL.createObjectURL(blob),link=node('a',{href:url,download:match?decodeURIComponent(match[1]):fallbackName});
     document.body.append(link);link.click();link.remove();setTimeout(()=>URL.revokeObjectURL(url),60000);
-    notify('「'+title(item)+'」的完整记忆已下载');
+    notify(isMd ? ('「'+title(item)+'」已导出为 Markdown') : ('「'+title(item)+'」的完整记忆包已下载'));
   }catch(error){if(epoch===authEpoch)notify(error.name==='AbortError'?'导出超时，请重试':error.message,{error:true});}
   finally{clearTimeout(timeout);controllers.delete(controller);exporting.delete(item.id);}
 }
@@ -605,7 +619,16 @@ function openMenu(id, trigger) {
   const other = isArchived(item)
     ? button([icon('restore'), node('span', {}, '恢复对话')], () => restoreConversation(id), {role: 'menuitem'})
     : button([icon('archive'), node('span', {}, '归档对话')], () => archiveConversation(id), {role: 'menuitem'});
-  const download=button([icon('export'),node('span',{},'导出')],()=>exportConversation(item),{role:'menuitem'});download.disabled=exporting.has(id);
+  const exportWrapper=node('div',{class:'conv-move-menu'});
+  exportTrigger=button([icon('export'),node('span',{},'导出'),node('span',{class:'conv-menu-caret','aria-hidden':'true'},'›')],()=>exportSubmenu.hidden?showExportMenu():hideExportMenu(),{role:'menuitem','aria-haspopup':'menu','aria-expanded':'false'});
+  exportTrigger.disabled=exporting.has(id);
+  exportSubmenu=node('div',{class:'conv-group-submenu',role:'menu','aria-label':'选择导出格式',tabindex:'-1',hidden:''},
+    button('📝 导出为 Markdown (.md)',()=>exportConversation(item,'markdown'),{role:'menuitem',title:'导出为便于阅读和分享的 Markdown 文档（含代码、工具与 Token 统计）'}),
+    button('📦 导出为完整记忆包 (.zip)',()=>exportConversation(item,'zip'),{role:'menuitem',title:'导出系统完整记忆压缩包，包含全部归档文本与附件清单'})
+  );
+  exportWrapper.append(exportTrigger,exportSubmenu);
+  exportWrapper.addEventListener('pointerenter',event=>{if(event.pointerType!=='touch'&&!exportTrigger.disabled)showExportMenu();});
+  exportWrapper.addEventListener('pointerleave',event=>{if(event.pointerType!=='touch')exportHideTimer=setTimeout(()=>hideExportMenu(),150);});
   const newChild=button([icon('branch'),node('span',{},'新建子对话')],()=>createChildConversation(id),{role:'menuitem'});
   const remove=button('🗑 删除对话',()=>confirmConversationAction('delete',id),{role:'menuitem',class:'danger'});
   const botCurrent=state.telegram_conversation_id===id;
@@ -633,7 +656,7 @@ function openMenu(id, trigger) {
   moveSubmenu.append(...moveButtons);moveWrapper.append(moveTrigger,moveSubmenu);
   moveWrapper.addEventListener('pointerenter',event=>{if(event.pointerType!=='touch'&&!moveTrigger.disabled)showMoveMenu();});
   moveWrapper.addEventListener('pointerleave',event=>{if(event.pointerType!=='touch')moveHideTimer=setTimeout(()=>hideMoveMenu(),150);});
-  menu.replaceChildren(rename, newChild, other, download, pin, moveWrapper, setBot, remove); menu.hidden = false; positionMenu();
+  menu.replaceChildren(rename, newChild, other, exportWrapper, pin, moveWrapper, setBot, remove); menu.hidden = false; positionMenu();
   rename.focus({preventScroll: true});
 }
 async function setBotConversation(item){
@@ -781,9 +804,13 @@ document.addEventListener('keydown', event => {
   if (event.isComposing || renameDialog.open) return;
   if (!menu.hidden) {
     const insideMove=moveSubmenu&&!moveSubmenu.hidden&&moveSubmenu.contains(document.activeElement);
+    const insideExport=exportSubmenu&&!exportSubmenu.hidden&&exportSubmenu.contains(document.activeElement);
+    const insideSub=insideMove?moveSubmenu:insideExport?exportSubmenu:null;
     if(event.key==='ArrowRight'&&document.activeElement===moveTrigger){event.preventDefault();showMoveMenu(true);return;}
+    if(event.key==='ArrowRight'&&document.activeElement===exportTrigger){event.preventDefault();showExportMenu(true);return;}
     if(insideMove&&['ArrowLeft','Escape'].includes(event.key)){event.preventDefault();event.stopImmediatePropagation();hideMoveMenu(true);return;}
-    const choices = Array.from((insideMove?moveSubmenu:menu).querySelectorAll('button')).filter(button=>!button.disabled&&button.getClientRects().length&&(insideMove||!button.closest('.conv-group-submenu')));
+    if(insideExport&&['ArrowLeft','Escape'].includes(event.key)){event.preventDefault();event.stopImmediatePropagation();hideExportMenu(true);return;}
+    const choices = Array.from((insideSub||menu).querySelectorAll('button')).filter(button=>!button.disabled&&button.getClientRects().length&&(insideSub||!button.closest('.conv-group-submenu')));
     if (['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) {
       event.preventDefault();
       if(!choices.length)return;

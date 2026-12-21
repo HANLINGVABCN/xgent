@@ -156,6 +156,80 @@ asyncio.run(run())
         self.assertTrue(result['next_run_restored'])
         self.assertEqual(result['active_after_resume'], 1)
 
+    def test_conversation_markdown_export_and_usage_csv_export(self):
+        result = self.run_probe(self.SECTIONS_PREAMBLE + r'''
+import asyncio, time
+from xgent_app.workbench import Workbench
+
+async def run():
+    await ns['UserDataManager'].init()
+    w = Workbench(ns)
+    db = await w.db()
+    conn = await db._get_conn()
+    cid = 'conv_md_export_1'
+    now = time.time()
+    await conn.execute(
+        "INSERT INTO chat_sessions(id, name, created_at, last_active, archived, deleting) VALUES(?, ?, ?, ?, 0, 0)",
+        (cid, '排查/线上:问题', now - 10, now),
+    )
+    meta_ai = json.dumps({
+        'ai_generation': {'provider': 'Demo', 'model': 'gpt-5', 'generated_at': now},
+        'token_usage': {
+            'usage': {'input_tokens': 120, 'cached_tokens': 80, 'output_tokens': 40},
+            'elapsed_seconds': 2.0, 'provider': 'Demo', 'model': 'gpt-5', 'generated_at': now,
+        },
+        'thinking': {'text': '先检查日志再下结论', 'elapsed_seconds': 1.2, 'status': 'completed'},
+    }, ensure_ascii=False)
+    meta_tool = json.dumps({
+        'output_archive_path': 'xgent_storage/outputs/sample.txt',
+        'presentation': {'operation': {'label': 'run', 'state': 'success'}},
+    }, ensure_ascii=False)
+    await conn.executemany(
+        "INSERT INTO global_messages(chat_id, user_id, msg_type, role, content, timestamp, session_id, metadata) VALUES(1,1,?,?,?,?,?,?)",
+        [
+            ('user_text', 'user', '帮我看下报错', now - 5, cid, '{}'),
+            ('agent_result', 'assistant', '```bash\necho ok\n```', now - 4, cid, meta_tool),
+            ('ai_reply', 'assistant', '已经查清原因了。', now - 3, cid, meta_ai),
+        ],
+    )
+    await conn.commit()
+
+    md_dl = await w.handle('POST', 'conversations/export', {'id': cid, 'format': 'markdown'})
+    md_text = md_dl.content.decode('utf-8')
+
+    await db.add_token_stat('gpt-5', {'input_tokens': 500, 'output_tokens': 100, 'cached_tokens': 300, 'reasoning_tokens': 20, 'total_tokens': 600}, now)
+    csv_dl = await w.handle('GET', 'usage/export', {'range': '7'})
+    csv_text = csv_dl.content.decode('utf-8-sig')
+    await db.close()
+
+    print(json.dumps({
+        'md_filename': md_dl.filename,
+        'md_mime': md_dl.mime_type,
+        'md_text': md_text,
+        'csv_filename': csv_dl.filename,
+        'csv_mime': csv_dl.mime_type,
+        'csv_has_bom': csv_dl.content.startswith(b'\xef\xbb\xbf'),
+        'csv_text': csv_text,
+    }))
+
+asyncio.run(run())
+''')
+        self.assertTrue(result['md_filename'].endswith('.md'))
+        self.assertNotIn('/', result['md_filename'])
+        self.assertIn('text/markdown', result['md_mime'])
+        self.assertIn('# 排查/线上:问题', result['md_text'])
+        self.assertIn('帮我看下报错', result['md_text'])
+        self.assertIn('思考过程', result['md_text'])
+        self.assertIn('先检查日志再下结论', result['md_text'])
+        self.assertIn('xgent_storage/outputs/sample.txt', result['md_text'])
+        self.assertIn('````text', result['md_text'])  # safe fence around triple backticks
+        self.assertIn('Demo/gpt-5', result['md_text'])
+        self.assertTrue(result['csv_filename'].endswith('.csv'))
+        self.assertTrue(result['csv_has_bom'])
+        self.assertIn('原始模型', result['csv_text'])
+        self.assertIn('gpt-5', result['csv_text'])
+        self.assertIn('合计（1 次调用）', result['csv_text'])
+
 
 if __name__ == '__main__':
     unittest.main()

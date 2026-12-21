@@ -165,11 +165,16 @@ class Workbench:
                                          self.ns['ArtifactManager'].ROOT_DIR,download=resource.endswith('/source'),index=data.get('index',0))
             except (VisualPageError,OSError) as exc:raise WorkbenchError(str(exc),404) from exc
         if resource == 'conversations/export':
-            from .conversation_export import export_conversation
+            from .conversation_export import export_conversation, export_conversation_markdown
             from .compression import CompressionError
+            fmt = str(data.get('format') or 'zip').strip().lower()
+            if fmt not in {'zip', 'markdown'}:
+                raise WorkbenchError('不支持的导出格式（仅支持 zip / markdown）', 400)
             try:
+                if fmt == 'markdown':
+                    return await export_conversation_markdown(self.ns, await self.db(), current_scope().conversation_id)
                 return await export_conversation(self.ns)
-            except (CompressionError, OSError) as exc:
+            except (CompressionError, ValueError, OSError) as exc:
                 raise WorkbenchError(str(exc), 409) from exc
         if resource == 'ask':
             from .web_ask import handle_ask
@@ -359,7 +364,7 @@ class Workbench:
             operations = {'conversations': self.conversations, 'conversations/delete_info': self.conversation_delete_info, 'conversations/search': self.search_conversations, 'conversation-usage': self.conversation_usage, 'bootstrap': self.bootstrap, 'history': self.history, 'search': self.search,
                           'tasks': self.tasks, 'artifacts': self.artifacts, 'providers': self.providers,
                           'mcp': self.mcp_servers, 'prompts': self.prompts, 'tools': self.tools_catalog,
-                          'skills': self.skills, 'memories': self.memories, 'usage': self.usage, 'usage/records': self.usage_records,
+                          'skills': self.skills, 'memories': self.memories, 'usage': self.usage, 'usage/records': self.usage_records, 'usage/export': self.export_usage_csv,
                           'artifacts/preview': self.artifact_preview, 'artifacts/cover': self.artifact_cover, 'settings/blacklist': self.blacklist, 'settings': self.read_settings}
         else:
             operations = {**{f'{kind}/{action}': self.document_action for kind in ('skills','memories') for action in ('create','update','rename','delete')}, **{f'conversations/{action}': self.conversation_action for action in ('create','create_child','switch','rename','archive','restore','reset_context','delete')},
@@ -1328,6 +1333,71 @@ class Workbench:
             rec = {'input':row['input_tokens'],'output':row['output_tokens'],'cached':row['cached_tokens']}
             row['cost'] = self.ns['_compute_cost'](rec,self.ns['_model_price'](model,prices)) if model in prices or 'default' in prices else None
         return {'items':rows[:50], 'next_cursor':json.dumps([rows[49]['ts'],rows[49]['id']]) if len(rows)>50 else None}
+
+    async def export_usage_csv(self, data):
+        import csv
+        import io
+        from .conversation_export import ConversationDownload
+
+        start, end = await self.usage_range(data)
+        zone = ZoneInfo(self.ns['SelfTriggerManager'].DEFAULT_TIMEZONE)
+        db = await self.db()
+        conn = await db._get_conn()
+        conditions = ['ts>=?', 'ts<=?']
+        params = [start, end]
+        if data.get('model'):
+            conditions.append('model=?')
+            params.append(str(data['model']))
+        cur = await conn.execute(
+            'SELECT * FROM token_usage_stats WHERE ' + ' AND '.join(conditions) + ' ORDER BY ts DESC, id DESC LIMIT 100000',
+            params,
+        )
+        rows = [dict(r) for r in await cur.fetchall()]
+        await cur.close()
+        _, prices, merge, clusters, auto = await self.usage_pricing(start, end)
+
+        buf = io.StringIO(newline='')
+        writer = csv.writer(buf)
+        writer.writerow(['时间', '原始模型', '合并模型', '输入Token', '输出Token', '缓存Token', '思考Token', '总计Token', '预估费用(USD)'])
+        totals = {'input': 0, 'output': 0, 'cached': 0, 'reasoning': 0, 'total': 0}
+        total_cost = 0.0
+        any_missing_price = False
+        for row in rows:
+            ts_text = datetime.fromtimestamp(float(row['ts']), tz=zone).strftime('%Y-%m-%d %H:%M:%S')
+            raw_model = str(row.get('model') or '')
+            display_model = self.ns['_resolve_name'](raw_model, merge, clusters, auto)
+            inp = int(row.get('input_tokens') or 0)
+            out = int(row.get('output_tokens') or 0)
+            cached = int(row.get('cached_tokens') or 0)
+            reasoning = int(row.get('reasoning_tokens') or 0)
+            tot = int(row.get('total_tokens') or 0)
+            totals['input'] += inp
+            totals['output'] += out
+            totals['cached'] += cached
+            totals['reasoning'] += reasoning
+            totals['total'] += tot
+            rec = {'input': inp, 'output': out, 'cached': cached}
+            if display_model in prices or 'default' in prices:
+                cost = float(self.ns['_compute_cost'](rec, self.ns['_model_price'](display_model, prices)))
+                total_cost += cost
+                cost_str = f'{cost:.6f}'
+            else:
+                any_missing_price = True
+                cost_str = ''
+            writer.writerow([ts_text, raw_model, display_model, inp, out, cached, reasoning, tot, cost_str])
+        writer.writerow([
+            f'合计（{len(rows)} 次调用）', '', '',
+            totals['input'], totals['output'], totals['cached'], totals['reasoning'], totals['total'],
+            '' if any_missing_price else f'{total_cost:.6f}',
+        ])
+        start_tag = datetime.fromtimestamp(start, tz=zone).strftime('%Y%m%d')
+        end_tag = datetime.fromtimestamp(end, tz=zone).strftime('%Y%m%d')
+        filename = f'xgent-usage-{start_tag}_{end_tag}.csv'
+        return ConversationDownload(
+            filename=filename,
+            mime_type='text/csv; charset=utf-8',
+            content=b'\xef\xbb\xbf' + buf.getvalue().encode('utf-8'),
+        )
 
     async def usage_range(self, data):
         zone = ZoneInfo(self.ns['SelfTriggerManager'].DEFAULT_TIMEZONE)
