@@ -19,6 +19,7 @@ import contextlib
 import contextvars
 import copy
 import functools
+import io
 import json
 import logging
 import mimetypes
@@ -193,6 +194,43 @@ def _media_filename(obj: Any, filename: Optional[str] = None, fallback: str = "f
     if not name and isinstance(obj, str) and _local_path_from_send_arg(obj):
         name = obj
     return ntpath.basename(str(name)) if name else fallback
+
+
+def _snapshot_transient_media(obj: Any) -> Any:
+    """在异步出队前将易失的文件流/InputFile 快照为 bytes。
+
+    避免调用方退出 ``with open(...)`` / ``with BytesIO(...)`` 后后台 ChannelWorker
+    才读取句柄触发 ``ValueError: read of closed file``，并保证网络重试每次都从偏移 0 重发。
+    """
+    if obj is None or isinstance(obj, (str, os.PathLike)):
+        return obj
+    if isinstance(obj, (bytes, bytearray, memoryview)):
+        return bytes(obj)
+    if hasattr(obj, "input_file_content"):
+        content = getattr(obj, "input_file_content", None)
+        if isinstance(content, (bytes, bytearray, memoryview)):
+            return bytes(content)
+        if callable(getattr(content, "read", None)):
+            obj = content
+        else:
+            return obj
+    read_fn = getattr(obj, "read", None)
+    if callable(read_fn):
+        pos = None
+        seekable = getattr(obj, "seekable", None)
+        if callable(seekable):
+            with contextlib.suppress(Exception):
+                if seekable():
+                    pos = obj.tell()
+        data = read_fn()
+        if pos is not None:
+            with contextlib.suppress(Exception):
+                obj.seek(pos)
+        if isinstance(data, str):
+            return data.encode("utf-8")
+        if isinstance(data, (bytes, bytearray, memoryview)):
+            return bytes(data)
+    return obj
 
 
 # 进程级单例：Web 服务器路由（web_server.py 的 GET /api/media/<token>）与
@@ -945,6 +983,10 @@ async def deliver_op_to_bot(bot: Any, op: Op, native_id: Optional[int], *,
                 pm = payload.get("parse_mode")
                 if pm:
                     media_extra["parse_mode"] = pm
+                if isinstance(handle, (bytes, bytearray, memoryview)):
+                    opened = io.BytesIO(bytes(handle))
+                    opened.name = payload.get("filename") or ("photo.jpg" if kind == OP_PHOTO else "file")
+                    handle = opened
                 if handle is None:
                     path = payload.get("path")
                     if path:
@@ -1357,13 +1399,14 @@ class MirrorBot:
                    caption=str(caption) if caption else None,
                    download_url=download_url,
                    reply_markup=flat_markup)
-        transient = {} if local_path is not None else {"document": document}
+        effective_filename = filename or getattr(document, "filename", None)
+        transient = {} if local_path is not None else {"document": _snapshot_transient_media(document)}
         if reply_markup is not None:
             transient["reply_markup"] = reply_markup
         self._offer(OP_DOCUMENT, logical_id=message_id, chat_id=target,
                     durable=local_path is not None, payload={
                         "path": local_path,
-                        "filename": filename,
+                        "filename": effective_filename,
                         "caption": caption,
                         "parse_mode": str(parse_mode) if parse_mode else None,
                         "reply_markup": flat_markup,
@@ -1392,12 +1435,13 @@ class MirrorBot:
                    caption=str(caption) if caption else None,
                    download_url=download_url,
                    reply_markup=flat_markup)
-        transient = {} if local_path is not None else {"photo": photo}
+        transient = {} if local_path is not None else {"photo": _snapshot_transient_media(photo)}
         if reply_markup is not None:
             transient["reply_markup"] = reply_markup
         self._offer(OP_PHOTO, logical_id=message_id, chat_id=target,
                     durable=local_path is not None, payload={
                         "path": local_path,
+                        "filename": getattr(photo, "filename", None),
                         "caption": caption,
                         "parse_mode": str(parse_mode) if parse_mode else None,
                         "reply_markup": flat_markup,

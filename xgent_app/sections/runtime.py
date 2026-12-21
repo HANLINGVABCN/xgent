@@ -208,10 +208,13 @@ def build_application() -> Any:
     builder = (
         Application.builder()
         .token(BotConfig.TOKEN)
+        .connection_pool_size(32)
+        .get_updates_connection_pool_size(4)
         .read_timeout(30)
-        .write_timeout(30)
+        .write_timeout(60)
         .connect_timeout(15)
-        .pool_timeout(10)
+        .pool_timeout(20)
+        .get_updates_pool_timeout(15)
         .concurrent_updates(True)
     )
     if BotConfig.API_BASE_URL:

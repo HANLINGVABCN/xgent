@@ -599,7 +599,8 @@ def markdown_to_telegram_html(text: str, *, generating: bool = False) -> str:
                         continue
                 escaped = html.escape(code)
                 if lang and lang.lower() not in ('text', 'plain'):
-                    result.append(f'<pre><code class="language-{lang}">{escaped}</code></pre>')
+                    safe_lang = html.escape(lang, quote=True)
+                    result.append(f'<pre><code class="language-{safe_lang}">{escaped}</code></pre>')
                 else:
                     result.append(f'<pre>{escaped}</pre>')
             else:
@@ -610,26 +611,48 @@ def markdown_to_telegram_html(text: str, *, generating: bool = False) -> str:
     return ''.join(result)
 
 
+def _utf16_len(text: str) -> int:
+    return len(text.encode('utf-16-le', errors='surrogatepass')) // 2
+
+
+def _utf16_prefix_index(text: str, max_units: int) -> int:
+    """返回使 text[:idx] 的 UTF-16 长度 <= max_units 的最大字符下标（绝不拆坏代理对）。"""
+    if max_units <= 0 or not text:
+        return 0
+    if _utf16_len(text) <= max_units:
+        return len(text)
+    lo, hi = 0, min(len(text), max_units)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if _utf16_len(text[:mid]) <= max_units:
+            lo = mid
+        else:
+            hi = mid - 1
+    return lo
+
+
 def split_text_for_telegram(text: str, limit: int = 4000) -> List[str]:
-    """Split long plain-text replies into Telegram-safe chunks."""
-    if len(text) <= limit:
+    """Split long plain-text replies into Telegram-safe chunks (measured in UTF-16 code units)."""
+    if _utf16_len(text) <= limit:
         return [text]
 
     chunks: List[str] = []
     remaining = text
     soft_limit = max(1, limit // 2)
 
-    while len(remaining) > limit:
-        split_at = remaining.rfind('\n', 0, limit)
-        if split_at < soft_limit:
-            split_at = remaining.rfind(' ', 0, limit)
-        if split_at < soft_limit:
-            split_at = limit
+    while _utf16_len(remaining) > limit:
+        max_idx = max(1, _utf16_prefix_index(remaining, limit))
+        soft_idx = _utf16_prefix_index(remaining, soft_limit)
+        split_at = remaining.rfind('\n', 0, max_idx)
+        if split_at < soft_idx:
+            split_at = remaining.rfind(' ', 0, max_idx)
+        if split_at < soft_idx:
+            split_at = max_idx
 
         chunk = remaining[:split_at].rstrip()
         if not chunk:
-            chunk = remaining[:limit]
-            split_at = limit
+            chunk = remaining[:max_idx]
+            split_at = max_idx
 
         chunks.append(chunk)
         remaining = remaining[split_at:].lstrip()
@@ -837,19 +860,146 @@ def _folded_display_html(response: str, hide_unclosed: bool = False, monospace: 
     return folded if monospace else ProtocolParser.to_telegram_html(folded)
 
 
+_HTML_TOKEN_RE = re.compile(
+    r'(</?[a-zA-Z][a-zA-Z0-9-]*(?:\s[^>]*)?>|&(?:#[0-9]+|#x[0-9a-fA-F]+|[a-zA-Z][a-zA-Z0-9]*);)'
+)
+_HTML_TAG_NAME_RE = re.compile(r'^<(/?)([a-zA-Z][a-zA-Z0-9-]*)')
+_HTML_VOID_TAGS = frozenset({'br', 'hr', 'img', 'input', 'meta', 'link'})
+
+
+def _split_html_balanced(html_text: str, limit: int) -> List[str]:
+    """按标签与 HTML 实体边界切分单个超长 HTML 单元，每段自动闭合当前打开的标签并在下一段续开。
+
+    专治超长 <pre><code>...</code></pre>、<blockquote expandable>...</blockquote> 或跨多行
+    富文本单元在超过 limit 时被纯文本硬切导致 Telegram 400（Unclosed start tag / Unexpected end tag）。
+    """
+    normalized = ProtocolParser.to_telegram_html(html_text)
+    if _utf16_len(normalized) <= limit:
+        return [normalized]
+
+    tokens = _HTML_TOKEN_RE.split(normalized)
+    open_stack: List[Tuple[str, str]] = []
+    chunks: List[str] = []
+    buf: List[str] = []
+    buf_len = 0
+    has_payload = False
+
+    def closing_str() -> str:
+        return "".join(f"</{name}>" for name, _ in reversed(open_stack))
+
+    def reopen_str() -> str:
+        return "".join(raw for _, raw in open_stack)
+
+    def flush() -> None:
+        nonlocal buf, buf_len, has_payload
+        if not has_payload:
+            return
+        chunk = "".join(buf) + closing_str()
+        if chunk.strip():
+            chunks.append(chunk)
+        reopen = reopen_str()
+        buf = [reopen] if reopen else []
+        buf_len = _utf16_len(reopen)
+        has_payload = False
+
+    for token in tokens:
+        if not token:
+            continue
+        if token.startswith("<") and token.endswith(">"):
+            m = _HTML_TAG_NAME_RE.match(token)
+            if m:
+                is_close = bool(m.group(1))
+                tag_name = m.group(2).lower()
+                is_void = tag_name in _HTML_VOID_TAGS or token.endswith("/>")
+                t_len = _utf16_len(token)
+                if is_close:
+                    close_cost = _utf16_len(closing_str())
+                    if has_payload and buf_len + close_cost > limit:
+                        flush()
+                    for idx in range(len(open_stack) - 1, -1, -1):
+                        if open_stack[idx][0] == tag_name:
+                            open_stack.pop(idx)
+                            break
+                    buf.append(token)
+                    buf_len += t_len
+                    continue
+                if is_void:
+                    close_cost = _utf16_len(closing_str())
+                    if has_payload and buf_len + t_len + close_cost > limit:
+                        flush()
+                    buf.append(token)
+                    buf_len += t_len
+                    has_payload = True
+                    continue
+                extra_close_len = _utf16_len(f"</{tag_name}>")
+                close_cost = _utf16_len(closing_str())
+                if has_payload and buf_len + t_len + extra_close_len + close_cost > limit:
+                    flush()
+                open_stack.append((tag_name, token))
+                buf.append(token)
+                buf_len += t_len
+                continue
+
+        if token.startswith("&") and token.endswith(";") and _HTML_TOKEN_RE.fullmatch(token):
+            t_len = _utf16_len(token)
+            close_cost = _utf16_len(closing_str())
+            if has_payload and buf_len + t_len + close_cost > limit:
+                flush()
+            buf.append(token)
+            buf_len += t_len
+            has_payload = True
+            continue
+
+        remaining = token
+        while remaining:
+            close_cost = _utf16_len(closing_str())
+            avail = limit - buf_len - close_cost
+            if avail <= 0:
+                if has_payload:
+                    flush()
+                    avail = limit - buf_len - _utf16_len(closing_str())
+                if avail <= 0:
+                    # 极端嵌套标签本身占满配额时退化为单字符推进，防止死循环
+                    avail = max(1, limit // 2)
+            if _utf16_len(remaining) <= avail:
+                buf.append(remaining)
+                buf_len += _utf16_len(remaining)
+                if remaining:
+                    has_payload = True
+                break
+            max_idx = _utf16_prefix_index(remaining, avail)
+            if max_idx <= 0:
+                if has_payload:
+                    flush()
+                    continue
+                max_idx = 1
+            soft_idx = _utf16_prefix_index(remaining, max(1, avail // 2))
+            split_at = remaining.rfind("\n", 0, max_idx)
+            if split_at >= soft_idx:
+                split_at += 1  # 换行留在上一段末尾，避免下一段代码首行多出空行
+            else:
+                space_at = remaining.rfind(" ", 0, max_idx)
+                split_at = (space_at + 1) if space_at >= soft_idx else max_idx
+            piece = remaining[:split_at]
+            buf.append(piece)
+            buf_len += _utf16_len(piece)
+            has_payload = True
+            remaining = remaining[split_at:]
+            if remaining:
+                flush()
+
+    flush()
+    return chunks or [normalized]
+
+
 def split_html_for_telegram(html_text: str, limit: int = 4000) -> List[str]:
     """把已渲染好的 Telegram-HTML 按【顶层单元】切成 ≤limit 的段，绝不在
-    <pre>/<blockquote> 标签内部切开（否则触发 Telegram 'Unclosed start tag' → 400）。
+    <pre>/<blockquote>/富文本标签内部切坏（否则触发 Telegram 'Unclosed start tag' → 400）。
 
-    先按标签嵌套深度把 HTML 拆成一串顶层单元——每个 <blockquote> 折叠块整体是一个
+    先按标签嵌套深度把 HTML 拆成一串顶层单元——每个 <blockquote> / <pre> / 多行富文本整体是一个
     单元，深度回到 0 的散文行各自是一个单元——再把整块单元贪心装箱进 ≤limit 的段。
-    单元永远整进整出，只有【单个单元自身就超限】（如超长散文行）才退到
-    split_text_for_telegram 硬切；折叠块按 Telegram 出口的裁剪结果计长，正常进不来。
-
-    这样修好了老 bug：两个各自不超限、合起来超限的折叠块，曾因分段判断只看「当前累计
-    + 下一【行】」，而块的开头行很短、判断通过后整块又在 depth>0 里被吸进来无从再切，
-    最终把两块并进同一段、末段兜底按整段硬切成残缺 HTML → Telegram 400 → 退回纯文本、
-    满屏 <blockquote… 裸标签。改成按【整块单元】判断，块与块之间永远能在边界分开。
+    当【单个单元自身就超限】（如超长代码块或散文段落）时，走标签平衡切分器 `_split_html_balanced`，
+    在每段末尾闭合未闭合标签、下一段开头重新打开，确保每段均为合法 Telegram HTML。
 
     全程按 Telegram 实际收到的形态计长（_tg_len：标准形态的 data-raw / 块内 <pre> 在
     Bot API 出口才剥掉，不占 4096 配额）。
@@ -857,17 +1007,30 @@ def split_html_for_telegram(html_text: str, limit: int = 4000) -> List[str]:
     if _tg_len(html_text) <= limit:
         return [html_text]
 
-    # ① 按标签深度切成顶层单元：深度从 0 升起再回到 0 的整段（折叠块 / 散文代码块）为
-    #    一个单元；深度始终为 0 的行（普通散文行）各自成一个单元。
+    # ① 按标签栈切成顶层单元：任意未闭合标签跨行时保持在同一单元，深度归零再收口。
     units: List[str] = []
     buf: List[str] = []
-    depth = 0
+    tag_stack: List[str] = []
     for line in html_text.split("\n"):
         buf.append(line)
-        depth += line.count("<pre") + line.count("<blockquote")
-        depth -= line.count("</pre>") + line.count("</blockquote>")
-        if depth <= 0:
-            depth = 0
+        for token in _HTML_TOKEN_RE.findall(line):
+            if not token.startswith("<"):
+                continue
+            m = _HTML_TAG_NAME_RE.match(token)
+            if not m:
+                continue
+            is_close = bool(m.group(1))
+            tag_name = m.group(2).lower()
+            if tag_name in _HTML_VOID_TAGS or token.endswith("/>"):
+                continue
+            if is_close:
+                for idx in range(len(tag_stack) - 1, -1, -1):
+                    if tag_stack[idx] == tag_name:
+                        tag_stack.pop(idx)
+                        break
+            else:
+                tag_stack.append(tag_name)
+        if not tag_stack:
             units.append("\n".join(buf))
             buf = []
     if buf:  # 结尾标签未闭合（异常输入兜底）：剩余整段作为一个单元
@@ -890,14 +1053,14 @@ def split_html_for_telegram(html_text: str, limit: int = 4000) -> List[str]:
     if cur:
         chunks.append("\n".join(cur))
 
-    # ③ 仅当单个单元自身仍超限（超长散文行等）才硬切；标准折叠正文不裁剪，
-    #    只以出口适配后的长度分段。
+    # ③ 仅当单个单元自身仍超限（超长代码块/折叠块/散文段）才走标签平衡切分器，
+    #    绝不退回纯文本硬切导致标签截断。
     final: List[str] = []
     for chunk in chunks:
         if _tg_len(chunk) <= limit:
             final.append(chunk)
         else:
-            final.extend(split_text_for_telegram(chunk, limit))
+            final.extend(_split_html_balanced(chunk, limit))
     return final
 
 

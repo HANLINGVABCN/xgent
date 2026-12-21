@@ -309,9 +309,14 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(payload)))
         self.send_header("X-Content-Type-Options", "nosniff")
         if status >= 400 and getattr(self, 'command', '') == 'POST':
-            # The JSON body may already be consumed (validation/CAS failure),
-            # or not read yet (auth/origin rejection). Do not read it twice and
-            # accidentally consume the next keep-alive request.
+            # Drain small unread POST bodies before closing so Windows/proxies do not
+            # emit TCP RST (WinError 10053 / 502) before the client reads the 401/403 JSON.
+            if not getattr(self, '_body_consumed', False):
+                with contextlib.suppress(Exception):
+                    unread = int(self.headers.get("Content-Length") or 0)
+                    if 0 < unread <= 65536:
+                        self._body_consumed = True
+                        self.rfile.read(unread)
             self.close_connection = True
             self.send_header('Connection', 'close')
         for key, value in (extra_headers or {}).items():
@@ -354,6 +359,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         if length < 0 or length > max_bytes:
             self._send_json({"error": "请求体过大"}, status=413)
             return None
+        self._body_consumed = True
         raw = self.rfile.read(length) if length else b""
         if not raw:
             return {}
@@ -371,6 +377,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             length = int(self.headers.get('Content-Length') or 0)
             if length <= 0:
                 raise ValueError('缺少有效的 Content-Length')
+            self._body_consumed = True
             return read_multipart(self.rfile, length, self.headers.get('Content-Type', ''),
                                   self.config.upload_directory)
         except (ValueError, OSError) as exc:
@@ -643,6 +650,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                 self._send_json({"error": "internal error"}, status=500)
 
     def do_POST(self) -> None:  # noqa: N802
+        self._body_consumed = False
         path = urllib.parse.urlparse(self.path).path.rstrip("/") or "/"
         try:
             if path.startswith('/api/') and not self._require_service_ready():
@@ -1295,6 +1303,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                 length = int(self.headers.get('Content-Length') or 0)
                 index = int(query.get('index', ['-1'])[0])
                 offset = int(query.get('offset', ['-1'])[0])
+                self._body_consumed = True
                 result = store.append(identifier, index, offset, self.rfile, length)
             else:
                 # Complete is short: hashing, original backups and conversation

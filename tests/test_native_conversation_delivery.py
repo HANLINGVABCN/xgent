@@ -159,3 +159,52 @@ class NativeConversationDeliveryTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(source.exists())
             finally:
                 await worker.aclose()
+
+    async def test_transient_bytesio_and_inputfile_survive_close_and_retry(self):
+        import io
+        from telegram import InputFile
+        from xgent_app.fanout import OP_DOCUMENT
+        from xgent_app.web_bridge import MirrorBot
+
+        delivered = []
+
+        async def send_document(**kwargs):
+            handle = kwargs['document']
+            self.assertFalse(handle.closed)
+            delivered.append((kwargs.get('filename'), handle.read()))
+            return SimpleNamespace(message_id=len(delivered))
+
+        native = SimpleNamespace(send_document=send_document)
+
+        async def deliver(op, mid):
+            return await deliver_op_to_bot(native, op, mid)
+
+        worker = ChannelWorker('native-bytesio-retry', deliver, store=_FakeStore())
+        bot = MirrorBot(WebOutbox(), 42, native, worker)
+        try:
+            with io.BytesIO(b'{"mcpServers": {"demo": true}}') as buf:
+                buf.name = 'xgent-mcp-servers.json'
+                await bot.send_document(document=buf, filename='xgent-mcp-servers.json')
+            with io.BytesIO(b'prompt body bytes') as raw:
+                inp = InputFile(raw, filename='main.txt', read_file_handle=False)
+                await bot.send_document(document=inp)
+            self.assertTrue(await worker.wait_idle(timeout=3))
+            self.assertEqual([
+                ('xgent-mcp-servers.json', b'{"mcpServers": {"demo": true}}'),
+                ('main.txt', b'prompt body bytes'),
+            ], delivered)
+            # Re-delivering the same snapshotted Op twice must read full bytes from offset 0 both times.
+            replayed = []
+            replay_op = Op(
+                OP_DOCUMENT, logical_id=99, chat_id=42, durable=False,
+                payload={'filename': 'retry.bin'},
+                transient={'document': b'full retry payload'},
+            )
+            replay_bot = SimpleNamespace(send_document=AsyncMock(
+                side_effect=lambda **kw: replayed.append(kw['document'].read()) or SimpleNamespace(message_id=1)
+            ))
+            await deliver_op_to_bot(replay_bot, replay_op, None)
+            await deliver_op_to_bot(replay_bot, replay_op, None)
+            self.assertEqual([b'full retry payload', b'full retry payload'], replayed)
+        finally:
+            await worker.aclose()

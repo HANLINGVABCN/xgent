@@ -153,6 +153,33 @@ result = {
         "plain_has_bq": ("blockquote" in plain(_BROKEN)),          # 期望 False：半截标签整段删掉
         "plain_has_data_raw": ("data-raw" in plain(_BROKEN)),      # 期望 False
     },
+    # 超长单个 <pre><code class="language-python"> 块（含 HTML 实体 &lt;/&amp;）：
+    # 每段都必须自动闭合并在下一段续开，绝不能切坏 <pre> 或把 &lt; 拦腰截断。
+    "oversized_pre": (lambda chunks: {
+        "n": len(chunks),
+        "chunks": [{
+            "tg_len": tg_len(c),
+            "open_pre": c.count("<pre"),
+            "close_pre": c.count("</pre>"),
+            "open_code": c.count("<code"),
+            "close_code": c.count("</code>"),
+            "has_lang": 'class="language-python"' in c,
+            "broken_entity": ("&l\n" in c or c.endswith("&") or c.endswith("&l") or c.endswith("&lt")),
+        } for c in chunks],
+    })(split(prose("```python\n" + "\n".join("print('a < b & c', %%d, '%%s')" %% (i, "x" * 60) for i in range(90)) + "\n```"), LIMIT)),
+    # 跨多行 <b> 富文本超过单段上限：每段必须标签配对。
+    "multiline_bold": (lambda chunks: {
+        "n": len(chunks),
+        "chunks": [{
+            "tg_len": tg_len(c),
+            "open_b": c.count("<b>"),
+            "close_b": c.count("</b>"),
+        } for c in chunks],
+    })(split("<b>" + "\n".join("第 %%03d 行 %%s" %% (i, "粗体测试" * 20) for i in range(80)) + "</b>", LIMIT)),
+    # 代码围栏语言名含特殊字符时必须转义，不能破坏 class 属性。
+    "escaped_lang": prose('```"bad"<tag>\nx = 1\n```'),
+    # 含大量 emoji（每个占 2 个 UTF-16 码元）的纯文本必须按 UTF-16 计长切分。
+    "emoji_plain": [ns["_utf16_len"](c) for c in ns["split_text_for_telegram"]("😀" * 2500, 3900)],
 }
 print(json.dumps(result))
 ''' % str(ROOT)
@@ -224,6 +251,26 @@ class FoldedSplitTests(unittest.TestCase):
         self.assertFalse(data["defense"]["sanitize_raw_bq"], f"sanitize 仍放出裸 <blockquote: {data['defense']}")
         self.assertFalse(data["defense"]["plain_has_bq"], f"纯文本降级仍泄漏 blockquote 标签: {data['defense']}")
         self.assertFalse(data["defense"]["plain_has_data_raw"], f"纯文本降级仍泄漏 data-raw: {data['defense']}")
+        # 超长 <pre><code> 块每段都必须配对闭合与续开，绝不出现 unclosed pre / unexpected </pre>
+        self.assertGreaterEqual(data["oversized_pre"]["n"], 2, data["oversized_pre"])
+        for i, c in enumerate(data["oversized_pre"]["chunks"]):
+            self.assertLessEqual(c["tg_len"], 4000, f"oversized_pre[{i}]: {c}")
+            self.assertEqual(c["open_pre"], c["close_pre"], f"oversized_pre[{i}] pre 不配对: {c}")
+            self.assertEqual(c["open_code"], c["close_code"], f"oversized_pre[{i}] code 不配对: {c}")
+            self.assertGreaterEqual(c["open_pre"], 1, f"oversized_pre[{i}] 缺少续开 <pre>: {c}")
+            self.assertTrue(c["has_lang"], f"oversized_pre[{i}] 丢失语言标注: {c}")
+            self.assertFalse(c["broken_entity"], f"oversized_pre[{i}] 切坏了 HTML 实体: {c}")
+        # 跨多行 <b> 超长段落同样标签平衡
+        self.assertGreaterEqual(data["multiline_bold"]["n"], 2, data["multiline_bold"])
+        for i, c in enumerate(data["multiline_bold"]["chunks"]):
+            self.assertLessEqual(c["tg_len"], 4000, f"multiline_bold[{i}]: {c}")
+            self.assertEqual(c["open_b"], c["close_b"], f"multiline_bold[{i}] b 不配对: {c}")
+            self.assertGreaterEqual(c["open_b"], 1, f"multiline_bold[{i}] 缺少续开 <b>: {c}")
+        # 围栏语言特殊字符必须被转义
+        self.assertIn('class="language-&quot;bad&quot;&lt;tag&gt;"', data["escaped_lang"])
+        # emoji 纯文本每段 UTF-16 长度必须 <= 3900
+        self.assertGreaterEqual(len(data["emoji_plain"]), 2, data["emoji_plain"])
+        self.assertTrue(all(n <= 3900 for n in data["emoji_plain"]), data["emoji_plain"])
 
 
 if __name__ == "__main__":
