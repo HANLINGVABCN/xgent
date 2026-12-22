@@ -166,20 +166,25 @@ class ModelClient(
         stream: bool = False,
     ) -> str:
         """统一处理各模型接口 HTTP 错误的脱敏、trace 与异常抛出。"""
-        error_text = redact_sensitive_text(raw_error or '')
+        from xgent_app.error_reporting import summarize_http_error_body, strip_huge_base64_uris
+        redacted = redact_sensitive_text(raw_error or '')
+        display_error = summarize_http_error_body(redacted)
+        trace_error = strip_huge_base64_uris(redacted)
+        if len(trace_error) > 4000:
+            trace_error = trace_error[:4000] + f'…（原长 {len(redacted):,} 字符）'
         trace_payload: Dict[str, Any] = {
             "trace_id": trace_id,
             "provider_format": provider_format,
             "model": model,
             "status_code": status_code,
-            "error": error_text,
+            "error": trace_error,
         }
         if prov_name:
             trace_payload["provider"] = prov_name
         if stream or provider_format == "openai_compatible_http":
             trace_payload["stream"] = stream
         write_model_trace("model_error", trace_payload)
-        formatted = f"{label} API error ({status_code}): {error_text}"
+        formatted = f"{label} API error ({status_code}): {display_error}"
         ModelClient._raise_conversation_request_error(history, formatted)
         return formatted
 

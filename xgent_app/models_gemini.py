@@ -240,7 +240,8 @@ class GeminiProviderMixin:
                 "请检查并重新粘贴原始 Key。"
             )
 
-        detail = message or redacted[:800] or '响应正文为空'
+        from .error_reporting import summarize_http_error_body
+        detail = message or summarize_http_error_body(redacted, max_chars=600) or '响应正文为空'
         suffix = f" / {reason}" if reason else ''
         return f"Gemini 模型列表请求失败（HTTP {status_code}{suffix}）：{detail}"
 

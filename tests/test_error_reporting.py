@@ -27,6 +27,42 @@ class ErrorSummaryTests(unittest.TestCase):
         self.assertEqual('ValueError: invalid', error_text('ValueError: invalid'))
         self.assertEqual('missing file', error_text('AttachmentContextError: missing file'))
 
+    def test_html_waf_page_with_huge_base64_font_is_summarized_cleanly(self):
+        from xgent_app.error_reporting import MAX_ERROR_CHARS, summarize_http_error_body
+
+        huge_font = 'd09GMgAB' * 20000  # ~160KB base64 font inside <style>
+        waf_html = (
+            '<html lang="zh"><head><title>访问已被拦截</title>'
+            '<meta charset="utf-8">'
+            f'<style>@font-face {{ font-family: Montserrat; src: url(data:font/woff2;base64,{huge_font}); }}</style>'
+            '</head><body><h1>访问已被拦截</h1><p>当前请求触发网关安全策略，请稍后重试。</p></body></html>'
+        )
+        summary = summarize_http_error_body(waf_html)
+        self.assertIn('访问已被拦截', summary)
+        self.assertIn('当前请求触发网关安全策略', summary)
+        self.assertIn('HTML 页面', summary)
+        self.assertNotIn('@font-face', summary)
+        self.assertNotIn('d09GMgAB', summary)
+        self.assertLessEqual(len(summary), 800)
+
+        # Even if raw HTML is passed directly into error_text() with a prefix, it stays compact & idempotent
+        direct = error_text(f'OpenAI compatible API error (403): {waf_html}')
+        self.assertIn('OpenAI compatible API error (403): 访问已被拦截', direct)
+        self.assertNotIn('d09GMgAB', direct)
+        self.assertNotIn('@font-face', direct)
+        self.assertEqual(direct, error_text(direct))
+
+        # Single-line giant plain/JSON error is capped by MAX_ERROR_CHARS idempotently
+        giant_json = '{"error": "' + ('X' * 15000) + '"}'
+        capped_http = summarize_http_error_body(giant_json)
+        self.assertLessEqual(len(capped_http), 800)
+        self.assertIn('已截断', capped_http)
+
+        capped_err = error_text(giant_json)
+        self.assertLessEqual(len(capped_err), MAX_ERROR_CHARS + 60)
+        self.assertIn('已截断超长报错', capped_err)
+        self.assertEqual(capped_err, error_text(capped_err))
+
 
 class ErrorPersistenceTests(ProbeMixin, unittest.TestCase):
     def test_actual_500_eof_is_visible_persisted_and_sent_on_next_request(self):

@@ -494,7 +494,7 @@ def register_provider_secrets(providers: Optional[Dict[str, Any]]) -> None:
             register_runtime_secret(provider.get('api_key'))
 
 def format_provider_exception(e: Exception) -> str:
-    from xgent_app.error_reporting import error_text
+    from xgent_app.error_reporting import error_text, summarize_http_error_body
     response = getattr(e, "response", None)
     if response is not None:
         status_code = getattr(response, "status_code", None)
@@ -506,7 +506,8 @@ def format_provider_exception(e: Exception) -> str:
             prefix = f"{type(e).__name__}"
             if status_code is not None:
                 prefix += f" ({status_code})"
-            return error_text(f"{prefix}: {redact_sensitive_text(body)}")
+            summary = summarize_http_error_body(redact_sensitive_text(body))
+            return error_text(f"{prefix}: {summary}")
 
     return error_text(f"{type(e).__name__}: {redact_sensitive_text(str(e))}")
 

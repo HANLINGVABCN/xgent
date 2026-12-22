@@ -327,8 +327,9 @@ class ClaudeProviderMixin:
                         body_text = resp.text or ''
                         lowered = body_text.lower()
                         if 'authentication_error' in lowered or 'invalid x-api-key' in lowered:
+                            from .error_reporting import summarize_http_error_body
                             raise RuntimeError(
-                                f"Claude 鉴权失败（HTTP 401）：{redact_sensitive_text(body_text)[:600]}"
+                                f"Claude 鉴权失败（HTTP 401）：{summarize_http_error_body(redact_sensitive_text(body_text), max_chars=600)}"
                             )
                         logger.debug(f"Claude /models returned 401 without auth error marker, falling back: {url}")
                         return fallback

@@ -244,11 +244,14 @@ class OpenAICompatibleHttpMixin:
                             await cls._remember_model_limits(base_url, items)
                             return final_models, None
                     elif resp.status_code in {401, 403}:
-                        err_text = redact_sensitive_text(resp.text or "")[:400]
+                        from .error_reporting import summarize_http_error_body
+                        err_text = summarize_http_error_body(redact_sensitive_text(resp.text or ""), max_chars=400)
                         last_error = f"HTTP {resp.status_code} 鉴权失败：{err_text or 'API Key 无效或未授权'}"
                         break
                     elif resp.status_code != 404:
-                        last_error = f"HTTP {resp.status_code}：{redact_sensitive_text(resp.text or '')[:400]}"
+                        from .error_reporting import summarize_http_error_body
+                        err_text = summarize_http_error_body(redact_sensitive_text(resp.text or ""), max_chars=400)
+                        last_error = f"HTTP {resp.status_code}：{err_text}"
                 except httpx.TimeoutException:
                     last_error = "请求超时，未能从提供商接口获取模型列表"
                 except Exception as e:
