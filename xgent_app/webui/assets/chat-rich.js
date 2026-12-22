@@ -177,13 +177,41 @@ function ensureMermaidTheme(mermaid) {
       activationBkgColor: surface2,
       activationBorderColor: line2,
       sequenceNumberColor: dark ? '#111215' : '#ffffff',
+      sectionBkgColor: dark ? '#181a1f' : '#ffffff',
+      altSectionBkgColor: dark ? '#15171c' : '#f7f6f2',
+      sectionBkgColor2: dark ? '#15171c' : '#f7f6f2',
+      gridColor: line,
+      todayLineColor: dark ? '#f87171' : '#e11d48',
+      taskBkgColor: dark ? '#2d3350' : '#dbeafe',
+      taskBorderColor: dark ? '#6366f1' : '#60a5fa',
+      taskTextColor: text,
+      taskTextDarkColor: text,
+      taskTextOutsideColor: text,
+      taskTextLightColor: dark ? '#f8fafc' : '#1e293b',
+      activeTaskBkgColor: accentSoft,
+      activeTaskBorderColor: accent,
+      doneTaskBkgColor: dark ? '#262933' : '#e6e4de',
+      doneTaskBorderColor: line2,
+      critBkgColor: dark ? '#4c1d24' : '#fee2e2',
+      critBorderColor: dark ? '#f87171' : '#ef4444',
     },
     flowchart: { useMaxWidth: false, curve: 'basis', padding: 14, nodeSpacing: 44, rankSpacing: 52 },
     sequence: { useMaxWidth: false, actorMargin: 56, boxMargin: 10, messageMargin: 36, mirrorActors: true },
     class: { useMaxWidth: false },
     state: { useMaxWidth: false },
     er: { useMaxWidth: false },
-    gantt: { useMaxWidth: false },
+    gantt: {
+      useMaxWidth: false,
+      useWidth: 860,
+      leftPadding: 115,
+      rightPadding: 80,
+      topPadding: 54,
+      barHeight: 24,
+      barGap: 6,
+      fontSize: 12,
+      sectionFontSize: 12,
+      titleTopMargin: 22,
+    },
     journey: { useMaxWidth: false },
     gitGraph: { useMaxWidth: false },
     pie: { useMaxWidth: false },
@@ -573,9 +601,15 @@ export function createChatRich(ctx) {
       }
 
       let uid = '';
+      let sandbox = null;
       try {
         uid = 'xg-mmd-' + (++mermaidSeq);
-        const rendered = await mermaid.render(uid, code);
+        // Provide a generously sized offscreen container so container-width-driven
+        // Mermaid diagrams (e.g. gantt, timeline, journey) never collapse into a narrow strip.
+        sandbox = document.createElement('div');
+        sandbox.style.cssText = 'position:fixed;left:-99999px;top:0;width:860px;visibility:hidden;pointer-events:none;';
+        document.body.appendChild(sandbox);
+        const rendered = await mermaid.render(uid, code, sandbox);
         cleanupStrayMermaidErrors(uid);
         if (seq !== wrap._mermaidSeq || !wrap.isConnected) return;
         const svg = rendered && typeof rendered.svg === 'string' ? rendered.svg : '';
@@ -584,6 +618,7 @@ export function createChatRich(ctx) {
         rememberMermaidSvg(cacheKey, svg);
         applySvg(svg);
       } finally {
+        if (sandbox && sandbox.parentNode) sandbox.remove();
         if (uid) cleanupStrayMermaidErrors(uid);
       }
     } catch (err) {

@@ -441,6 +441,8 @@ def test_polish_assets_and_back_navigation_contracts():
     for sym in ("pushFullscreenModal", "releaseFullscreenModal", "__xgentFullscreenBack", "completeMeasured", "lockedScale", "fitArea"):
         assert sym in vp_js
     assert "__xgentFullscreenBack" in rich_js
+    assert "useWidth: 860" in rich_js
+    assert "mermaid.render(uid, code, sandbox)" in rich_js
     assert "__xgentFullscreenBack" in media_js
     assert "loadingExisting" in chat_js
     assert "flushPending(); updateEmptyState();" in chat_history_js
@@ -558,6 +560,39 @@ def test_details_fullscreen_back_and_streaming_html_recovery(full_output_server)
         assert final_box["width"] >= 480, f"complete streamed HTML should not collapse narrow: {final_box}"
         cvs_w = html_card.locator(".visual-page-frame").content_frame.locator("body").evaluate("() => window.__cvsW")
         assert cvs_w >= 600, f"canvas offsetWidth should measure at full probe width: {cvs_w}"
+
+        # 3. Mermaid Gantt chart must render wide (not collapsed to ~280px barcode strip)
+        gantt_md = (
+            "```mermaid\n"
+            "gantt\n"
+            "    title 二十四小时全周期排期表\n"
+            "    dateFormat  HH:mm\n"
+            "    axisFormat %H:%M\n"
+            "    section 第一阶段\n"
+            "    准备与初始化 :done, d1, 00:00, 04:00\n"
+            "    核心处理任务 :active, d2, 04:00, 08:30\n"
+            "    section 第二阶段\n"
+            "    关键校验节点 :crit, d3, 08:30, 10:30\n"
+            "    收尾与复盘   :d4, 10:30, 16:30\n"
+            "```"
+        )
+        server.outbox.put({
+            "type": "edit",
+            "message_id": 882,
+            "msg_type": "ai_reply",
+            "text": gantt_md,
+            "web_display": build_web_display(gantt_md, hide_unclosed=False, reply_message_id=882),
+        })
+        gantt_wrap = page.locator(".mermaid-wrap").last
+        gantt_wrap.wait_for(state="visible")
+        page.wait_for_function('document.querySelectorAll(".mermaid-wrap")[document.querySelectorAll(".mermaid-wrap").length - 1]?.dataset.mermaidReady === "1"')
+        gantt_metrics = gantt_wrap.evaluate(
+            "w => { const s = w.querySelector('.mermaid-canvas svg'); const r = s.getBoundingClientRect(); "
+            "return { natW: w._naturalWidth, natH: w._naturalHeight, rectW: r.width, rectH: r.height }; }"
+        )
+        assert gantt_metrics["natW"] >= 650, f"Gantt natural width collapsed: {gantt_metrics}"
+        assert gantt_metrics["rectW"] >= 580, f"Gantt rendered width collapsed: {gantt_metrics}"
+        assert gantt_metrics["rectW"] > gantt_metrics["rectH"], f"Gantt should remain landscape: {gantt_metrics}"
         browser.close()
 
 
