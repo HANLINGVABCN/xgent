@@ -40,33 +40,6 @@ def quote_chunks(text, *, heading=''):
     return chunks or [opening + first.rstrip('\n') + closing]
 
 
-def operation_header_meta(operation, *, state: str) -> str:
-    """Compact inline metadata for Telegram operation headers (live progress, duration, command snippet)."""
-    parts = []
-    if state == 'running':
-        r = operation.get('_live_round')
-        ops = operation.get('_live_ops')
-        if isinstance(r, int) and r > 0 and isinstance(ops, int) and ops > 0:
-            parts.append(f'第 {r} 轮 · {ops} 个操作')
-        elif isinstance(ops, int) and ops > 0:
-            parts.append(f'第 {ops} 个操作')
-    else:
-        elapsed = operation.get('elapsed_seconds')
-        if isinstance(elapsed, (int, float)) and not isinstance(elapsed, bool) and elapsed >= 0:
-            dur = f'{elapsed:.1f}s' if elapsed < 10 else f'{round(elapsed)}s'
-            parts.append(dur)
-    snippet_raw = str(operation.get('path') or '').strip()
-    if not snippet_raw:
-        cmd_lines = [ln.strip() for ln in str(operation.get('command') or '').splitlines() if ln.strip()]
-        snippet_raw = cmd_lines[0] if cmd_lines else ''
-    if snippet_raw:
-        snippet_raw = re.sub(r'\s+', ' ', snippet_raw)
-        if len(snippet_raw) > 42:
-            snippet_raw = snippet_raw[:41] + '…'
-        parts.append('<code>' + html.escape(snippet_raw) + '</code>')
-    return (' · ' + ' · '.join(parts)) if parts else ''
-
-
 def output_chunks(operation):
     from .web_display import PROTOCOL_NAMES, operation_state
 
@@ -77,8 +50,7 @@ def output_chunks(operation):
     status = {'running': '执行中', 'stopped': '输出 · 已停止', 'failed': '输出 · 失败',
               'success': '输出'}.get(state, '输出 · 未确认')
     body = str(operation.get('output') or operation.get('notice') or '(无输出)')
-    meta = operation_header_meta(operation, state=state)
-    header = f'<b>{label} {html.escape(protocol)} · {status}</b> · {body.count(chr(10)) + 1} 行{meta}'
+    header = f'<b>{label} {html.escape(protocol)} · {status}</b> · {body.count(chr(10)) + 1} 行'
     preview, note = ProtocolParser._telegram_preview(body)
     opening, closing = '<blockquote expandable>', '</blockquote>'
     text = opening + header + '\n' + preview + note

@@ -1,73 +1,8 @@
-"""Tests for Telegram & CLI/TUI compact multi-round execution presentation."""
-import asyncio
-from types import SimpleNamespace
-
-from xgent_app import cli_render, cli_tui, native_rendering, telegram_chat, telegram_rich
-from xgent_app.presentation import PresentationTurn, message_presentation
-from xgent_app.presentation_delivery import PresentationBot
-from xgent_app.telegram_presentation import chat_payload, current_chat_display
+"""Tests for CLI / TUI compact multi-round execution presentation."""
+from xgent_app import cli_render, cli_tui, native_rendering
 
 
-def test_telegram_output_headers_include_live_progress_duration_and_command_snippet():
-    running_op = {
-        "kind": "run",
-        "running": True,
-        "command": "uname -a\necho second",
-        "output": "等待命令返回…",
-        "_live_round": 2,
-        "_live_ops": 3,
-    }
-    chunk = telegram_chat.output_chunks(running_op)[0]
-    assert chunk.startswith("<blockquote expandable><b>⚪ run-x · 执行中</b> · 1 行")
-    assert "第 2 轮 · 3 个操作" in chunk
-    assert "<code>uname -a</code>" in chunk
-
-    rich = "".join(telegram_rich.output_rich(running_op))
-    assert "第 2 轮 · 3 个操作" in rich
-    assert "<code>uname -a</code>" in rich
-
-    done_op = {
-        "kind": "run",
-        "success": True,
-        "command": "python3 -c 'print(123)'",
-        "elapsed_seconds": 0.42,
-        "output": "123",
-    }
-    done_chunk = telegram_chat.output_chunks(done_op)[0]
-    assert done_chunk.startswith("<blockquote expandable><b>🟢 run-x · 输出</b> · 1 行")
-    assert "0.4s" in done_chunk
-    assert "<code>python3 -c" in done_chunk
-
-
-def test_telegram_skips_redundant_completed_round_status_only_on_telegram():
-    captured_displays = []
-
-    class FakeBot:
-        async def send_message(self, chat_id, text, **kwargs):
-            captured_displays.append((text, current_chat_display(), chat_payload({"text": text})))
-            return SimpleNamespace(chat_id=chat_id, message_id=len(captured_displays))
-
-    async def exercise():
-        turn = PresentationTurn("folded")
-        bot = PresentationBot(FakeBot(), turn)
-        with message_presentation({"kind": "agent_status"}):
-            await bot.send_message(chat_id=1, text="✅ Agent 第 1 轮 · 2 个操作已完成")
-        with message_presentation({"kind": "agent_status"}):
-            await bot.send_message(chat_id=1, text="⚠️ Agent 第 2 轮 · 处理失败，结果已保留")
-
-    asyncio.run(exercise())
-    assert len(captured_displays) == 2
-    # Normal completed round counter is skipped ONLY for Telegram (chat_payload -> None)
-    assert captured_displays[0][0] == "Agent 第 1 轮 · 2 个操作"
-    assert captured_displays[0][1].get("skip") is True
-    assert captured_displays[0][2] is None
-    # Failure/stop status is NEVER skipped
-    assert "处理失败" in captured_displays[1][0]
-    assert captured_displays[1][1].get("skip") is not True
-    assert captured_displays[1][2] is not None
-
-
-def test_parallel_tool_calls_merge_into_single_compact_block_for_telegram_and_cli():
+def test_parallel_tool_calls_merge_into_single_compact_block_for_cli_and_tui():
     calls = [
         {"id": "c1", "name": "exec_command", "arguments": {"command": "uname -a"}},
         {"id": "c2", "name": "read_file", "arguments": {"path": "README.md"}},
@@ -79,17 +14,6 @@ def test_parallel_tool_calls_merge_into_single_compact_block_for_telegram_and_cl
         {"native_call_id": "c3", "state": "running"},
     ]
 
-    # Telegram rich_calls: prose stays visible outside, 3 parallel calls merge into 1 expandable quote
-    rich, fallback = native_rendering.rich_calls("先查一下环境：", calls)
-    rich_joined = "".join(rich)
-    fb_joined = "".join(fallback)
-    assert "先查一下环境：" in rich_joined
-    assert rich_joined.count("<blockquote expandable>") == 1
-    assert "已调用 3 个操作" in rich_joined
-    assert "run-x / read-x" in rich_joined
-    assert fb_joined.count("<blockquote expandable>") == 1
-
-    # CLI cli_html: prose stays visible, 3 calls merge into 1 data-compact="1" foldable block
     cli_out = native_rendering.cli_html("先查一下环境：", calls, lambda s: s, ops)
     assert "先查一下环境：" in cli_out
     assert cli_out.count("<blockquote expandable") == 1

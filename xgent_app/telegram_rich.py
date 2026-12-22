@@ -410,7 +410,6 @@ def legacy_chunks(text, *, generating=False):
 
 
 def output_rich(operation):
-    from .telegram_chat import operation_header_meta
     from .web_display import PROTOCOL_NAMES, operation_state
     state = operation_state(operation)
     protocol = operation.get('protocol_name') or PROTOCOL_NAMES.get(operation.get('kind'), 'run-x')
@@ -419,8 +418,7 @@ def output_rich(operation):
              'success': '输出'}.get(state, '输出 · 未确认')
     body = str(operation.get('output') or operation.get('notice') or '(无输出)')
     preview, note = ProtocolParser._telegram_preview(body)
-    meta = operation_header_meta(operation, state=state)
-    header = '<b>' + escape(dot + ' ' + protocol + ' · ' + label) + '</b> · ' + str(body.count('\n') + 1) + ' 行' + meta + '<br>'
+    header = '<b>' + escape(dot + ' ' + protocol + ' · ' + label) + '</b> · ' + str(body.count('\n') + 1) + ' 行<br>'
     path = operation.get('output_path')
     suffix = ((' · ' if note else '<br>') + '存档：' + escape(str(path), quote=False)) if path else ''
     return split_blocks([Block('blockquote', {'expandable': True}, children=[

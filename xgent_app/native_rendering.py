@@ -28,36 +28,16 @@ def rich_calls(text, calls, *, details=''):
     from .web_history import _section_ns
     namespace = _section_ns()
     legacy = namespace['markdown_to_telegram_html'](str(text)) if namespace and text else html.escape(str(text or ''))
-    tool_entries = []
     for call in calls:
         block = tool_calls.display_operation(call)
         if block['type']=='render':
-            blocks.append(Block(text='渲染页面',inline=True));legacy+=('\n' if legacy else '')+'渲染页面';continue
+            blocks.append(Block(text='渲染页面',inline=True));legacy+='\n渲染页面';continue
         if block['type']=='over':
             continue
         name = 'file-x' if block['type'] == 'file_base64' else block['type'] + '-x'
-        tool_entries.append((name, str(block.get('body') or ''), str(block.get('path') or '')))
-    if len(tool_entries) == 1:
-        name, body, path = tool_entries[0]
+        body = block['body']
         preview, note = ProtocolParser._telegram_preview(body)
-        snip = _one_line_preview(body, path, 42)
-        snip_html = (' · <code>' + html.escape(snip) + '</code>') if snip else ''
-        header = '<b>' + html.escape(name) + '</b> · ' + str(body.count('\n') + 1) + ' 行' + snip_html + '<br>'
-        blocks.append(Block('blockquote', {'expandable': True}, children=[
-            Block(text=header, inline=True), Block('code', children=[Block(text=preview, inline=True)]), Block(text=note, inline=True)]))
-        legacy += ('\n' if legacy else '') + '<blockquote expandable>' + header.replace('<br>', '\n') + '<code>' + preview + '</code>' + note + '</blockquote>'
-    elif len(tool_entries) >= 2:
-        combined_lines = []
-        unique_names = []
-        for idx, (name, body, path) in enumerate(tool_entries, 1):
-            if name not in unique_names:
-                unique_names.append(name)
-            snip = _one_line_preview(body, path, 64)
-            combined_lines.append(f'{idx}. {name}' + (f'  {snip}' if snip else ''))
-        combined_text = '\n'.join(combined_lines)
-        preview, note = ProtocolParser._telegram_preview(combined_text)
-        summary_names = ' / '.join(unique_names[:3]) + (' 等' if len(unique_names) > 3 else '')
-        header = f'<b>⚙️ 已调用 {len(tool_entries)} 个操作 · {html.escape(summary_names)}</b><br>'
+        header = '<b>' + html.escape(name) + '</b> · ' + str(body.count('\n') + 1) + ' 行<br>'
         blocks.append(Block('blockquote', {'expandable': True}, children=[
             Block(text=header, inline=True), Block('code', children=[Block(text=preview, inline=True)]), Block(text=note, inline=True)]))
         legacy += ('\n' if legacy else '') + '<blockquote expandable>' + header.replace('<br>', '\n') + '<code>' + preview + '</code>' + note + '</blockquote>'
