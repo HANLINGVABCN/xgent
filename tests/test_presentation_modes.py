@@ -201,6 +201,9 @@ def test_browser_retired_mode_events_preserve_expansion_and_reject_stale_snapsho
             page.goto(base+'/#/chat?conversation=global_memory')
             page.locator('.token-hud').first.wait_for()
             assert page.locator('.msg-row').count()==5
+            inline_toggle=page.locator('.inline-command-toggle')
+            if inline_toggle.count():
+                inline_toggle.first.click()
             command=page.locator('blockquote.execution-block').first
             assert not command.locator('pre').is_visible()
             command.locator('.pb-toggle').click()

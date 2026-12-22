@@ -41,14 +41,15 @@ from .cli_render import (
     terminal_size,
     wrap_line,
     split_control_buttons,
+    _ANSI_RE,
     _FOLD_HEADER_RE as _HEADER_RE,
 )
 
-_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 # 折叠块头正则单一真源在 cli_render._FOLD_HEADER_RE，这里直接复用（原先两处
 # 各自 re.compile 同一份字面，改一处漏一处就会失步）。
 # 「已折叠 K 行」纯文字标签
 _FOLDED_LABEL_RE = re.compile(r"^已折叠\s*\d+\s*行$")
+_COMPACT_ROUND_RE = re.compile(r"^Agent 第 \d+ 轮(?: · \d+ 个操作)?$")
 
 # 折叠块目标：(message_id, block_index)。None = 不是折叠块。
 ToggleTarget = Optional[Tuple[int, int]]
@@ -505,6 +506,11 @@ class TuiMessageRenderer(MessageRenderer):
         pal = self.palette
         if style == "token":
             return [pal.paint(_strip_ansi(line), pal.muted) for line in lines]
+        if not menu_buttons and not hints:
+            if style == "system" and len(lines) == 1 and _COMPACT_ROUND_RE.match(_strip_ansi(lines[0]).strip()):
+                return ["  " + pal.paint("└ " + _strip_ansi(lines[0]).strip(), pal.muted)]
+            if style == "cmd" and lines and _is_fold_header(lines[0]):
+                return lines
         color = pal.accent if style == "ai" else ""
         return [pal.paint(title, color, pal.bold)] + lines
 
@@ -678,6 +684,10 @@ class PtScreen:
     def print_block(self, lines: Sequence[str], message_id: Optional[int] = None,
                     leading_blank: bool = True) -> None:
         cid, model = self._target()
+        if leading_blank and lines and model.messages:
+            first_plain = _strip_ansi(lines[0]).strip()
+            if first_plain.startswith("└ Agent 第 ") or _is_fold_header(lines[0]):
+                leading_blank = False
         model.upsert(message_id, list(lines), leading_blank)
         if self.conversation_routing:
             from xgent_app.conversations import current_scope

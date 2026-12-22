@@ -179,8 +179,15 @@ class PresentationBot:
         operation = self.turn.active_operation
         if not operation or operation.get('kind') != 'run':
             return
+        live_op = {
+            **operation,
+            'running': True,
+            'output': '等待命令返回…',
+            '_live_round': max(1, len(self.turn.replies)),
+            '_live_ops': max(1, len(self.turn.operations)),
+        }
         with message_presentation({'kind': 'agent_result', 'mode': self.turn.mode, 'transient': True,
-                'telegram_operation': {**operation, 'running': True, 'output': '等待命令返回…'}}):
+                'telegram_operation': live_op}):
             message = await self.send_message(chat_id=chat_id,
                 text=operation_html({'kind': 'run', 'running': True, 'notice': '等待命令返回…'}),
                 parse_mode='HTML', reply_markup=reply_markup)
@@ -190,6 +197,8 @@ class PresentationBot:
     def _telegram_hint(self, hint, kind, previous=None):
         hint = dict(hint)
         display = {'compact_chat': True, **hint.get('telegram_display', {})}
+        if hint.pop('_skip_telegram_round', False) and 'skip' not in display:
+            display['skip'] = True
         if previous is not None and previous.telegram_complete:
             display['remove_stop'] = True
         chunks = None
@@ -200,8 +209,16 @@ class PresentationBot:
                 and 'text' not in display and not display.get('skip')):
             from .telegram_chat import output_chunks
             from .web_display import operation_state
-            chunks = output_chunks(operation)
-            display.update(text=chunks[0], parse_mode='HTML', remove_stop=operation_state(operation) != 'running')
+            op_for_tg = operation
+            if operation_state(operation) == 'running' and '_live_round' not in operation:
+                op_for_tg = {
+                    **operation,
+                    '_live_round': max(1, len(self.turn.replies)),
+                    '_live_ops': max(1, len(self.turn.operations)),
+                }
+                hint['telegram_operation'] = op_for_tg
+            chunks = output_chunks(op_for_tg)
+            display.update(text=chunks[0], parse_mode='HTML', remove_stop=operation_state(op_for_tg) != 'running')
         hint['telegram_display'] = display
         spec = self._native_spec(hint, kind, previous, chunks)
         if spec:
@@ -416,6 +433,9 @@ class PresentationBot:
         elif (kind == 'agent_status' and record_ids.get(kind)
               and getattr(self.turn, 'record_contents', {}).get(kind) == str(text)):
             hint['record_id'] = record_ids[kind]
+        if kind == 'agent_status' and not reply_markup and compact_agent_round_status(prepared) == prepared:
+            # Redundant round-count bubbles clutter Telegram; round totals live in operation headers & final summary.
+            hint['_skip_telegram_round'] = True
         hint, telegram_chunks = self._telegram_hint(hint, kind)
         progress = self.turn.operation_messages.get(op.get('sequence')) if op else None
         if (kind == 'agent_result' and progress is not None and not progress.finalized
