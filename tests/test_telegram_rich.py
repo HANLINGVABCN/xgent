@@ -104,3 +104,52 @@ def test_deep_lists_and_many_rows_stay_inside_native_limits():
     for chunk in chunks:
         parsed(chunk)
         assert chunk.count('<tr>') < BLOCK_BUDGET
+
+
+def test_block_math_without_blank_line_and_matrix_equals_render_cleanly():
+    raw = (
+        '行内公式：$V_{\\text{dog}}$，以及 \\(\\alpha + \\beta\\)。\n\n'
+        '块级复杂公式测试：\n'
+        '$$\n'
+        '\\oint_{\\partial \\Omega} \\mathbf{F} \\cdot d\\mathbf{r} = \\iint_{\\Omega} (\\nabla \\times \\mathbf{B}) \\cdot d\\mathbf{S}\n'
+        '$$\n\n'
+        '再来一个高维矩阵变换：\n'
+        '$$\n'
+        '\\begin{bmatrix}\n'
+        'x_{\\text{狗}} \\\\\n'
+        'y_{\\text{大便}}\n'
+        '\\end{bmatrix}\n'
+        '=\n'
+        '\\begin{pmatrix}\n'
+        '\\cos\\theta & -\\sin\\theta \\\\\n'
+        '\\sin\\theta & \\cos\\theta\n'
+        '\\end{pmatrix}\n'
+        '$$\n\n'
+        '单行紧跟公式：\n'
+        '$$E = mc^2$$\n'
+        '句中双美元 $$a^2 + b^2 = c^2$$ 和方括号块公式：\n'
+        '\\[\n'
+        '\\sum_{k=1}^{n} k = \\frac{n(n+1)}{2}\n'
+        '\\]\n\n'
+        '代码里的原样保留：`$$not_math$$`\n'
+        '```latex\n'
+        '$$\n'
+        'x \\\\ y\n'
+        '$$\n'
+        '```\n'
+    )
+    value = ''.join(render_rich(raw))
+    parsed(value)
+    assert '<h1>' not in value, value
+    assert '$<tg-math>' not in value and '</tg-math>$' not in value, value
+    assert '<tg-math>V_{\\text{dog}}</tg-math>' in value
+    assert '<tg-math>\\alpha + \\beta</tg-math>' in value
+    assert '<tg-math>a^2 + b^2 = c^2</tg-math>' in value
+    blocks = re.findall(r'<tg-math-block>(.*?)</tg-math-block>', value, re.S)
+    assert len(blocks) == 4, blocks
+    assert '\\oint_{\\partial \\Omega}' in blocks[0]
+    assert 'x_{\\text{狗}} \\\\' in blocks[1] and '\n=\n' in blocks[1]
+    assert blocks[2] == 'E = mc^2'
+    assert '\\sum_{k=1}^{n} k' in blocks[3]
+    assert '<code>$$not_math$$</code>' in value
+    assert '<code class="language-latex">$$\nx \\\\ y\n$$\n</code>' in value

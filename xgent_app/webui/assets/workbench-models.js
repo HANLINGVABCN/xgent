@@ -151,6 +151,53 @@ export function createViews(context) {
     const candidates=el('div',{class:'wb-model-candidates'});
     const formTestOut=el('div',{class:'v3-provider-test-result','aria-live':'polite'});
     let lastFetchedModels=null,lastFetchedSig='';
+    let candidatePicker=null;
+    const parseModels=raw=>String(raw||'').split('\n').map(s=>s.trim()).filter(Boolean);
+    const getUnappliedCandidateDiff=()=>{
+      if(!candidatePicker||!candidatePicker.touched)return null;
+      const existing=parseModels(form.elements.models.value);
+      const currentInCandidates=new Set(existing.filter(m=>candidatePicker.candidateSet.has(m)));
+      const checked=[...candidatePicker.choices.querySelectorAll('input:checked')].map(i=>i.name);
+      const checkedSet=new Set(checked);
+      const added=checked.filter(m=>!currentInCandidates.has(m));
+      const removed=[...currentInCandidates].filter(m=>!checkedSet.has(m));
+      if(!added.length&&!removed.length)return null;
+      return {added,removed,checked};
+    };
+    const syncApplyHighlight=()=>{
+      if(!candidatePicker?.applyBtn)return;
+      candidatePicker.applyBtn.classList.toggle('is-pending',Boolean(getUnappliedCandidateDiff()));
+    };
+    const promptUnappliedCandidates=diff=>new Promise(resolve=>{
+      const parts=[];
+      if(diff.added.length)parts.push(`新增勾选 ${diff.added.length} 个`);
+      if(diff.removed.length)parts.push(`取消勾选 ${diff.removed.length} 个`);
+      const modal=el('dialog',{class:'wb-subdialog','aria-labelledby':'wb-unapplied-title'});
+      let settled=false;
+      const finish=choice=>{
+        if(settled)return;
+        settled=true;
+        modal.close();
+        resolve(choice);
+      };
+      const cancelBtn=button('取消',()=>finish('cancel'));
+      const saveAsIsBtn=button('不应用直接保存',()=>finish('skip'));
+      const applySaveBtn=button('应用并保存',()=>finish('apply'),'primary');
+      modal.append(
+        el('header',{},el('h3',{id:'wb-unapplied-title'},'候选模型尚未应用到列表')),
+        el('div',{class:'wb-subdialog-body'},
+          el('p',{},`你修改了候选模型的勾选状态（${parts.join('，')}），但还没有点击「应用到列表」。保存配置前是否先应用这些勾选？`),
+          el('p',{class:'wb-note'},'选择「应用并保存」会保留未在候选列表中的手动填写模型，并立即保存配置。'),
+          actions(cancelBtn,saveAsIsBtn,applySaveBtn)
+        )
+      );
+      modal.addEventListener('cancel',e=>{e.preventDefault();finish('cancel');});
+      modal.addEventListener('click',e=>{if(e.target===modal)finish('cancel');});
+      modal.addEventListener('close',()=>{modal.remove();if(!settled){settled=true;resolve('cancel');}},{once:true});
+      document.body.append(modal);
+      modal.showModal();
+      applySaveBtn.focus();
+    });
     const buildConnection=()=>{
       const values=formData(form);
       const connection={name:values.name.trim()||provider?.name||'新提供商',base_url:values.base_url,api_format:values.api_format,clear_key:!!values.clear_key};
@@ -159,7 +206,7 @@ export function createViews(context) {
       return {values,connection};
     };
     const fetchBtn=button('拉取候选模型',async()=>{
-      fetchBtn.disabled=true;fetchBtn.textContent='正在连接…';candidates.replaceChildren();
+      fetchBtn.disabled=true;fetchBtn.textContent='正在连接…';candidates.replaceChildren();candidatePicker=null;
       try{
         const {connection}=buildConnection();
         const d=await wb('providers/fetch',{data:{name:provider?.name,connection}});
@@ -167,7 +214,7 @@ export function createViews(context) {
           lastFetchedModels=[...d.models];
           lastFetchedSig=`${connection.base_url.trim()}|${connection.api_format}`;
         }
-        const choices=el('div',{class:'wb-candidate-list'});const selected=new Set(form.elements.models.value.split('\n').map(s=>s.trim()).filter(Boolean));
+        const choices=el('div',{class:'wb-candidate-list'});const selected=new Set(parseModels(form.elements.models.value));
         const candidateSet=new Set(d.models);
         d.models.forEach(model=>choices.append(check(model,model,selected.has(model))));
         const heading=el('h3',{},`${d.models.length} 个候选模型`);
@@ -176,22 +223,28 @@ export function createViews(context) {
           const visible=choices.querySelectorAll('label:not([hidden])').length;
           const checkedCount=choices.querySelectorAll('input:checked').length;
           heading.textContent=visible<total?`${visible} / ${total} 个候选模型（已选 ${checkedCount}）`:`${total} 个候选模型（已选 ${checkedCount}）`;
+          syncApplyHighlight();
         };
-        choices.onchange=updateSummary;
+        const applyCandidates=()=>{
+          const existing=parseModels(form.elements.models.value);
+          const manualOnly=existing.filter(m=>!candidateSet.has(m));
+          const checked=[...choices.querySelectorAll('input:checked')].map(i=>i.name);
+          form.elements.models.value=[...new Set([...manualOnly,...checked])].join('\n');state.dirty=true;
+          if(candidatePicker)candidatePicker.touched=false;
+          syncApplyHighlight();
+          inlineState(candidates,manualOnly.length?`已应用 ${checked.length} 个候选模型（并保留 ${manualOnly.length} 个手动模型），保存配置后生效。`:`已应用 ${checked.length} 个模型到编辑列表，保存配置后生效。`);
+        };
+        const applyBtn=button('应用到列表',applyCandidates);
+        candidatePicker={choices,candidateSet,touched:false,applyCandidates,applyBtn};
+        choices.onchange=()=>{candidatePicker.touched=true;updateSummary();};
         const search=el('input',{type:'search',placeholder:'筛选候选模型','aria-label':'筛选候选模型'});
         search.oninput=()=>{choices.querySelectorAll('label').forEach(l=>l.hidden=!l.textContent.toLowerCase().includes(search.value.toLowerCase()));updateSummary();};
         updateSummary();
         candidates.append(heading,el('p',{class:'wb-note'},'使用当前表单的连接信息拉取。应用到列表会保留未在候选列表中的手动填写模型，保存配置生效。'),search,choices,
           actions(
-            button('全选可见',()=>{choices.querySelectorAll('label:not([hidden]) input').forEach(i=>i.checked=true);updateSummary();}),
-            button('取消可见',()=>{choices.querySelectorAll('label:not([hidden]) input').forEach(i=>i.checked=false);updateSummary();}),
-            button('应用到列表',()=>{
-              const existing=form.elements.models.value.split('\n').map(s=>s.trim()).filter(Boolean);
-              const manualOnly=existing.filter(m=>!candidateSet.has(m));
-              const checked=[...choices.querySelectorAll('input:checked')].map(i=>i.name);
-              form.elements.models.value=[...new Set([...manualOnly,...checked])].join('\n');state.dirty=true;
-              inlineState(candidates,manualOnly.length?`已应用 ${checked.length} 个候选模型（并保留 ${manualOnly.length} 个手动模型），保存配置后生效。`:`已应用 ${checked.length} 个模型到编辑列表，保存配置后生效。`);
-            })
+            button('全选可见',()=>{choices.querySelectorAll('label:not([hidden]) input').forEach(i=>i.checked=true);candidatePicker.touched=true;state.dirty=true;updateSummary();}),
+            button('取消可见',()=>{choices.querySelectorAll('label:not([hidden]) input').forEach(i=>i.checked=false);candidatePicker.touched=true;state.dirty=true;updateSummary();}),
+            applyBtn
           ));
       }catch(e){showError(candidates,e);}finally{fetchBtn.disabled=false;fetchBtn.textContent='拉取候选模型';}});
     const formTestBtn=button('测试模型连通性',async()=>{
@@ -210,12 +263,23 @@ export function createViews(context) {
     formTestBtn.title='使用当前表单连接和模型列表第 1 行发送真实短对话测速';
     form.append(actions(fetchBtn,formTestBtn),formTestOut,candidates);
     form.append(el('p',{class:'wb-note'},'删除当前正在使用的模型会清除对应默认选择，需要重新指定。'),actions(button('取消',closeDialog),el('button',{class:'wb-btn primary',type:'submit'},'保存配置')));
-    dirtyForm(form);if(isClone)state.dirty=true;form.onsubmit=e=>{e.preventDefault();submit(form,async d=>{
-      const data={...d,create:!provider,original_name:provider?.name,models:d.models.split('\n').map(v=>v.trim()).filter(Boolean)};
-      if(!d.api_key)delete data.api_key;
-      if(lastFetchedModels&&lastFetchedSig===`${(d.base_url||'').trim()}|${d.api_format}`)data.fetched_models=lastFetchedModels;
-      await wb('providers/save',{data});form.elements.api_key.value='';state.dirty=false;closeDialog();await refreshBootstrap();await render();
-    });};dialog(provider?'编辑提供商':isClone?`复制提供商 · ${template.name}`:'添加提供商',form);
+    form.elements.models.addEventListener('input',syncApplyHighlight);
+    dirtyForm(form);if(isClone)state.dirty=true;form.onsubmit=async e=>{
+      e.preventDefault();
+      if(form.dataset.busy)return;
+      const diff=getUnappliedCandidateDiff();
+      if(diff){
+        const choice=await promptUnappliedCandidates(diff);
+        if(choice==='cancel')return;
+        if(choice==='apply')candidatePicker?.applyCandidates();
+      }
+      submit(form,async d=>{
+        const data={...d,create:!provider,original_name:provider?.name,models:parseModels(d.models)};
+        if(!d.api_key)delete data.api_key;
+        if(lastFetchedModels&&lastFetchedSig===`${(d.base_url||'').trim()}|${d.api_format}`)data.fetched_models=lastFetchedModels;
+        await wb('providers/save',{data});form.elements.api_key.value='';state.dirty=false;closeDialog();await refreshBootstrap();await render();
+      });
+    };dialog(provider?'编辑提供商':isClone?`复制提供商 · ${template.name}`:'添加提供商',form);
   }
 
   function importExport(){

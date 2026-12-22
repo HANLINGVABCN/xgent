@@ -429,7 +429,13 @@ def markdown_to_telegram_html(text: str, *, generating: bool = False) -> str:
     支持：代码块、行内代码、粗体、斜体、删除线、链接、标题、引用、列表。
     自动处理不完整的 Markdown（用于流式输出中尚未闭合的标记）。
     """
-    from xgent_app.visual_pages import scan_pages, telegram_page_block, telegram_page_summary
+    from xgent_app.visual_pages import (
+        scan_mermaid_parts,
+        scan_pages,
+        telegram_mermaid_block,
+        telegram_page_block,
+        telegram_page_summary,
+    )
 
     parts = scan_pages(text, generating=generating)
     if any(part['kind'] != 'text' for part in parts):
@@ -439,6 +445,19 @@ def markdown_to_telegram_html(text: str, *, generating: bool = False) -> str:
                 rendered.append(telegram_page_block(part))
             elif part['kind'] == 'pending':
                 rendered.append(telegram_page_summary(part, pending=True))
+            else:
+                piece = markdown_to_telegram_html(part['text'], generating=generating)
+                if piece.strip():
+                    rendered.append(piece.strip('\n'))
+        return '\n'.join(rendered)
+    mermaid_parts = scan_mermaid_parts(text, generating=generating)
+    if any(part['kind'] != 'text' for part in mermaid_parts):
+        rendered = []
+        for part in mermaid_parts:
+            if part['kind'] == 'mermaid_pending':
+                rendered.append(telegram_mermaid_block(part['code'], pending=True))
+            elif part['kind'] == 'mermaid':
+                rendered.append(telegram_mermaid_block(part['code'], pending=False))
             else:
                 piece = markdown_to_telegram_html(part['text'], generating=generating)
                 if piece.strip():

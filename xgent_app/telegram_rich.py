@@ -49,7 +49,200 @@ class Block:
 
 def _parser():
     return (MarkdownIt('commonmark', {'html': False, 'maxNesting': 1024}).enable(['table', 'strikethrough'])
-            .use(dollarmath_plugin).use(footnote_plugin).use(tasklists_plugin))
+            .use(dollarmath_plugin, double_inline=True).use(footnote_plugin).use(tasklists_plugin))
+
+
+def _is_escaped(text: str, pos: int) -> bool:
+    backslashes = 0
+    idx = pos - 1
+    while idx >= 0 and text[idx] == '\\':
+        backslashes += 1
+        idx -= 1
+    return (backslashes & 1) == 1
+
+
+def _find_unescaped(text: str, needle: str, start: int) -> int:
+    pos = start
+    n = len(text)
+    while pos < n:
+        idx = text.find(needle, pos)
+        if idx < 0:
+            return -1
+        if not _is_escaped(text, idx):
+            return idx
+        pos = idx + len(needle)
+    return -1
+
+
+def _normalize_rich_math_chunk(chunk: str) -> str:
+    """Isolate block math ($$...$$ and \\[...\\]) with blank lines so markdown-it
+    never lets paragraph text or standalone '=' / '-' lines break display formulas,
+    and convert LaTeX inline \\(...\\) to $...$."""
+    if '$' not in chunk and '\\[' not in chunk and '\\(' not in chunk:
+        return chunk
+    out: list[str] = []
+    i = 0
+    n = len(chunk)
+    plain_start = 0
+
+    def emit_plain(end: int) -> None:
+        if end > plain_start:
+            out.append(chunk[plain_start:end])
+
+    def emit_block_math(inner: str, open_pos: int, close_end: int) -> None:
+        emit_plain(open_pos)
+        prefix = ''.join(out)
+        if prefix and not prefix.endswith('\n\n'):
+            out.append('\n' if prefix.endswith('\n') else '\n\n')
+        out.append('$$\n' + inner.strip() + '\n$$')
+        tail = chunk[close_end:]
+        if tail and not tail.startswith('\n\n'):
+            out.append('\n' if tail.startswith('\n') else '\n\n')
+
+    while i < n:
+        ch = chunk[i]
+        # LaTeX \[...\] (display) and \(...\) (inline)
+        if ch == '\\' and not _is_escaped(chunk, i) and i + 1 < n:
+            nxt = chunk[i + 1]
+            if nxt == '[':
+                close_at = _find_unescaped(chunk, '\\]', i + 2)
+                if close_at > i + 2:
+                    inner = chunk[i + 2:close_at]
+                    if inner.strip():
+                        line_start = chunk.rfind('\n', 0, i) + 1
+                        if not re.match(r'[ \t]*>', chunk[line_start:i + 1]):
+                            emit_block_math(inner, i, close_at + 2)
+                            i = close_at + 2
+                            plain_start = i
+                            continue
+            elif nxt == '(':
+                close_at = _find_unescaped(chunk, '\\)', i + 2)
+                if close_at > i + 2:
+                    inner = chunk[i + 2:close_at]
+                    stripped = inner.strip()
+                    if stripped and '\n\n' not in inner and _find_unescaped(stripped, '$', 0) < 0:
+                        emit_plain(i)
+                        out.append('$' + stripped + '$')
+                        i = close_at + 2
+                        plain_start = i
+                        continue
+            i += 1
+            continue
+
+        # $$...$$ block math (skip $$$+ runs)
+        if ch == '$' and i + 1 < n and chunk[i + 1] == '$' and not _is_escaped(chunk, i):
+            run = 0
+            while i + run < n and chunk[i + run] == '$':
+                run += 1
+            if run != 2:
+                i += run
+                continue
+            close_at = _find_unescaped(chunk, '$$', i + 2)
+            while close_at >= 0 and close_at + 2 < n and chunk[close_at + 2] == '$':
+                skip = close_at
+                while skip < n and chunk[skip] == '$':
+                    skip += 1
+                close_at = _find_unescaped(chunk, '$$', skip)
+            if close_at > i + 2:
+                inner = chunk[i + 2:close_at]
+                if inner.strip():
+                    line_start = chunk.rfind('\n', 0, i) + 1
+                    line_end = chunk.find('\n', close_at + 2)
+                    if line_end < 0:
+                        line_end = n
+                    before_on_line = chunk[line_start:i]
+                    after_on_line = chunk[close_at + 2:line_end]
+                    in_quote = bool(re.match(r'[ \t]*>', before_on_line))
+                    is_block = ('\n' in inner) or (not before_on_line.strip() and not after_on_line.strip())
+                    if is_block and not in_quote:
+                        emit_block_math(inner, i, close_at + 2)
+                        i = close_at + 2
+                        plain_start = i
+                        continue
+                # Inline $$...$$: advance past the closing $$ so inner chars aren't rescanned
+                i = close_at + 2
+                continue
+            i += 2
+            continue
+
+        i += 1
+
+    emit_plain(n)
+    return ''.join(out)
+
+
+def _normalize_rich_math(text: str) -> str:
+    """Normalize display/inline math outside fenced code blocks and inline code spans."""
+    src = str(text or '')
+    if '$' not in src and '\\[' not in src and '\\(' not in src:
+        return src
+    out: list[str] = []
+    i = 0
+    n = len(src)
+    buf_start = 0
+
+    def flush(end: int) -> None:
+        if end > buf_start:
+            out.append(_normalize_rich_math_chunk(src[buf_start:end]))
+
+    while i < n:
+        # Skip fenced code blocks (``` or ~~~) at line start
+        if i == 0 or src[i - 1] == '\n':
+            spaces = 0
+            while i + spaces < n and src[i + spaces] == ' ' and spaces < 3:
+                spaces += 1
+            if i + spaces < n and src[i + spaces] in ('`', '~'):
+                fch = src[i + spaces]
+                flen = 0
+                while i + spaces + flen < n and src[i + spaces + flen] == fch:
+                    flen += 1
+                if flen >= 3:
+                    flush(i)
+                    nl = src.find('\n', i + spaces + flen)
+                    scan = n if nl < 0 else nl + 1
+                    fence_end = n
+                    close_re = re.compile(r'^ {0,3}' + re.escape(fch) + '{' + str(flen) + r',}\s*$')
+                    while scan < n:
+                        next_nl = src.find('\n', scan)
+                        line_end = n if next_nl < 0 else next_nl
+                        if close_re.match(src[scan:line_end].rstrip('\r')):
+                            fence_end = n if next_nl < 0 else next_nl + 1
+                            break
+                        scan = n if next_nl < 0 else next_nl + 1
+                    out.append(src[i:fence_end])
+                    i = fence_end
+                    buf_start = i
+                    continue
+        # Skip inline code spans `...`
+        if src[i] == '`' and not _is_escaped(src, i):
+            ticks = 0
+            while i + ticks < n and src[i + ticks] == '`':
+                ticks += 1
+            k = i + ticks
+            matched = -1
+            while k < n:
+                if src[k] == '`':
+                    run = 0
+                    while k + run < n and src[k + run] == '`':
+                        run += 1
+                    if run == ticks:
+                        matched = k + run
+                        break
+                    k += run
+                    continue
+                k += 1
+            if matched > 0:
+                flush(i)
+                out.append(src[i:matched])
+                i = matched
+                buf_start = i
+                continue
+            i += ticks
+            continue
+        i += 1
+
+    flush(n)
+    return ''.join(out)
 
 
 def inline_html(tokens):
@@ -64,7 +257,7 @@ def inline_html(tokens):
             result.append('<code>' + escape(token.content, quote=False) + '</code>')
         elif kind in {'softbreak', 'hardbreak'}:
             result.append('<br>')
-        elif kind == 'math_inline':
+        elif kind in {'math_inline', 'math_inline_double'}:
             result.append('<tg-math>' + escape(token.content, quote=False) + '</tg-math>')
         elif kind == 'footnote_ref':
             index = int(token.meta['id']) + 1
@@ -103,7 +296,7 @@ def inline_html(tokens):
 def markdown_blocks(text):
     root = Block()
     stack = [root]
-    for token in _parser().parse(str(text)):
+    for token in _parser().parse(_normalize_rich_math(text)):
         kind = token.type
         if kind == 'inline':
             stack[-1].children.append(Block(text=inline_html(token.children), inline=True))
@@ -124,7 +317,7 @@ def markdown_blocks(text):
                 code.attrs['class'] = 'language-' + language
             stack[-1].children.append(Block('pre', children=[code]))
         elif kind == 'math_block':
-            stack[-1].children.append(Block('tg-math-block', text=token.content))
+            stack[-1].children.append(Block('tg-math-block', text=token.content.strip()))
         elif kind == 'hr':
             stack[-1].children.append(Block(text='<hr>', inline=True))
         elif kind == 'footnote_block_open':

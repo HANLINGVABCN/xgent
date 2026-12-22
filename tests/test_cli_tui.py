@@ -211,6 +211,37 @@ class SlashAndHintTests(unittest.TestCase):
         self.assertIn("y 复制", cli_tui.hint_text("browse"))
         self.assertIn("再按一次", cli_tui.hint_text("exit"))
 
+    def test_active_completion_index_defaults_to_first_item(self):
+        from types import SimpleNamespace
+        self.assertIsNone(cli_tui._active_completion_index(None))
+        self.assertIsNone(cli_tui._active_completion_index(SimpleNamespace(completions=[], complete_index=None)))
+        self.assertEqual(0, cli_tui._active_completion_index(SimpleNamespace(completions=["a", "b"], complete_index=None)))
+        self.assertEqual(1, cli_tui._active_completion_index(SimpleNamespace(completions=["a", "b"], complete_index=1)))
+        self.assertEqual(0, cli_tui._active_completion_index(SimpleNamespace(completions=["a", "b"], complete_index=9)))
+
+    def test_completion_menu_style_overrides_default_light_gray_with_dark_theme(self):
+        if importlib.util.find_spec("prompt_toolkit") is None:
+            self.skipTest("prompt_toolkit 未安装")
+        from prompt_toolkit.styles import Style, default_ui_style, merge_styles
+
+        merged = merge_styles([default_ui_style(), Style.from_dict(cli_tui._TUI_STYLE_DICT)])
+        base = merged.get_attrs_for_style_str("class:completion-menu class:completion-menu.completion")
+        cur = merged.get_attrs_for_style_str("class:completion-menu class:completion-menu.completion.current")
+        meta = merged.get_attrs_for_style_str("class:completion-menu class:completion-menu.meta.completion")
+        meta_cur = merged.get_attrs_for_style_str("class:completion-menu class:completion-menu.meta.completion.current")
+        sb_bg = merged.get_attrs_for_style_str("class:completion-menu class:scrollbar.background")
+
+        self.assertEqual("121212", base.bgcolor)
+        self.assertEqual("d0d0d0", base.color)
+        self.assertEqual("303030", cur.bgcolor)
+        self.assertEqual("5fafff", cur.color)
+        self.assertTrue(cur.bold)
+        self.assertEqual("121212", meta.bgcolor)
+        self.assertEqual("8a8a8a", meta.color)
+        self.assertEqual("303030", meta_cur.bgcolor)
+        self.assertEqual("ffffff", meta_cur.color)
+        self.assertEqual("121212", sb_bg.bgcolor)
+
 
 class TuiEnabledTests(unittest.TestCase):
     def _run(self, env, stdin_tty=True, stdout_tty=True, pt_ok=True):
@@ -299,7 +330,11 @@ class PtEndToEndTests(unittest.TestCase):
             sent.append(text)
             return False
 
-        hooks = cli_tui.TuiHooks(dispatch=_dispatch, command_names=lambda: ("help", "hide"))
+        hooks = cli_tui.TuiHooks(
+            dispatch=_dispatch,
+            command_names=lambda: ("help", "hide"),
+            describe_command=lambda name: {"help": "查看帮助", "hide": "隐藏面板"}.get(name, ""),
+        )
 
         async def _drive():
             with create_pipe_input() as pinp:
@@ -453,6 +488,74 @@ class PtEndToEndTests(unittest.TestCase):
             await keys("\r", 0.3)
             self.assertEqual(["hello\n world"], sent)
             self.assertFalse(app.layout.has_focus(win))       # 发送后仍在输入框
+
+        self._run(scenario)
+
+    def test_slash_completion_menu_is_dark_defaults_to_first_and_preserves_typing(self):
+        async def scenario(screen, app, win, keys, sent):
+            def row_style_for(token):
+                last = app.renderer._last_screen
+                for _y, row in sorted(last.data_buffer.items()):
+                    cells = [cell for _x, cell in sorted(row.items())]
+                    line = "".join(cell.char for cell in cells)
+                    idx = line.find(token)
+                    if idx >= 0:
+                        return cells[idx].style
+                return None
+
+            # 输入 /h：菜单弹出即默认高亮首项 /help，输入框仍保留 /h
+            await keys("/h", 0.4)
+            self.assertEqual("/h", app.current_buffer.text)
+            state = app.current_buffer.complete_state
+            self.assertEqual(["/help", "/hide"], [c.text for c in state.completions])
+            help_style = row_style_for("/help")
+            hide_style = row_style_for("/hide")
+            self.assertIsNotNone(help_style)
+            self.assertIsNotNone(hide_style)
+            self.assertIn("completion-menu.completion.current", help_style)
+            self.assertIn("completion-menu.completion", hide_style)
+            self.assertNotIn("completion-menu.completion.current", hide_style)
+
+            # 继续输入 e：前缀正常收窄为 /he，不会被首项 /help 提前覆盖成 /helpe
+            await keys("e", 0.4)
+            self.assertEqual("/he", app.current_buffer.text)
+            self.assertEqual(["/help"], [c.text for c in app.current_buffer.complete_state.completions])
+
+            # 退格回 /h：菜单重新展示两项并继续默认高亮首项
+            await keys("\x7f", 0.4)
+            self.assertEqual("/h", app.current_buffer.text)
+            self.assertEqual(["/help", "/hide"], [c.text for c in app.current_buffer.complete_state.completions])
+            self.assertIn("completion-menu.completion.current", row_style_for("/help"))
+
+            # 直接回车：立即执行默认选中的第一项 /help
+            await keys("\r", 0.3)
+            self.assertEqual(["/help"], sent)
+            self.assertEqual("", app.current_buffer.text)
+
+            # 输入 /h 再按 ↓：高亮切到第二项 /hide，但不改写输入前缀；回车直接执行 /hide
+            await keys("/h", 0.4)
+            await keys("\x1b[B", 0.3)
+            self.assertEqual("/h", app.current_buffer.text)
+            self.assertEqual(1, app.current_buffer.complete_state.complete_index)
+            self.assertIn("completion-menu.completion.current", row_style_for("/hide"))
+            await keys("\r", 0.3)
+            self.assertEqual(["/help", "/hide"], sent)
+
+            # Tab：只填入当前选中命令不提交，方便继续补参数
+            await keys("/h", 0.4)
+            await keys("\t", 0.3)
+            self.assertEqual("/help", app.current_buffer.text)
+            self.assertIsNone(app.current_buffer.complete_state)
+            self.assertEqual(["/help", "/hide"], sent)
+            await keys(" 7\r", 0.3)
+            self.assertEqual(["/help", "/hide", "/help 7"], sent)
+
+            # Esc：关闭补全菜单并保留输入前缀
+            await keys("/h", 0.4)
+            await keys("\x1b", 0.8)
+            self.assertEqual("/h", app.current_buffer.text)
+            self.assertIsNone(app.current_buffer.complete_state)
+            app.current_buffer.reset()
 
         self._run(scenario)
 

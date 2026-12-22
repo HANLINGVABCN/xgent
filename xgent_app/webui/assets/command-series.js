@@ -252,7 +252,7 @@ export function installCommandSeries(log, {conversation, currentRun, captureAnch
       const isCurrent=!!(running&&group.members.some(row=>row.dataset.runId===running.run_id));
       const isDone=ended.has(group.owner)&&!isWaiting&&
         !(isCurrent&&!completed.has((running.conversation_id||conversation()||'global_memory')+':'+running.run_id));
-      const isLive=!isDone&&(isCurrent||!entry(group.replies[0])?.loadedFromHistory);
+      const isLive=!isDone&&!isWaiting&&(isCurrent||!entry(group.replies[0])?.loadedFromHistory);
       if(!isLive&&!isDone)continue;
       const first=group.replies[0];
       const key=group.owner+':'+(first.dataset.recordId||first.dataset.runId||first.dataset.turnId||group.replies.indexOf(first));
@@ -337,7 +337,7 @@ export function installCommandSeries(log, {conversation, currentRun, captureAnch
       const isDone=(ended.has(mixed.owner)||!!entry(row)?.loadedFromHistory)&&!isWaiting&&
         !(isCurrent&&!completed.has((running.conversation_id||conversation()||'global_memory')+':'+running.run_id));
       const hasRunningBlock=mixed.groups.some(g=>g.blocks.some(b=>b.dataset.state==='running'||b.dataset.state==='generating'));
-      const isLive=!isDone&&(isCurrent||!entry(row)?.loadedFromHistory||hasRunningBlock);
+      const isLive=!isDone&&!isWaiting&&(isCurrent||!entry(row)?.loadedFromHistory||hasRunningBlock);
       if(!isLive&&!isDone)continue;
       const rowKey=mixed.owner+':inline:'+(row.dataset.recordId||row.dataset.runId||row.dataset.turnId||'0');
       row.classList.add('has-inline-command-fold');

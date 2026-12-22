@@ -113,6 +113,8 @@ body:not([data-page="chat"]) #wb-chat,body:not([data-page="chat"]) #wb-shell>foo
 .wb-btn.primary:hover { background:var(--btn-primary-hover); border-color:var(--btn-primary-hover); }
 .wb-btn.danger { color:var(--danger); border-color:color-mix(in srgb,var(--danger) 32%,var(--line)); background:transparent; box-shadow:none; }
 .wb-btn.danger:hover { background:var(--danger-soft); border-color:var(--danger); }
+.wb-btn.is-pending { border-color:var(--accent); color:var(--accent); background:color-mix(in srgb,var(--accent) 8%,var(--surface)); }
+.wb-btn.is-pending:hover { background:color-mix(in srgb,var(--accent) 14%,var(--surface)); }
 .wb-btn .icon { width:14px; height:14px; }
 .link { display:inline; padding:0; border:0; background:none; text-align:left; color:var(--text); font:inherit; font-weight:620; cursor:pointer; }
 .link:hover { color:var(--accent); text-decoration:underline; text-underline-offset:3px; }
@@ -784,6 +786,17 @@ body.wb-detail-open { grid-template-columns:var(--sidebar) minmax(0,1fr) var(--d
 #wb-dialog h2 { margin:0; font-size:var(--font-md); font-weight:660; line-height:1.4; }
 #wb-dialog-body { padding:15px 18px; min-width:0; }
 #wb-dialog-body>form>.wb-actions:last-child { margin-top:13px; padding-top:11px; border-top:1px solid var(--line); justify-content:flex-end; }
+.wb-subdialog {
+  width:min(440px,calc(100vw - 32px)); margin:auto; padding:0; overflow:hidden;
+  border:1px solid var(--line-2); border-radius:14px; background:var(--surface); color:var(--text); box-shadow:var(--shadow-float);
+}
+.wb-subdialog[open] { animation:fade-in 140ms var(--ease); }
+.wb-subdialog::backdrop { background:color-mix(in srgb,var(--scrim) 72%,transparent); backdrop-filter:blur(2px); }
+.wb-subdialog>header { padding:14px 18px 10px; border-bottom:1px solid var(--line); }
+.wb-subdialog>header h3 { margin:0; font-size:var(--font-md); font-weight:640; line-height:1.4; }
+.wb-subdialog-body { padding:14px 18px 16px; display:grid; gap:10px; }
+.wb-subdialog-body p { margin:0; font-size:var(--font-caption); line-height:1.55; color:var(--text); }
+.wb-subdialog-body .wb-actions { margin-top:4px; justify-content:flex-end; }
 .wb-cache-notice { position:sticky; bottom:0; display:flex; align-items:center; justify-content:space-between; gap:10px; padding:7px 12px; margin-top:10px; border:1px solid var(--line-2); border-radius:8px; background:var(--surface); color:var(--text-2); font-size:var(--font-xs); box-shadow:var(--shadow-2); }
 .wb-skeleton { height:13px; border-radius:5px; background:var(--surface-3); animation:soft-pulse 1.4s infinite; }
 .wb-skeleton.wide { width:75%; }

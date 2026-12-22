@@ -153,11 +153,17 @@ def test_media_form_and_authors_are_identical_after_refresh(full_output_server, 
             assert 'local media fixture' in live
             assert '✅ 已写入' in live
             assert page.locator('.file-write-result').count() == 1
-            assert page.locator('.media-photo .media-filename', has_text='fixture.png').count() == 2
+            assert page.locator('.media-photo .media-filename').count() == 0
+            assert page.locator('.media-photo .generated-path', has_text='fixture.png').count() == 2
             assert page.locator('.fc-name', has_text='fixture.png').count() == 0
             assert page.locator('.fc-name', has_text='toolcall_all_test.txt').count() == 1
             assert page.locator('.fc-preview').count() == 1
-            assert 11 <= page.locator('.media-filename').first.evaluate('node=>parseFloat(getComputedStyle(node).fontSize)') <= 14
+            assert 11 <= page.locator('.generated-path').first.evaluate('node=>parseFloat(getComputedStyle(node).fontSize)') <= 14
+            assert page.locator('.generated-path').first.evaluate('node=>getComputedStyle(node).textOverflow') != 'ellipsis'
+            dl_box = page.locator('.media-photo .media-dl').first.bounding_box()
+            frame_box = page.locator('.media-photo .media-image-frame').first.bounding_box()
+            assert dl_box['x'] >= frame_box['x'] + frame_box['width'] - 1, (dl_box, frame_box)
+            assert dl_box['y'] + dl_box['height'] <= frame_box['y'] + frame_box['height'] + 4, (dl_box, frame_box)
             assert page.locator('.msg-row.ai .bubble-header:visible').count() <= 1
             assert 11 <= page.locator('.fc-name').first.evaluate('node=>parseFloat(getComputedStyle(node).fontSize)') <= 16
             # Project the durable state on the same page, then compare a full refresh.
@@ -170,7 +176,8 @@ def test_media_form_and_authors_are_identical_after_refresh(full_output_server, 
             before = page.locator('#log').inner_text()
             assert '✅ 已写入' in before
             assert page.locator('.file-write-result').count() == 1
-            assert page.locator('.media-photo .media-filename', has_text='fixture.png').count() == 2
+            assert page.locator('.media-photo .media-filename').count() == 0
+            assert page.locator('.media-photo .generated-path', has_text='fixture.png').count() == 2
             assert page.locator('.fc-name', has_text='fixture.png').count() == 0
             assert page.locator('.fc-name', has_text='toolcall_all_test.txt').count() == 1
             assert page.locator('.msg-row.ai .bubble-header:visible').count() <= 1

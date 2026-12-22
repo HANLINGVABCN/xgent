@@ -122,11 +122,8 @@ async def exercise(
         ]
         assert not leaked, leaked
 
-        if has_public:
-            assert len(files) == 0, files
-        else:
-            assert len(files) == 1, files
-            assert files[0].decode('utf-8') == source
+        assert len(files) == 1, files
+        assert files[0].decode('utf-8') == source
 
         if preview_bytes:
             assert len(photos) == 1

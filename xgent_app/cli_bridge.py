@@ -684,6 +684,7 @@ class CliBot:
         self.chat_id = chat_id
         self.screen = screen or get_screen()
         self._ask_messages = {}
+        self._tui_shown_visuals: set = set()
 
     def _allocate_message_id(self) -> int:
         return _allocate_cli_message_id()
@@ -722,9 +723,6 @@ class CliBot:
             text += '\n' + '\n'.join(s['text'] for s in display.get('segments', []) if s.get('footer') or s.get('terminal_notice'))
             parse_mode = 'HTML'
         if display.get('usage_details') and display.get('presentation_mode') == 'folded':
-            details = display['usage_details']
-            text += ('\n<blockquote expandable data-compact="1"><b>📊 用量详情</b> · '
-                     + str(details.count('\n') + 1) + ' 行\n<pre>' + html.escape(details) + '</pre></blockquote>')
             buttons = [(label, action) for label, action in buttons if not action.startswith('present_usage:') and label not in {'用量详情', '收起用量详情'}]
         if not conversation_visible() and not getattr(self.screen, 'conversation_routing', False):
             return [], kind
@@ -892,16 +890,38 @@ class CliBot:
         display_name = str(name) if name else "文件"
         message_id = self._allocate_message_id()
         hint = None
+        visual_idx: Optional[int] = None
+        visual_title = display_name
+        visual_ext = ""
         if local_path and str(local_path).lower().endswith((".html", ".htm", ".svg")):
             import html as _html
-            ext = "svg" if str(local_path).lower().endswith(".svg") else "html"
+            visual_ext = "svg" if str(local_path).lower().endswith(".svg") else "html"
             clean_cap = _html.unescape(re.sub(r"<[^>]+>", "", str(caption or ""))).strip()
             if clean_cap.startswith("完整源码："):
                 clean_cap = re.sub(r"（[\d,]+\s*字符）$", "", clean_cap[len("完整源码："):]).strip()
-            idx = record_cli_visual(title=clean_cap or display_name, kind=ext, source_path=local_path)
-            hint = f"输入 /open {idx} 在浏览器打开 · /open source {idx} 查看源码"
-        lines = self._file_lines("📎", f"文件：{display_name}", local_path, caption, parse_mode, hint=hint)
-        self.screen.print_block(lines, message_id=message_id)
+            visual_title = clean_cap or display_name
+            visual_idx = record_cli_visual(title=visual_title, kind=visual_ext, source_path=local_path)
+            hint = f"输入 /open {visual_idx} 在浏览器打开 · /open source {visual_idx} 查看源码"
+        if getattr(self.screen, "is_tui", False):
+            # 全屏 TUI：视觉源码副卡若刚刚通过预览图展示过同一 /open 编号，则不再重复刷屏（中继照发）。
+            if visual_idx is not None and visual_idx in self._tui_shown_visuals:
+                pass
+            elif visual_idx is not None:
+                from .cli_render import osc8_link
+                pal = self.screen.palette
+                tag = visual_ext.upper()
+                shown = osc8_link(local_path, f"[{tag}] {visual_title}", enabled=pal.enabled) if local_path else f"[{tag}] {visual_title}"
+                open_hint = pal.paint(f"(/open {visual_idx})", pal.muted)
+                self.screen.print_block([f"  📎 {shown}  {open_hint}"], message_id=message_id, leading_blank=False)
+                self._tui_shown_visuals.add(visual_idx)
+            else:
+                from .cli_render import osc8_link
+                pal = self.screen.palette
+                shown = osc8_link(local_path, display_name, enabled=pal.enabled) if local_path else display_name
+                self.screen.print_block([f"  📎 {shown}"], message_id=message_id, leading_blank=False)
+        else:
+            lines = self._file_lines("📎", f"文件：{display_name}", local_path, caption, parse_mode, hint=hint)
+            self.screen.print_block(lines, message_id=message_id)
         _RELAY.emit(
             "send_document", message_id=message_id, path=local_path,
             filename=display_name, caption=str(caption or "") or None,
@@ -920,15 +940,28 @@ class CliBot:
         local_path = _local_path_from_send_arg(photo)
         message_id = self._allocate_message_id()
         hint = None
+        visual_idx: Optional[int] = None
+        v_kind = "image"
+        v_title = os.path.basename(local_path) if local_path else "图片"
         if local_path:
             import html as _html
             clean_cap = _html.unescape(re.sub(r"<[^>]+>", "", str(caption or ""))).split("\n", 1)[0].strip()
             v_kind = "mermaid" if "Mermaid" in clean_cap else ("svg" if "SVG" in clean_cap else ("html" if "HTML" in clean_cap else "image"))
             v_title = clean_cap.split(" · ", 1)[0].strip() if clean_cap else os.path.basename(local_path)
-            idx = record_cli_visual(title=v_title or "图片预览", kind=v_kind, preview_path=local_path)
-            hint = f"输入 /open {idx} 在浏览器/看图器打开（/open list 查看全部）"
-        lines = self._file_lines("🖼", "图片已生成", local_path, caption, parse_mode, hint=hint)
-        self.screen.print_block(lines, message_id=message_id)
+            visual_idx = record_cli_visual(title=v_title or "图片预览", kind=v_kind, preview_path=local_path)
+            hint = f"输入 /open {visual_idx} 在浏览器/看图器打开（/open list 查看全部）"
+        if getattr(self.screen, "is_tui", False):
+            from .cli_render import osc8_link
+            pal = self.screen.palette
+            label = f"[{v_kind.upper()}] {v_title}" if v_kind in ("html", "svg", "mermaid") else v_title
+            shown = osc8_link(local_path, label, enabled=pal.enabled) if local_path else label
+            suffix = f"  {pal.paint(f'(/open {visual_idx})', pal.muted)}" if visual_idx is not None else ""
+            self.screen.print_block([f"  📎 {shown}{suffix}"], message_id=message_id, leading_blank=False)
+            if visual_idx is not None:
+                self._tui_shown_visuals.add(visual_idx)
+        else:
+            lines = self._file_lines("🖼", "图片已生成", local_path, caption, parse_mode, hint=hint)
+            self.screen.print_block(lines, message_id=message_id)
         _RELAY.emit(
             "send_photo", message_id=message_id, path=local_path,
             caption=str(caption or "") or None,

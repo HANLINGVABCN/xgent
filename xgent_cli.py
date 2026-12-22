@@ -1026,11 +1026,6 @@ def _history_row_lines(row):
             (metadata.get('presentation') or {}).get('operations', ()))
         content += '\n' + '\n'.join(s['text'] for s in (item.get('web_display') or {}).get('segments', [])
             if s.get('footer') or s.get('terminal_notice'))
-    details = (item.get('web_display') or {}).get('usage_details')
-    if details and item.get('presentation_mode') == 'folded':
-        import html
-        content += ('\n<blockquote expandable data-compact="1"><b>📊 用量详情</b> · '
-                    + str(details.count('\n') + 1) + ' 行\n<pre>' + html.escape(details) + '</pre></blockquote>')
     mode = item.get('parse_mode')
     if kind == 'ai_reply' and not mode:
         content, mode = _fold_ai_reply_for_cli(content), 'HTML'
@@ -2055,6 +2050,146 @@ def _route_command_prefix(text: str) -> Optional[str]:
     return None
 
 
+async def _tui_read_settings():
+    await _refresh_terminal_model_config()
+    with interaction('cli', 'management'):
+        return await _ns['_web_read_settings']()
+
+
+async def _tui_write_setting(key, value):
+    from xgent_app.conversations import DEFAULT_CONVERSATION_ID
+    await _refresh_terminal_model_config()
+    with interaction('cli', 'management'):
+        result = await _ns['_web_write_setting'](key, value, conversation_id=DEFAULT_CONVERSATION_ID)
+    if _terminal_workspace is not None:
+        await _terminal_workspace.refresh_state()
+    return result
+
+
+async def _tui_list_models():
+    db = await BotMemoryDB.get_instance()
+    db._providers_cache = None
+    providers = await db.get_providers()
+    items = []
+    for prov_name, prov in (providers or {}).items():
+        for model_name in (prov.get('models') or []):
+            items.append({'provider': str(prov_name), 'model': str(model_name)})
+    chat_prov = str(await db.get_config_fresh('active_provider', '') or '')
+    chat_model = str(await db.get_config_fresh('default_model', '') or '')
+    media_prov = str(await db.get_config_fresh('default_media_provider', '') or '')
+    media_model = str(await db.get_config_fresh('default_media_model', '') or '')
+    return {
+        'items': items,
+        'current': {
+            'chat': {'provider': chat_prov, 'model': chat_model},
+            'media': {'provider': media_prov, 'model': media_model},
+        },
+    }
+
+
+async def _tui_select_model(target, provider_name, model_name):
+    target = 'media' if target == 'media' else 'chat'
+    db = await BotMemoryDB.get_instance()
+    db._providers_cache = None
+    providers = await db.get_providers()
+    prov = (providers or {}).get(provider_name)
+    if not prov or model_name not in (prov.get('models') or []):
+        raise ValueError('提供商或模型不存在')
+    with interaction('cli', 'management'):
+        await UserDataManager.reload_providers()
+        await _ns['save_model_target_selection'](target, provider_name, model_name)
+        if target == 'chat':
+            await _ns['sync_chat_session_model'](model_name)
+    if _terminal_workspace is not None:
+        if target == 'chat':
+            _terminal_workspace.model_name = model_name
+        await _terminal_workspace.refresh_state()
+
+
+async def _tui_search_history(params):
+    from xgent_app.conversation_search import global_search
+    db = await BotMemoryDB.get_instance()
+    conn = await db._get_conn()
+    return await global_search(conn, params)
+
+
+async def _tui_read_usage(range_key='7d'):
+    import time as _time
+    from datetime import datetime, timedelta
+    from zoneinfo import ZoneInfo
+
+    db = await BotMemoryDB.get_instance()
+    conn = await db._get_conn()
+    tz_name = getattr(_ns.get('SelfTriggerManager'), 'DEFAULT_TIMEZONE', 'Asia/Shanghai')
+    zone = ZoneInfo(tz_name)
+    now_dt = datetime.now(zone)
+    end_ts = _time.time()
+    if range_key == 'today':
+        start_ts = now_dt.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+    elif range_key == '7d':
+        start_ts = (now_dt.replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(days=6)).timestamp()
+    elif range_key == '30d':
+        start_ts = (now_dt.replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(days=29)).timestamp()
+    else:
+        start_ts = 0.0
+
+    for cfg_key in ('model_price_table', 'model_merge_map', 'stats_auto_merge'):
+        UserDataManager.set(cfg_key, await db.get_config_fresh(cfg_key, UserDataManager.get(cfg_key)))
+    prices = _ns['_get_price_table']() if '_get_price_table' in _ns else {}
+    merge = _ns['_get_merge_map']() if '_get_merge_map' in _ns else {}
+    auto = bool(UserDataManager.get('stats_auto_merge', True))
+
+    cur = await conn.execute(
+        'SELECT model, ts, input_tokens, output_tokens, cached_tokens, reasoning_tokens, total_tokens '
+        'FROM token_usage_stats WHERE ts>=? AND ts<=?',
+        (start_ts, end_ts),
+    )
+    raw_rows = [dict(r) for r in await cur.fetchall()]
+    await cur.close()
+
+    all_models = sorted({str(r['model'] or '') for r in raw_rows if r.get('model')})
+    clusters = _ns['_build_clusters'](all_models) if (auto and '_build_clusters' in _ns) else {}
+    resolve_name = _ns.get('_resolve_name', lambda m, *_a: m)
+    model_price = _ns.get('_model_price', lambda _m, _p: None)
+    compute_cost = _ns.get('_compute_cost', lambda _r, _p: 0.0)
+
+    grand = {'count': 0, 'input': 0, 'output': 0, 'cached': 0, 'reasoning': 0, 'total': 0, 'cost': 0.0}
+    per_model = {}
+    days = {}
+    missing_price = False
+    for r in raw_rows:
+        model = str(resolve_name(str(r.get('model') or 'unknown'), merge, clusters, auto) or 'unknown')
+        day = datetime.fromtimestamp(float(r.get('ts') or 0), zone).strftime('%Y-%m-%d')
+        inp = int(r.get('input_tokens') or 0)
+        out = int(r.get('output_tokens') or 0)
+        cached = int(r.get('cached_tokens') or 0)
+        reasoning = int(r.get('reasoning_tokens') or 0)
+        total = int(r.get('total_tokens') or (inp + out))
+        price = model_price(model, prices) if (model in prices or 'default' in prices) else None
+        pm = per_model.setdefault(model, {'model': model, 'count': 0, 'input': 0, 'output': 0, 'cached': 0, 'reasoning': 0, 'total': 0, 'cost': 0.0})
+        dy = days.setdefault(day, {'day': day, 'count': 0, 'total': 0})
+        pm['count'] += 1; pm['input'] += inp; pm['output'] += out; pm['cached'] += cached; pm['reasoning'] += reasoning; pm['total'] += total
+        dy['count'] += 1; dy['total'] += total
+        grand['count'] += 1; grand['input'] += inp; grand['output'] += out; grand['cached'] += cached; grand['reasoning'] += reasoning; grand['total'] += total
+        if price is None:
+            missing_price = True
+            pm['cost'] = None
+        else:
+            c = float(compute_cost({'input': inp, 'output': out, 'cached': cached}, price) or 0.0)
+            if pm['cost'] is not None:
+                pm['cost'] += c
+            grand['cost'] += c
+    if missing_price and grand['count'] > 0 and grand['cost'] == 0.0:
+        grand['cost'] = None
+    for pm in per_model.values():
+        pm['share'] = (pm['total'] / grand['total']) if grand['total'] else 0.0
+    return {
+        'summary': grand,
+        'per_model': sorted(per_model.values(), key=lambda x: x['total'], reverse=True),
+        'days': sorted(days.values(), key=lambda x: x['day']),
+    }
+
+
 def _build_tui_hooks():
     from xgent_app.cli_bridge import active_menu_message_id
     return cli_tui.TuiHooks(
@@ -2081,6 +2216,12 @@ def _build_tui_hooks():
         remember_history=_remember_history,
         history_file=str(HISTORY_FILE),
         menu_message_id=active_menu_message_id,
+        read_settings=_tui_read_settings,
+        write_setting=_tui_write_setting,
+        list_models=_tui_list_models,
+        select_model=_tui_select_model,
+        search_history=_tui_search_history,
+        read_usage=_tui_read_usage,
     )
 
 

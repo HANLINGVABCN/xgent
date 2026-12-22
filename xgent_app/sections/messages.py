@@ -851,6 +851,23 @@ async def _process_conversation_inner(update: Update, context: ContextTypes.DEFA
                     )
                 break  # AI 没有请求任何操作
 
+            # 中间轮次若包含 HTML / SVG / Mermaid，当轮立刻发送预览图与交互入口，
+            # 不必攒到整轮对话全部结束后才一股脑堆在末尾。
+            turn_now = current_turn()
+            if turn_now is not None and turn_now.replies:
+                saved_facts = turn_now.replies[-1]
+                if saved_facts.get('record_id') is not None and not saved_facts.get('pages_delivered'):
+                    record_now = await db.get_display_message(saved_facts['record_id'])
+                    if record_now:
+                        try:
+                            from xgent_app.visual_pages import deliver_reply_pages
+                            await deliver_reply_pages(globals(), context, record_now, saved_facts)
+                        except Exception as exc:
+                            logger.warning(
+                                '中间轮次视觉预览投递未完成：%s',
+                                str(exc) if isinstance(exc, ValueError) else type(exc).__name__,
+                            )
+
             operation_iteration = agent_iteration + 1
             round_state = AgentRoundState()
             form_shown = False  # ask 协议：本轮弹了表单则结束循环、等用户提交后再恢复

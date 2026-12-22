@@ -662,6 +662,30 @@ class MirrorBot:
                     }, transient=transient)
         return _wb.WebMessage(self, message_id, target, str(caption or ""), reply_markup)
 
+    async def send_visual_preview_group(self, chat_id: Optional[int], items: list,
+                                        reply_markup: Any = None,
+                                        fallback_record_id: Optional[int] = None) -> _wb.WebMessage:
+        from .telegram_native import OP_NATIVE_MEDIA
+        target = int(chat_id) if chat_id is not None else self.chat_id
+        mid = _wb._allocate_web_message_id()
+        flat_markup = _wb._markup_to_frame(reply_markup)
+        transient = {"reply_markup": reply_markup} if reply_markup is not None else {}
+        self._offer(
+            OP_NATIVE_MEDIA,
+            logical_id=mid,
+            chat_id=target,
+            payload={
+                "artifacts": [dict(item) for item in items],
+                "text": "",
+                "reply_markup": flat_markup,
+                "fallback_markup_record_id": fallback_record_id,
+                "kwargs": {},
+                "telegram_native": {"phase": "visual_preview", "owner_id": mid},
+            },
+            transient=transient,
+        )
+        return _wb.WebMessage(self, mid, target, "", reply_markup)
+
     async def finalize_generated_group(self, chat_id, message_id, artifacts, text, details, target_record_id):
         from .telegram_native import OP_NATIVE_MEDIA
         self._offer(OP_NATIVE_MEDIA, logical_id=message_id, chat_id=chat_id,

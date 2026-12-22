@@ -355,7 +355,6 @@ export function createChatMedia(ctx) {
           media.src = url + (url.startsWith('blob:') ? '' : (url.includes('?') ? '&' : '?') + 'image_retry=' + Date.now());
         });
         imageFrame.append(media, state, retry);
-        container.appendChild(imageFrame);
         if (downloadUrl) {
           media.src = imageSourceUrl(item);
         } else {
@@ -377,9 +376,27 @@ export function createChatMedia(ctx) {
         media.className = "media-audio";
       }
 
-      if (media && kind !== 'photo') {
-        container.appendChild(media);
-      } else if (!media) {
+      var dlBtn = document.createElement("a");
+      dlBtn.className = "media-dl";
+      dlBtn.href = downloadUrl;
+      dlBtn.download = filename || "file";
+      dlBtn.title = "下载文件";
+      dlBtn.setAttribute("aria-label", "下载 " + (filename || "文件"));
+      dlBtn.innerHTML = svgIcon("down");
+
+      if (kind === 'photo') {
+        var stage = document.createElement("div");
+        stage.className = "media-stage";
+        stage.appendChild(imageFrame);
+        if (downloadUrl) stage.appendChild(dlBtn);
+        container.appendChild(stage);
+      } else if (media) {
+        var mediaStage = document.createElement("div");
+        mediaStage.className = "media-stage";
+        mediaStage.appendChild(media);
+        if (downloadUrl) mediaStage.appendChild(dlBtn);
+        container.appendChild(mediaStage);
+      } else {
         var card = document.createElement("div");
         card.className = "file-card";
         var fcIcon = document.createElement("div");
@@ -407,15 +424,6 @@ export function createChatMedia(ctx) {
         });
         container.appendChild(card);
       }
-
-      var dlBtn = document.createElement("a");
-      dlBtn.className = "media-dl";
-      dlBtn.href = downloadUrl;
-      dlBtn.download = filename || "file";
-      dlBtn.title = "下载文件";
-      dlBtn.setAttribute("aria-label", "下载 " + (filename || "文件"));
-      dlBtn.innerHTML = svgIcon("down");
-      if (media && downloadUrl) container.appendChild(dlBtn);
     } else {
       container.classList.add("media-error");
       container.textContent = (filename || (kind === "photo" ? "图片" : "文件")) +
@@ -455,15 +463,8 @@ export function createChatMedia(ctx) {
       if (content) updateMediaContent(content, item);
       else content = makeMediaContent(item);
       if (entry.role !== 'user' && item.path && item.kind !== 'file') {
-        if (item.kind === 'photo') {
-          let name = content.querySelector('.media-filename');
-          if (!name) {
-            name = document.createElement('div');
-            name.className = 'media-filename';
-            content.appendChild(name);
-          }
-          name.textContent = item.filename || '';
-        }
+        const staleName = content.querySelector('.media-filename');
+        if (staleName) staleName.remove();
         let path = content.querySelector('.generated-path');
         if (!path) {
           path = document.createElement('button');
@@ -472,7 +473,7 @@ export function createChatMedia(ctx) {
           content.appendChild(path);
         }
         path.textContent = item.path;
-        path.title = item.path;
+        path.title = item.path + '（点击复制）';
         path.onclick = () => copyText(item.path).then(() => toast('已复制路径'));
       }
       retainedItems.add(content);

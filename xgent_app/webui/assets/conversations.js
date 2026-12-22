@@ -524,8 +524,27 @@ function completion(frame){
 function render() {
   searchAutofill.remember();
   const selected = itemById(state.current_chat_id);
-  $('wb-conversation-title').textContent = title(selected);
-  $('wb-conversation-title').title = title(selected);
+  const titleEl = $('wb-conversation-title');
+  const titleText = title(selected);
+  titleEl.textContent = titleText;
+  const stillTarget = Boolean(authenticated && selected && !isArchived(selected));
+  const editable = stillTarget && !mutation;
+  if (editable) {
+    titleEl.dataset.editable = '1';
+    titleEl.tabIndex = 0;
+    titleEl.setAttribute('role', 'button');
+    titleEl.setAttribute('aria-label', titleText + '（点击编辑对话名称）');
+    titleEl.title = titleText + '（点击编辑名称）';
+  } else {
+    delete titleEl.dataset.editable;
+    titleEl.removeAttribute('tabindex');
+    titleEl.removeAttribute('role');
+    titleEl.removeAttribute('aria-label');
+    titleEl.title = selected && isArchived(selected) ? titleText + '（归档对话名称固定）' : titleText;
+  }
+  if (inlineTitleEdit && (inlineTitleEdit.id !== state.current_chat_id || !stillTarget || (!inlineTitleEdit.saving && mutation))) {
+    cancelInlineTitleEdit(false);
+  }
   document.querySelector('.wb-brand')?.setAttribute('href',conversationHref(localCurrent));
   $('conversation-new').setAttribute('aria-disabled',String(!authenticated || !!mutation));
   $('conversation-new').setAttribute('aria-busy', String(mutation?.name === 'create'));
@@ -703,6 +722,120 @@ async function confirmConversationAction(action,id) {
   dialog.addEventListener('close',()=>dialog.remove(),{once:true});document.body.append(dialog);dialog.showModal();cancel.focus();
 }
 
+let inlineTitleEdit = null;
+function cancelInlineTitleEdit(restoreFocus = false) {
+  if (!inlineTitleEdit) return;
+  const {input, titleEl} = inlineTitleEdit;
+  inlineTitleEdit = null;
+  input.remove();
+  titleEl.hidden = false;
+  if (restoreFocus && titleEl.isConnected && titleEl.dataset.editable === '1') {
+    titleEl.focus({preventScroll: true});
+  }
+}
+function startInlineTitleEdit() {
+  if (inlineTitleEdit || !authenticated || mutation) return;
+  const id = state.current_chat_id;
+  const item = itemById(id);
+  if (!item) {
+    if (!id) notify('发送第一条消息后即可编辑对话名称');
+    return;
+  }
+  if (isArchived(item)) {
+    notify('归档对话名称固定，恢复后可以重命名');
+    return;
+  }
+  closeMenu(false);
+  const titleEl = $('wb-conversation-title');
+  const original = title(item);
+  const input = node('input', {
+    id: 'wb-conversation-title-input',
+    class: 'header-title-input',
+    type: 'text',
+    maxlength: 80,
+    autocomplete: 'off',
+    'data-lpignore': 'true',
+    'data-1p-ignore': 'true',
+    'data-bwignore': 'true',
+    'aria-label': '编辑对话名称',
+    value: original,
+  });
+  input.value = original;
+  let saving = false, done = false;
+  const finish = async (commit, fromBlur = false) => {
+    if (done || saving) return;
+    const nextName = input.value.trim();
+    if (!commit || nextName === original) {
+      done = true;
+      cancelInlineTitleEdit(!fromBlur);
+      return;
+    }
+    if (!nextName) {
+      if (fromBlur) {
+        done = true;
+        cancelInlineTitleEdit(false);
+      } else {
+        notify('请输入对话名称。', {error: true});
+        input.focus();
+      }
+      return;
+    }
+    saving = true;
+    if (inlineTitleEdit) inlineTitleEdit.saving = true;
+    input.disabled = true;
+    input.setAttribute('aria-busy', 'true');
+    try {
+      await mutate('rename', {id, name: nextName});
+      done = true;
+      cancelInlineTitleEdit(!fromBlur);
+    } catch (exc) {
+      saving = false;
+      if (inlineTitleEdit) inlineTitleEdit.saving = false;
+      input.disabled = false;
+      input.removeAttribute('aria-busy');
+      if (exc.name !== 'AbortError') notify(exc.message, {error: true});
+      if (fromBlur || !inlineTitleEdit) {
+        done = true;
+        cancelInlineTitleEdit(false);
+      } else {
+        input.focus();
+        input.select();
+      }
+    }
+  };
+  input.addEventListener('keydown', event => {
+    if (event.isComposing) return;
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      event.stopPropagation();
+      finish(true, false);
+    } else if (event.key === 'Escape') {
+      event.preventDefault();
+      event.stopPropagation();
+      finish(false, false);
+    }
+  });
+  input.addEventListener('blur', () => {
+    if (!done && !saving) finish(true, true);
+  });
+  inlineTitleEdit = {id, input, titleEl, saving: false};
+  titleEl.hidden = true;
+  titleEl.after(input);
+  input.focus();
+  input.select();
+}
+$('wb-conversation-title').addEventListener('click', event => {
+  if (event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+  startInlineTitleEdit();
+});
+$('wb-conversation-title').addEventListener('keydown', event => {
+  if (event.isComposing) return;
+  if (event.key === 'Enter' || event.key === ' ') {
+    event.preventDefault();
+    startInlineTitleEdit();
+  }
+});
+
 function openRename(id) {
   if(isArchived(itemById(id))){notify('归档对话名称固定，恢复后可以重命名');return;}
   const item = itemById(id);
@@ -795,7 +928,7 @@ scroll.addEventListener('scroll', () => {
   else positionMenu();
 }, {passive: true});
 window.addEventListener('resize', () => { if (!mobile.matches) setDrawer(false, false); positionMenu(); });
-window.addEventListener('hashchange', () => { closeMenu(false); setDrawer(false, false); });
+window.addEventListener('hashchange', () => { cancelInlineTitleEdit(false); closeMenu(false); setDrawer(false, false); });
 document.addEventListener('pointerdown', event => {
   if (!menu.hidden && !menu.contains(event.target) && !event.target.closest('.conv-more')) closeMenu(false);
 }, true);
@@ -903,7 +1036,7 @@ window.addEventListener('xgent-auth-expired', () => {
   enteredArchives.clear();try{sessionStorage.removeItem('xgent-entered-archives');}catch{}
   globalResults.reset();
   authenticated = false; authEpoch++; controllers.forEach(controller => controller.abort()); request = null;
-  setDrawer(false, false); closeMenu(false); renameDialog.close();
+  setDrawer(false, false); closeMenu(false); cancelInlineTitleEdit(false); renameDialog.close();
   clearTimeout(feedbackTimer); $('conversation-feedback').hidden = true;
   $('conversation-feedback').replaceChildren();
   $('conversation-rename-input').value = '';

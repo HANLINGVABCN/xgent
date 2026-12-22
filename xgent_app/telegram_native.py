@@ -248,7 +248,11 @@ async def deliver_native(bot, op, native_id, markup, extra):
                           '_page_html': previous.get('_page_html', [])}
         if not op.payload.get('_native_parts'):
             op.payload['_native_parts'] = list(await _stored_parts(bot, op) or ([native_id] if native_id else []))
-        result = await send(bot, op, extra, rich=state['rich'] is not False and not op.payload.get('_fallback'))
+        result = await send(
+            bot, op, extra,
+            rich=request_capable(bot) and state['rich'] is not False and not op.payload.get('_fallback'),
+            markup=markup,
+        )
         cache[media_key] = op.payload.copy()
         if op.payload.get('_fallback'):
             state['rich'] = False

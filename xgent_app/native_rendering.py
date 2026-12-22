@@ -24,10 +24,33 @@ def _one_line_preview(body: str, path: str = '', limit: int = 48) -> str:
 
 
 def rich_calls(text, calls, *, details=''):
-    blocks = markdown_blocks(str(text)) if text else []
+    from .telegram_rich import _tables
+    from .visual_pages import scan_pages, telegram_page_block
     from .web_history import _section_ns
     namespace = _section_ns()
-    legacy = namespace['markdown_to_telegram_html'](str(text)) if namespace and text else html.escape(str(text or ''))
+    raw_text = str(text or '')
+    blocks = []
+    legacy_parts = []
+    if raw_text:
+        parts = scan_pages(raw_text)
+        if any(part['kind'] != 'text' for part in parts):
+            for part in parts:
+                if part['kind'] == 'page':
+                    summary = telegram_page_block(part)
+                    blocks.append(html_block(summary))
+                    legacy_parts.append(summary)
+                elif part['text']:
+                    blocks.extend(piece for block in markdown_blocks(part['text']) for piece in _tables(block))
+                    rendered = (namespace['markdown_to_telegram_html'](part['text'])
+                                if namespace else html.escape(part['text']))
+                    if rendered.strip():
+                        legacy_parts.append(rendered)
+        else:
+            blocks = [piece for block in markdown_blocks(raw_text) for piece in _tables(block)]
+            legacy_parts.append(
+                namespace['markdown_to_telegram_html'](raw_text) if namespace else html.escape(raw_text)
+            )
+    legacy = '\n'.join(legacy_parts)
     for call in calls:
         block = tool_calls.display_operation(call)
         if block['type']=='render':
@@ -70,38 +93,76 @@ def segments(text, calls, operations=()):
 def cli_html(text, calls, prose_renderer, operations=()):
     """Render saved/native decisions for CLI without inventing reply prose."""
     from .presentation import LABELS
-    parts = [prose_renderer(str(text))] if text else []
+    from .visual_pages import scan_pages, telegram_page_block
+    raw_text = str(text or '')
+    parts = []
+    if raw_text:
+        page_parts = scan_pages(raw_text)
+        if any(part['kind'] != 'text' for part in page_parts):
+            rendered_pieces = []
+            for part in page_parts:
+                if part['kind'] == 'page':
+                    rendered_pieces.append(telegram_page_block(part))
+                elif part['text']:
+                    chunk = prose_renderer(part['text'])
+                    if chunk:
+                        rendered_pieces.append(chunk)
+            if rendered_pieces:
+                parts.append('\n'.join(rendered_pieces))
+        else:
+            parts.append(prose_renderer(raw_text))
     rendered_calls = []
     for call in calls:
         try:
             block = tool_calls.display_operation(call)
             if block['type'] == 'over':
                 continue
+            btype = str(block.get('type') or '')
             body = str(block.get('body') or '')
             path = str(block.get('path') or '')
-            icon, default_label = LABELS.get(block['type'], ('⚙️', call.get('name', '工具调用')))
-            label = {'run': '执行命令', 'read': '读取文件'}.get(block['type'], default_label)
+            _icon, default_label = LABELS.get(btype, ('•', call.get('name', '工具调用')))
+            label = {'run': '执行命令', 'read': '读取文件'}.get(btype, default_label)
+            icon = '•'
         except (KeyError, TypeError, ValueError):
+            btype = ''
             body = json.dumps(call.get('arguments') or {}, ensure_ascii=False, indent=2)
             path = ''
-            icon, label = '⚙️', str(call.get('name') or '工具调用')
+            icon, label = '•', str(call.get('name') or '工具调用')
         matched = next((op for op in operations if op.get('native_call_id') == call.get('id')), None)
         raw_state = (matched or {}).get('state')
+        elapsed = (matched or {}).get('elapsed_seconds')
         state = {'pending': '准备执行', 'running': '执行中', 'success': '已完成',
                  'failed': '失败', 'stopped': '已停止'}.get(raw_state, '')
-        badge = {'success': '✓', 'failed': '✗', 'running': '…', 'stopped': '⏹'}.get(raw_state, '·')
-        rendered_calls.append((icon, label, state, badge, body, path))
+        badge = {'success': '✓', 'failed': '✗', 'running': '…', 'stopped': '■'}.get(raw_state, '·')
+        rendered_calls.append((btype, icon, label, state, badge, body, path, elapsed))
+    ops_meta = [
+        {
+            'kind': btype,
+            'label': label,
+            'state': state,
+            'badge': badge,
+            'preview': _one_line_preview(body, path, 64),
+            'body': body[:16384],
+            'path': path,
+            **({'elapsed': elapsed} if isinstance(elapsed, (int, float)) else {}),
+        }
+        for btype, _icon, label, state, badge, body, path, elapsed in rendered_calls
+    ]
+    ops_attr = (
+        ' data-ops="' + html.escape(json.dumps(ops_meta, ensure_ascii=False), quote=True) + '"'
+        if ops_meta else ''
+    )
     if len(rendered_calls) == 1:
-        icon, label, state, _badge, body, path = rendered_calls[0]
+        _btype, icon, label, state, _badge, body, path, _elapsed = rendered_calls[0]
         title = label + (' · ' + state if state else '')
         snip = _one_line_preview(body, path, 48)
         snip_part = (' · ' + html.escape(snip)) if snip else ''
-        parts.append('<blockquote expandable data-compact="1"><b>' + html.escape(f'{icon} {title}') + '</b>'
+        parts.append(f'<blockquote expandable data-compact="1"{ops_attr}><b>' + html.escape(f'{icon} {title}') + '</b>'
             + snip_part + ' · ' + str(body.count('\n') + 1) + ' 行\n<pre>' + html.escape(body) + '</pre></blockquote>')
     elif len(rendered_calls) >= 2:
         summary_lines = []
         unique_labels = []
-        for idx, (_icon, label, state, badge, body, path) in enumerate(rendered_calls, 1):
+        for idx, (_btype, _icon, label, state, badge, body, path, _elapsed) in enumerate(rendered_calls, 1):
             if label not in unique_labels:
                 unique_labels.append(label)
             snip = _one_line_preview(body, path, 64)
@@ -109,7 +170,7 @@ def cli_html(text, calls, prose_renderer, operations=()):
             summary_lines.append(f'{idx}. {badge} {label}{st}' + (f'  {snip}' if snip else ''))
         merged = '\n'.join(summary_lines)
         verb_summary = ' / '.join(unique_labels[:3]) + (' 等' if len(unique_labels) > 3 else '')
-        parts.append('<blockquote expandable data-compact="1"><b>⚙️ ' + html.escape(verb_summary)
+        parts.append(f'<blockquote expandable data-compact="1"{ops_attr}><b>• ' + html.escape(verb_summary)
             + ' · ' + str(len(rendered_calls)) + ' 个操作</b> · '
             + str(len(summary_lines)) + ' 行\n<pre>' + html.escape(merged) + '</pre></blockquote>')
     return '\n'.join(parts)
@@ -126,11 +187,16 @@ async def finish(ns, context, chat_id, msg, reply, text, usage_sink, started, to
     capture.text = text
     if not reply.recorded:
         metadata = {**tool_calls.metadata(capture, text), **ns['live_reply_metadata'](reply)}
+        if getattr(reply, 'pages', None):
+            metadata['rendered_pages'] = reply.pages
         reply.record_id = await ns['GlobalRecorder'].record_ai_reply(
             text, chat_id, provider=capture.session.provider_name, model=capture.session.model, metadata=metadata)
         if reply.record_id is None:
             raise ns['AttachmentContextError']('工具调用记录保存失败，未执行。')
         reply.recorded = True
+    elif reply.record_id is not None:
+        db = await ns['BotMemoryDB'].get_instance()
+        await db.patch_display_metadata(reply.record_id, tool_calls.metadata(capture, text))
     turn = ns['current_turn']()
     if turn and turn.active_reply is not None:
         turn.active_reply['native_calls'] = capture.calls
@@ -138,8 +204,20 @@ async def finish(ns, context, chat_id, msg, reply, text, usage_sink, started, to
     hint = {'kind': 'ai_reply', 'mode': 'folded', 'native_calls': capture.calls, 'record_id': reply.record_id,
             'telegram_content': {'raw': text, 'complete': True, 'owner_id': getattr(msg, 'message_id', None)}}
     # The visible card is a projection. DB/model text remains the exact prose.
-    legacy = '\n'.join(ns['markdown_to_telegram_html'](s['text']) if s['kind'] == 'markdown' else s['text']
-                       for s in display['segments'])
+    from .visual_pages import telegram_page_summary
+    legacy_parts = []
+    for s in display['segments']:
+        if s.get('visual_index') is not None:
+            legacy_parts.append(telegram_page_summary({
+                'format': s.get('visual_format'),
+                'title': s.get('visual_title'),
+                'source': s.get('visual_source'),
+            }, pending=bool(s.get('visual_pending'))))
+        elif s['kind'] == 'markdown':
+            legacy_parts.append(ns['markdown_to_telegram_html'](s['text']))
+        else:
+            legacy_parts.append(s['text'])
+    legacy = '\n'.join(legacy_parts)
     with message_presentation(hint), web_display_scope(display):
         await ns['finalize_html_response'](context, chat_id, msg, legacy, 3900)
     if artifacts:

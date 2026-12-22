@@ -174,3 +174,93 @@ class TerminalTitleTests(unittest.TestCase):
         line = ''.join(text for _, text in title_fragments('日常聊天', 'gemini-3.8', 80))
         self.assertTrue(line.rstrip().endswith('gemini-3.8'))
         self.assertIn('日常聊天', line)
+
+
+class ConversationPanelDoubleClickTests(unittest.IsolatedAsyncioTestCase):
+    async def test_double_click_opens_conversation_while_single_click_only_selects(self):
+        import asyncio
+        from types import SimpleNamespace
+        from prompt_toolkit.data_structures import Point
+        from prompt_toolkit.layout.controls import FormattedTextControl
+        from prompt_toolkit.mouse_events import MouseButton, MouseEvent, MouseEventType
+        from xgent_app.tui_conversations import ConversationPanel
+
+        actions = []
+        tasks = []
+        restored = []
+        focused = []
+
+        async def manage_conversation(action, cid=None, name=None):
+            actions.append((action, cid, name))
+
+        class FakeApp:
+            def __init__(self):
+                self.output = SimpleNamespace(get_size=lambda: SimpleNamespace(columns=80, rows=24))
+                self.layout = SimpleNamespace(focus=lambda target: focused.append(target))
+
+            def invalidate(self):
+                pass
+
+            def create_background_task(self, coro):
+                task = asyncio.create_task(coro)
+                tasks.append(task)
+                return task
+
+        items = [
+            {'id': 'cid-1', 'name': '当前对话', 'archived': 0},
+            {'id': 'cid-2', 'name': '目标对话', 'archived': 0},
+        ]
+        hooks = SimpleNamespace(
+            manage_conversation=manage_conversation,
+            conversation_items=lambda: items,
+            conversation=lambda: {'conversation_id': 'cid-1'},
+            running=lambda: None,
+            runs=lambda: {},
+            completed=lambda: set(),
+        )
+        body = SimpleNamespace(floats=[])
+        app = FakeApp()
+        panel = ConversationPanel(lambda: app, lambda: body, hooks, lambda: restored.append(True))
+        panel.open()
+
+        control = focused[-1]
+        self.assertIsInstance(control, FormattedTextControl)
+        fragments = control.text()
+        row_handlers = [frag[2] for frag in fragments if len(frag) == 3 and callable(frag[2])]
+        self.assertEqual(2, len(row_handlers))
+
+        left_up = MouseEvent(Point(0, 1), MouseEventType.MOUSE_UP, MouseButton.LEFT, frozenset())
+        right_up = MouseEvent(Point(0, 1), MouseEventType.MOUSE_UP, MouseButton.RIGHT, frozenset())
+
+        # Single click selects row 1 without opening
+        with patch('xgent_app.tui_conversations.time.monotonic', side_effect=[10.0, 10.6, 11.0, 11.2]):
+            row_handlers[1](left_up)
+            self.assertEqual(1, panel.index)
+            self.assertEqual([], actions)
+
+            # Right click does nothing
+            self.assertIs(NotImplemented, row_handlers[1](right_up))
+            self.assertEqual([], actions)
+
+            # Second click after >0.45s only re-selects without opening
+            row_handlers[1](left_up)
+            self.assertEqual([], actions)
+
+            # Click row 0 then quickly click row 1 (different rows) does not open
+            row_handlers[0](left_up)
+            self.assertEqual(0, panel.index)
+            self.assertEqual([], actions)
+            row_handlers[1](left_up)
+            self.assertEqual(1, panel.index)
+            self.assertEqual([], actions)
+
+        # Quick double-click on row 1 within threshold opens conversation and closes panel
+        with patch('xgent_app.tui_conversations.time.monotonic', side_effect=[20.0, 20.2]):
+            row_handlers[1](left_up)
+            self.assertEqual([], actions)
+            row_handlers[1](left_up)
+        if tasks:
+            await asyncio.gather(*tasks)
+        self.assertEqual([('switch', 'cid-2', None)], actions)
+        self.assertFalse(panel.active)
+        self.assertEqual([True], restored)

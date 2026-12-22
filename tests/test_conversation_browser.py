@@ -373,3 +373,36 @@ def test_list_and_row_menu_support_keyboard_navigation(conversation_page):
     assert page.get_by_role('menuitem', name='归档对话', exact=True).evaluate('(element)=>document.activeElement===element')
     page.keyboard.press('Escape')
     assert page.locator('#conversation-item-menu').is_hidden()
+
+
+def test_header_conversation_title_inline_rename(conversation_page, browser_context, workspace_url):
+    page = conversation_page
+    cid = create(browser_context, workspace_url['url'], '初始标题')
+    page.evaluate('window.XGentConversations.refresh()')
+    page.wait_for_function('(id)=>window.XGentConversations.current===id', arg=cid)
+
+    title_el = page.locator('#wb-conversation-title')
+    assert title_el.inner_text() == '初始标题'
+    assert title_el.get_attribute('data-editable') == '1'
+
+    # Click header title -> inline input appears; Escape cancels without saving
+    title_el.click()
+    inline = page.locator('#wb-conversation-title-input')
+    inline.wait_for()
+    assert inline.input_value() == '初始标题'
+    inline.fill('放弃的名字')
+    inline.press('Escape')
+    inline.wait_for(state='detached')
+    assert title_el.inner_text() == '初始标题'
+
+    # Click header title -> edit and press Enter -> persists to server and sidebar
+    title_el.click()
+    inline = page.locator('#wb-conversation-title-input')
+    inline.wait_for()
+    inline.fill('头部直接改名')
+    inline.press('Enter')
+    inline.wait_for(state='detached')
+    page.wait_for_function('document.getElementById("wb-conversation-title")?.textContent==="头部直接改名"')
+    assert '头部直接改名' in row(page, cid).locator('.conv-open').inner_text()
+    items = browser_context.request.get(workspace_url['url'] + '/api/workbench/conversations').json()['items']
+    assert next(item for item in items if item['id'] == cid)['name'] == '头部直接改名'

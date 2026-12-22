@@ -50,9 +50,28 @@ from .cli_render import (
 # 「已折叠 K 行」纯文字标签
 _FOLDED_LABEL_RE = re.compile(r"^已折叠\s*\d+\s*行$")
 _COMPACT_ROUND_RE = re.compile(r"^Agent 第 \d+ 轮(?: · \d+ 个操作)?$")
+_LIVE_ROUND_STATUS_RE = re.compile(r"^(?:✅|✓|🧠|🔔|⚙|⏳)?\s*Agent\s*第\s*\d+\s*轮(?:\s*·.*)?$")
+_USAGE_LINE_RE = re.compile(
+    r"^(?:\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}\s+)?(?:↑[\d,]+|输入\s*[\d,]+|.*(?:tok/s|耗时))"
+)
+_COMPACT_WRITE_RE = re.compile(r"^(?:✅|✓)\s*(已写入\s*·\s*.+)$")
+_MEDIA_LINE_RE = re.compile(r"^📎\s+.+$")
+_OP_COUNT_RE = re.compile(r"(?:·\s*|执行\s*)(\d+)\s*个操作\b")
+_DURATION_S_RE = re.compile(r"(?:^|\s)(\d+(?:\.\d+)?)s(?:\s|$)")
+_MENU_LINE_RE = re.compile(r"^\d+\s+\S")
+_LIVE_HINT_LINE_RE = re.compile(r"^⌃C\s+")
+_THINKING_LINE_RE = re.compile(
+    r"^(?:(?:前台|后台|非)?流式输出中|思考中|等待回复|生成中)(?:…|\.{3})?(?:\s*已生成\s*\d+\s*字)?$"
+)
+_NESTED_BULLET_RE = re.compile(r"^(\s+)◦(\s+)")
+_RESULT_HEADER_KEYWORDS = ("命令输出", "结果", "用量详情")
+_TUI_LEADING_ICON_RE = re.compile(
+    r"^(?:⚙️|⚙|📤|📥|📖|🔧|📄|📝|✏️|✏|🖥️|🖥|⌨️|⌨|⏹️|⏹|🔎|🌐|🎬|🖼️|🖼|❓|📊|🧩|🎨|•|·)\s+"
+)
 
-# 折叠块目标：(message_id, block_index)。None = 不是折叠块。
-ToggleTarget = Optional[Tuple[int, int]]
+# 折叠块目标：(message_key, block_index)。
+# block_index >= 0 为消息内普通折叠块；-1 为多轮/回合总折叠头；<= -2 为已配对的单步操作（op_idx = -block_index - 2）。
+ToggleTarget = Optional[Tuple[Any, int]]
 
 _SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 # 收起态预览行数（与网页一致）；正文 ≤ 这么多行且无「已折叠」标签的块不折叠。
@@ -61,6 +80,169 @@ _PREVIEW_LINES = 3
 
 def _strip_ansi(line: str) -> str:
     return _ANSI_RE.sub("", line)
+
+
+def _strip_vs16(text: str) -> str:
+    """移除会导致 prompt_toolkit get_cwidth 与终端渲染宽度不一致的变体选择符。"""
+    return text.replace("\ufe0f", "") if "\ufe0f" in text else text
+
+
+def _clean_tui_title(title: str) -> str:
+    cleaned = _strip_vs16(title).strip()
+    return _TUI_LEADING_ICON_RE.sub("", cleaned).strip()
+
+
+def _format_exec_duration(seconds: float) -> str:
+    if seconds <= 0.05:
+        return ""
+    if seconds < 10.0:
+        return f"{seconds:.1f}s"
+    return f"约 {round(seconds)}s"
+
+
+def _extract_usage_seconds(lines: Sequence[str]) -> float:
+    total = 0.0
+    for ln in lines:
+        if not _USAGE_LINE_RE.match(ln):
+            continue
+        match = _DURATION_S_RE.search(ln)
+        if match:
+            try:
+                total += float(match.group(1))
+            except ValueError:
+                pass
+    return total
+
+
+def _is_result_header(header_plain: str) -> bool:
+    return any(key in header_plain for key in _RESULT_HEADER_KEYWORDS)
+
+
+def _call_verb_label(header_plain: str) -> str:
+    clean = _clean_tui_title(header_plain)
+    clean = re.sub(r"\s*·\s*\d+\s*行$", "", clean)
+    clean = re.sub(r"\s*·\s*\d+\s*个操作$", "", clean)
+    parts = [p.strip() for p in clean.split(" · ") if p.strip()]
+    if not parts:
+        return ""
+    verb = parts[0]
+    return verb if len(verb) <= 32 else verb[:31] + "…"
+
+
+def _prose_and_usage(blocks: Sequence["Block"]) -> Tuple[List[str], List[str]]:
+    """把散文块拆成 (正文行, 尾部用量行)，兼容窄终端把长用量行软折成多行。"""
+    prose: List[str] = []
+    usage: List[str] = []
+    for blk in blocks:
+        if blk.collapsible:
+            continue
+        in_usage = False
+        for raw_ln in blk.lines:
+            ln = _strip_ansi(raw_ln).strip()
+            if not ln:
+                continue
+            if not in_usage and _USAGE_LINE_RE.match(ln):
+                in_usage = True
+            if in_usage:
+                usage.append(ln)
+            else:
+                prose.append(ln)
+    return prose, usage
+
+
+def _extract_live_step_preview(folds: Sequence["Block"]) -> str:
+    """从工具调用折叠块里提取正在执行/最新一条操作的单行摘要，供实时过程展示。"""
+    candidate = ""
+    for blk in folds:
+        if _is_result_header(_strip_ansi(blk.header)):
+            continue
+        for raw in blk.code_lines:
+            plain = _strip_ansi(raw).strip().lstrip("│").strip()
+            if not plain:
+                continue
+            m = re.match(r"^\d+\.\s*[✓✗…·■]\s*(.+)$", plain)
+            item = m.group(1).strip() if m else plain
+            if "(执行中)" in item or "(准备执行)" in item:
+                clean = re.sub(r"\s*\((?:执行中|准备执行)\)\s*", " · ", item).strip(" ·")
+                return clean if len(clean) <= 64 else clean[:63] + "…"
+            candidate = re.sub(r"\s*\((?:已完成|失败|已停止)\)\s*", " · ", item).strip(" ·")
+    if candidate:
+        return candidate if len(candidate) <= 64 else candidate[:63] + "…"
+    return ""
+
+
+def _classify_exec_message(msg: "TuiMessage") -> Tuple[Optional[str], int, float, str, List[str], bool, str]:
+    """把消息归类为执行轨成员，供 TUI 合并为可展开的实时/历史执行总览。"""
+    if msg.attention:
+        return (None, 0, 0.0, "", [], False, "")
+    folds = [b for b in msg.blocks if b.collapsible]
+    prose_raw, usage = _prose_and_usage(msg.blocks)
+    prose = [ln for ln in prose_raw if not _LIVE_HINT_LINE_RE.match(ln)]
+    if any(_MENU_LINE_RE.match(ln) for ln in prose):
+        return (None, 0, 0.0, "", [], False, "")
+    if not folds:
+        if not usage and prose:
+            rem_sys = prose[1:] if (len(prose) == 2 and prose[0] == "系统") else prose
+            if len(rem_sys) == 1:
+                bare = rem_sys[0].lstrip("└ ").strip()
+                if _COMPACT_ROUND_RE.match(bare):
+                    m = _OP_COUNT_RE.search(bare)
+                    return ("round", int(m.group(1)) if m else 0, 0.0, "", [], False, "")
+                if _LIVE_ROUND_STATUS_RE.match(bare) and not any(w in bare for w in ("停止", "失败", "超过", "超限")):
+                    m = _OP_COUNT_RE.search(bare)
+                    ops_n = int(m.group(1)) if m else 0
+                    if "正在继续处理" in bare or "进入第" in bare:
+                        return ("thinking", ops_n, 0.0, "思考中…", [], True, "")
+                    return ("round", ops_n, 0.0, "", [], ("进行中" in bare or "正在执行" in bare), "")
+        if not prose and usage:
+            return ("token", 0, _extract_usage_seconds(usage), "", [], False, "")
+        if not usage and prose:
+            rem = list(prose)
+            if rem and rem[0] == "XGent":
+                rem = rem[1:]
+            if len(rem) == 1 and _THINKING_LINE_RE.match(rem[0]):
+                return ("thinking", 0, 0.0, rem[0], [], True, "")
+            if rem and rem[0] == "已生成媒体":
+                rem = rem[1:]
+            if rem and all(_MEDIA_LINE_RE.match(ln) for ln in rem):
+                return ("media", 0, 0.0, "", rem, False, "")
+            rem_cmd = list(prose)
+            if rem_cmd and rem_cmd[0] == "命令":
+                rem_cmd = rem_cmd[1:]
+            if len(rem_cmd) == 1 and _COMPACT_WRITE_RE.match(rem_cmd[0]):
+                return ("result", 0, 0.0, "", [], False, "")
+        return (None, 0, 0.0, "", [], False, "")
+
+    # 含折叠块的消息：先看是否全为工具结果块
+    rem_cmd = [ln for ln in prose if ln != "命令"]
+    if not rem_cmd and all(_is_result_header(_strip_ansi(b.header)) for b in folds):
+        return ("result", 0, _extract_usage_seconds(usage), "", [], False, "")
+
+    # 工具调用轮：区分为纯工具调用 ("call") 与 带散文说明的中间轮 ("prose_call")
+    rem_ai = [ln for ln in prose if ln != "XGent"]
+    call_folds = [b for b in folds if not _is_result_header(_strip_ansi(b.header))]
+    if call_folds:
+        ops = 0
+        running = False
+        for b in call_folds:
+            hdr = _strip_ansi(b.header)
+            m = _OP_COUNT_RE.search(hdr)
+            ops += int(m.group(1)) if m else 1
+            if "执行中" in hdr or "准备执行" in hdr:
+                running = True
+            elif any(
+                ("(执行中)" in plain or "(准备执行)" in plain)
+                for plain in (_strip_ansi(ln) for ln in b.code_lines)
+            ):
+                running = True
+        label = _call_verb_label(_strip_ansi(call_folds[0].header))
+        preview = _extract_live_step_preview(call_folds)
+        secs = _extract_usage_seconds(usage)
+        if not rem_ai:
+            return ("call", ops, secs, label, [], running, preview)
+        return ("prose_call", ops, secs, label, [], running, preview)
+
+    return (None, 0, 0.0, "", [], False, "")
 
 
 @lru_cache(maxsize=4096)
@@ -149,6 +331,226 @@ class TuiMessage:
     rows_cache: List[Tuple[str, ToggleTarget]] = field(default_factory=list, repr=False, compare=False)
     fold_counts: Tuple[int, int] = field(default=(0, 0), repr=False, compare=False)
     created_at: float = field(default_factory=lambda: time.time(), repr=False, compare=False)
+    exec_kind: Optional[str] = field(default=None, repr=False, compare=False)
+    exec_ops: int = field(default=0, repr=False, compare=False)
+    exec_seconds: float = field(default=0.0, repr=False, compare=False)
+    exec_label: str = field(default="", repr=False, compare=False)
+    exec_media: List[str] = field(default_factory=list, repr=False, compare=False)
+    exec_running: bool = field(default=False, repr=False, compare=False)
+    exec_step_preview: str = field(default="", repr=False, compare=False)
+    call_ops: List[Dict[str, Any]] = field(default_factory=list, repr=False, compare=False)
+    has_ai_header: bool = field(default=False, repr=False, compare=False)
+
+
+def _norm_op_kind(kind: str, label: str = "") -> str:
+    k = str(kind or "").strip().lower()
+    if k in ("run", "shell", "stdin", "shellkill"):
+        return "run"
+    if k in ("write", "file_base64"):
+        return "write"
+    if k in ("edit", "read", "media", "grep", "search", "fetch", "mcp"):
+        return k
+    lb = str(label or "")
+    if any(w in lb for w in ("命令", "终端", "run-x", "shell-x")):
+        return "run"
+    if "写入" in lb or "write-x" in lb or "file-x" in lb:
+        return "write"
+    if "修改" in lb or "edit-x" in lb:
+        return "edit"
+    if "读取" in lb or "read-x" in lb:
+        return "read"
+    if "媒体" in lb or "生图" in lb:
+        return "media"
+    if "搜索内容" in lb or "grep" in lb:
+        return "grep"
+    if "搜索" in lb:
+        return "search"
+    if "抓取" in lb or "网页" in lb:
+        return "fetch"
+    return "other"
+
+
+def _extract_call_ops(msg: TuiMessage) -> List[Dict[str, Any]]:
+    """提取一条调用消息里的单步操作列表（优先结构化 data-ops，兼容无元数据旧块）。"""
+    if msg.call_ops:
+        return msg.call_ops
+    ops: List[Dict[str, Any]] = []
+    for blk in msg.blocks:
+        if not blk.collapsible or _is_result_header(_strip_ansi(blk.header)):
+            continue
+        hdr = _clean_tui_title(_strip_ansi(blk.header))
+        hdr = re.sub(r"\s*·\s*\d+\s*行$", "", hdr)
+        code_plains = [_strip_ansi(ln).strip().lstrip("│").strip() for ln in blk.code_lines]
+        numbered = [
+            re.match(r"^\d+\.\s*([✓✗…·■])\s*([^()]+?)(?:\s*\(([^)]+)\))?(?:\s{2,}(.*))?$", ln)
+            for ln in code_plains
+        ]
+        if len(code_plains) >= 2 and all(numbered):
+            for m in numbered:
+                badge = m.group(1)
+                label = m.group(2).strip()
+                state = (m.group(3) or "").strip()
+                preview = (m.group(4) or "").strip()
+                ops.append({
+                    "kind": _norm_op_kind("", label),
+                    "label": label,
+                    "state": state,
+                    "badge": badge,
+                    "preview": preview,
+                    "body": preview,
+                    "path": "",
+                })
+        else:
+            parts = [p.strip() for p in hdr.split(" · ") if p.strip()]
+            label = parts[0] if parts else "工具调用"
+            state = parts[1] if len(parts) > 1 and parts[1] in ("准备执行", "执行中", "已完成", "失败", "已停止") else ""
+            preview = parts[2] if state and len(parts) > 2 else (parts[1] if not state and len(parts) > 1 else "")
+            raw_body = blk.source_body if blk.source_body is not None else "\n".join(code_plains)
+            if not preview and code_plains:
+                preview = code_plains[0][:64]
+            ops.append({
+                "kind": _norm_op_kind("", label),
+                "label": label,
+                "state": state,
+                "badge": "…" if state in ("执行中", "准备执行") else ("✗" if state == "失败" else "✓"),
+                "preview": preview,
+                "body": raw_body,
+                "path": "",
+            })
+    return ops
+
+
+def _result_msg_kind(msg: TuiMessage) -> str:
+    if msg.exec_kind == "media":
+        if any(re.search(r"\[(?:HTML|SVG|MERMAID)\]", ln, re.I) for ln in msg.exec_media):
+            return "visual"
+        return "media"
+    for blk in msg.blocks:
+        if blk.collapsible:
+            return _norm_op_kind("", _strip_ansi(blk.header))
+    for blk in msg.blocks:
+        for ln in blk.lines:
+            plain = _strip_ansi(ln).strip()
+            if _COMPACT_WRITE_RE.match(plain):
+                return "write"
+    return "other"
+
+
+def _extract_result_plain_lines(msg: TuiMessage) -> List[str]:
+    if msg.exec_kind == "media":
+        return list(msg.exec_media)
+    out: List[str] = []
+    for blk in msg.blocks:
+        if blk.collapsible:
+            continue
+        for ln in blk.lines:
+            plain = _strip_ansi(ln).strip()
+            if not plain or plain == "命令":
+                continue
+            m_write = _COMPACT_WRITE_RE.match(plain)
+            out.append("✓ " + m_write.group(1) if m_write else plain)
+    return out
+
+
+def _pair_round_ops(call_msg: TuiMessage, following: Sequence[TuiMessage]) -> Tuple[List[Dict[str, Any]], List[TuiMessage]]:
+    """把一轮里的每个操作输入与该轮对应的输出/媒体消息做 1 对 1 配对。"""
+    call_ops = _extract_call_ops(call_msg)
+    outputs = [m for m in following if m.exec_kind in ("result", "media")]
+    out_kinds = [_result_msg_kind(m) for m in outputs]
+    used: set = set()
+    matched_idx: List[Optional[int]] = [None] * len(call_ops)
+
+    # Pass 1: 按工具类型顺序精确配对（跳过正文视觉预览卡片 visual，留作独立展示）
+    for oi, op in enumerate(call_ops):
+        op_kind = _norm_op_kind(op.get("kind", ""), op.get("label", ""))
+        for ri, rk in enumerate(out_kinds):
+            if ri in used or rk == "visual":
+                continue
+            if rk == op_kind:
+                matched_idx[oi] = ri
+                used.add(ri)
+                break
+
+    # Pass 2: 剩余未配对的非媒体结果按顺序兜底配对
+    for oi, op in enumerate(call_ops):
+        if matched_idx[oi] is not None:
+            continue
+        op_kind = _norm_op_kind(op.get("kind", ""), op.get("label", ""))
+        for ri, rk in enumerate(out_kinds):
+            if ri in used or rk in ("visual", "media"):
+                continue
+            if op_kind == "media":
+                continue
+            matched_idx[oi] = ri
+            used.add(ri)
+            break
+
+    pairs: List[Dict[str, Any]] = []
+    for oi, op in enumerate(call_ops):
+        ri = matched_idx[oi]
+        res_msg = outputs[ri] if ri is not None else None
+        extra_media: List[str] = []
+        # 生成媒体可能同时产出了 media（📎 文件）与 result 折叠块，附加上去
+        if _norm_op_kind(op.get("kind", ""), op.get("label", "")) == "media":
+            for ej, ek in enumerate(out_kinds):
+                if ej not in used and ek == "media":
+                    if res_msg is None:
+                        res_msg = outputs[ej]
+                        used.add(ej)
+                    elif res_msg.exec_kind != "media":
+                        extra_media.extend(outputs[ej].exec_media)
+                        used.add(ej)
+                    break
+
+        res_block = next((b for b in res_msg.blocks if b.collapsible), None) if res_msg else None
+        res_plain = _extract_result_plain_lines(res_msg) if res_msg else []
+        if extra_media:
+            res_plain.extend(extra_media)
+
+        if res_block is not None:
+            summary = f"{res_block.total_lines} 行"
+        elif res_plain:
+            first_plain = res_plain[0]
+            if first_plain.startswith("✓ 已写入"):
+                summary = "已写入"
+            elif first_plain.startswith("📎 "):
+                summary = first_plain
+            else:
+                summary = first_plain[:28] + ("…" if len(first_plain) > 28 else "")
+        elif op.get("state") in ("执行中", "准备执行"):
+            summary = op.get("state") or ""
+        else:
+            summary = ""
+
+        pairs.append({
+            "op": op,
+            "target": (call_msg.key, -(oi + 2)),
+            "call_msg": call_msg,
+            "result_msg": res_msg,
+            "result_block": res_block,
+            "result_plain": res_plain,
+            "output_summary": summary,
+        })
+
+    unmatched = [outputs[ri] for ri in range(len(outputs)) if ri not in used]
+    return pairs, unmatched
+
+
+def _split_group_rounds(items: Sequence[TuiMessage]) -> List[Tuple[TuiMessage, List[TuiMessage]]]:
+    rounds: List[Tuple[TuiMessage, List[TuiMessage]]] = []
+    cur_call: Optional[TuiMessage] = None
+    cur_rest: List[TuiMessage] = []
+    for msg in items:
+        if msg.exec_kind in ("call", "prose_call"):
+            if cur_call is not None:
+                rounds.append((cur_call, cur_rest))
+            cur_call = msg
+            cur_rest = []
+        elif cur_call is not None:
+            cur_rest.append(msg)
+    if cur_call is not None:
+        rounds.append((cur_call, cur_rest))
+    return rounds
 
 
 def segment_lines(lines: Sequence[str]) -> List[Block]:
@@ -208,7 +610,11 @@ class MessageModel:
         self.revision = 0  # 每次变更自增，渲染层据此复用缓存
         self._counts_cache = (0, 0)
         self._targets_revision = -1
-        self._targets_cache: List[Tuple[int, int]] = []
+        self._targets_cache: List[Tuple[Any, int]] = []
+        self._series_expanded: Dict[Any, bool] = {}
+        self._pair_expanded: Dict[Tuple[Any, int], bool] = {}
+        self._groups_revision = -1
+        self._groups_cache: List[Tuple[str, Any, bool]] = []
 
     def _touch(self) -> None:
         self.revision += 1
@@ -220,6 +626,12 @@ class MessageModel:
             old + new - previous
             for old, new, previous in zip(self._counts_cache, counts, msg.fold_counts))
         msg.fold_counts = counts
+        (msg.exec_kind, msg.exec_ops, msg.exec_seconds,
+         msg.exec_label, msg.exec_media, msg.exec_running, msg.exec_step_preview) = _classify_exec_message(msg)
+        msg.has_ai_header = bool(
+            msg.blocks and not msg.blocks[0].collapsible and msg.blocks[0].lines
+            and _strip_ansi(msg.blocks[0].lines[0]).strip() == "XGent"
+        )
         msg.rows_key = None
         msg.rows_cache = []
 
@@ -231,6 +643,8 @@ class MessageModel:
         attention = any(_strip_ansi(line).lstrip().startswith(("❌", "⚠")) for line in lines)
         output_path = next((getattr(line, 'output_path', None) for line in lines
                             if getattr(line, 'output_path', None)), None)
+        call_ops = next((getattr(line, 'call_ops', None) for line in lines
+                         if getattr(line, 'call_ops', None)), None) or []
         if not output_path:
             # 旧结果只有可见路径行；仍需通过 command_outputs 白名单才能读取。
             for line in lines:
@@ -250,6 +664,7 @@ class MessageModel:
                     block.expanded = True
             old.attention = attention
             old.output_path = output_path
+            old.call_ops = list(call_ops)
             old.blocks = blocks
             old.leading_blank = leading_blank
             self._changed_message(old)
@@ -267,7 +682,10 @@ class MessageModel:
                 key = message_id
             else:
                 key, self._next_anon = self._next_anon, self._next_anon - 1
-            msg = TuiMessage(message_id, blocks, leading_blank, key, attention=attention, output_path=output_path)
+            msg = TuiMessage(
+                message_id, blocks, leading_blank, key,
+                attention=attention, output_path=output_path, call_ops=list(call_ops),
+            )
             if attention:
                 for block in blocks:
                     if block.foldable:
@@ -287,6 +705,8 @@ class MessageModel:
         if msg is None:
             return False
         self._keyed.pop(msg.key, None)
+        self._series_expanded.pop(msg.key, None)
+        self._pair_expanded = {k: v for k, v in self._pair_expanded.items() if k[0] != msg.key}
         self._counts_cache = tuple(a - b for a, b in zip(self._counts_cache, msg.fold_counts))
         try:
             self.messages.remove(msg)
@@ -303,11 +723,63 @@ class MessageModel:
         self.messages = items
         self._keyed = {m.key: m for m in items}
         self._index = {m.message_id: m for m in items if m.message_id is not None}
+        self._series_expanded = {k: v for k, v in self._series_expanded.items() if k in self._keyed}
+        self._pair_expanded = {k: v for k, v in self._pair_expanded.items() if k[0] in self._keyed}
         self._counts_cache = tuple(sum(m.fold_counts[i] for m in items) for i in range(2))
         self._touch()
 
+    def _build_render_groups(self, msgs: Sequence[TuiMessage]) -> List[Tuple[str, Any, bool]]:
+        """把连续的纯工具调用轮合并为执行序列，把带中间文字的工具轮合并为紧凑回合步骤。"""
+        groups: List[Tuple[str, Any, bool]] = []
+        i, n = 0, len(msgs)
+        prev_was_exec = False
+        while i < n:
+            msg = msgs[i]
+            if msg.exec_kind == "call":
+                j = i + 1
+                while j < n and msgs[j].exec_kind in ("call", "result", "media", "round", "token", "thinking"):
+                    j += 1
+                chunk = list(msgs[i:j])
+                if len(chunk) >= 2 or chunk[0].exec_running:
+                    groups.append(("series", chunk, prev_was_exec))
+                    prev_was_exec = True
+                    i = j
+                    continue
+            if msg.exec_kind == "prose_call":
+                j = i + 1
+                while j < n and msgs[j].exec_kind in ("result", "media", "round", "token", "thinking"):
+                    j += 1
+                chunk = list(msgs[i:j])
+                if len(chunk) >= 2:
+                    groups.append(("turn_step", chunk, prev_was_exec))
+                    prev_was_exec = True
+                    i = j
+                    continue
+            if msg.exec_kind == "thinking":
+                groups.append(("thinking", msg, prev_was_exec))
+                prev_was_exec = True
+                i += 1
+                continue
+            suppress_ai = prev_was_exec and msg.has_ai_header
+            groups.append(("single", msg, suppress_ai))
+            prev_was_exec = msg.exec_kind in ("call", "prose_call", "result", "media", "round", "thinking")
+            i += 1
+        return groups
+
+    def _groups(self) -> List[Tuple[str, Any, bool]]:
+        if self._groups_revision != self.revision:
+            self._groups_cache = self._build_render_groups(self.messages)
+            self._groups_revision = self.revision
+        return self._groups_cache
+
+    def _series_for_anchor(self, key: Any) -> Optional[List[TuiMessage]]:
+        for kind, payload, _sup in self._groups():
+            if kind in ("series", "turn_step") and payload[0].key == key:
+                return payload
+        return None
+
     def _block(self, target: ToggleTarget) -> Optional[Block]:
-        if target is None:
+        if target is None or target[1] < 0:
             return None
         msg = self._keyed.get(target[0])
         if msg is None or not (0 <= target[1] < len(msg.blocks)):
@@ -315,7 +787,35 @@ class MessageModel:
         blk = msg.blocks[target[1]]
         return blk if blk.foldable else None
 
-    def toggle(self, message_id: int, block_idx: int) -> bool:
+    def _pair_for_target(self, target: ToggleTarget) -> Optional[Dict[str, Any]]:
+        if target is None or target[1] > -2:
+            return None
+        for kind, payload, _sup in self._groups():
+            if kind not in ("series", "turn_step"):
+                continue
+            for call_msg, rest in _split_group_rounds(payload):
+                if call_msg.key != target[0]:
+                    continue
+                pairs, _ = _pair_round_ops(call_msg, rest)
+                for pair in pairs:
+                    if pair["target"] == target:
+                        return pair
+        return None
+
+    def toggle(self, message_id: Any, block_idx: int) -> bool:
+        if block_idx == -1:
+            if self._series_for_anchor(message_id) is None:
+                return False
+            self._series_expanded[message_id] = not self._series_expanded.get(message_id, False)
+            self._touch()
+            return True
+        if block_idx <= -2:
+            target = (message_id, block_idx)
+            if self._pair_for_target(target) is None:
+                return False
+            self._pair_expanded[target] = not self._pair_expanded.get(target, False)
+            self._touch()
+            return True
         blk = self._block((message_id, block_idx))
         if blk is None:
             return False
@@ -325,10 +825,21 @@ class MessageModel:
         return True
 
     def is_expanded(self, target: ToggleTarget) -> bool:
+        if target is not None and target[1] == -1:
+            return bool(self._series_expanded.get(target[0], False))
+        if target is not None and target[1] <= -2:
+            return bool(self._pair_expanded.get(target, False))
         blk = self._block(target)
         return bool(blk and blk.expanded)
 
     def set_all_expanded(self, expanded: bool) -> None:
+        for kind, payload, _sup in self._groups():
+            if kind in ("series", "turn_step"):
+                self._series_expanded[payload[0].key] = expanded
+                for call_msg, rest in _split_group_rounds(payload):
+                    pairs, _ = _pair_round_ops(call_msg, rest)
+                    for pair in pairs:
+                        self._pair_expanded[pair["target"]] = expanded
         for msg in self.messages:
             for blk in msg.blocks:
                 if blk.foldable:
@@ -336,41 +847,346 @@ class MessageModel:
             self._changed_message(msg)
         self._touch()
 
-    def foldable_targets(self) -> List[Tuple[int, int]]:
-        """按显示顺序列出全部折叠块（只含有 message_id 的消息）。"""
+    def foldable_targets(self) -> List[Tuple[Any, int]]:
+        """按显示顺序列出全部当前可见的折叠目标（收起的总览只暴露总览头）。"""
         if self._targets_revision == self.revision:
             return self._targets_cache
-        out: List[Tuple[int, int]] = []
-        for msg in self.messages:
-            for bi, blk in enumerate(msg.blocks):
-                if blk.foldable:
-                    out.append((msg.key, bi))
+        out: List[Tuple[Any, int]] = []
+        for kind, payload, _sup in self._groups():
+            if kind in ("series", "turn_step"):
+                anchor = payload[0].key
+                out.append((anchor, -1))
+                if self._series_expanded.get(anchor, False):
+                    for call_msg, rest in _split_group_rounds(payload):
+                        pairs, unmatched = _pair_round_ops(call_msg, rest)
+                        for pair in pairs:
+                            out.append(pair["target"])
+                        for extra in unmatched:
+                            if extra.exec_kind != "result":
+                                continue
+                            for bi, blk in enumerate(extra.blocks):
+                                if blk.foldable:
+                                    out.append((extra.key, bi))
+            elif kind == "thinking":
+                continue
+            else:
+                msg = payload
+                for bi, blk in enumerate(msg.blocks):
+                    if blk.foldable:
+                        out.append((msg.key, bi))
         self._targets_revision = self.revision
         self._targets_cache = out
         return out
 
     def message_of(self, target: ToggleTarget) -> Optional[TuiMessage]:
-        return self._keyed.get(target[0]) if target else None
+        if not target:
+            return None
+        if target[1] == -1:
+            series = self._series_for_anchor(target[0])
+            if series:
+                with_path = next((m for m in reversed(series) if m.output_path), None)
+                return with_path or series[0]
+        if target[1] <= -2:
+            pair = self._pair_for_target(target)
+            if pair is not None:
+                res = pair.get("result_msg")
+                if res is not None and res.output_path:
+                    return res
+                return res or pair.get("call_msg")
+        return self._keyed.get(target[0])
+
+    def copy_text_for(self, target: ToggleTarget) -> Optional[str]:
+        """为选中的普通折叠块或配对操作生成剪贴板纯文本。"""
+        if target is None:
+            return None
+        if target[1] <= -2:
+            pair = self._pair_for_target(target)
+            if pair is None:
+                return None
+            op = pair["op"]
+            parts: List[str] = []
+            in_body = str(op.get("body") or op.get("path") or op.get("preview") or "").strip()
+            if in_body:
+                parts.append("输入:\n" + in_body)
+            res_block = pair.get("result_block")
+            res_plain = pair.get("result_plain") or []
+            if res_block is not None:
+                parts.append("输出:\n" + block_text(res_block, whole=False))
+            elif res_plain:
+                parts.append("输出:\n" + "\n".join(res_plain))
+            return "\n\n".join(parts) if parts else None
+        blk = self._block(target)
+        return block_text(blk, whole=False) if blk is not None else None
 
     def counts(self) -> Tuple[int, int]:
         """(折叠块总数, 已展开数)，给状态栏用。"""
         return self._counts_cache
 
-    def _header_row(self, blk: Block, selected: bool) -> str:
+    def _header_row(self, blk: Block, selected: bool, indent_override: Optional[str] = None) -> str:
         """单行块头：箭头 + 协议名 + 次要行数；不用背景色标签。"""
         pal = self.palette
         plain = _strip_ansi(blk.header)
-        indent = plain[:len(plain) - len(plain.lstrip(" "))]
+        indent = indent_override if indent_override is not None else plain[:len(plain) - len(plain.lstrip(" "))]
         text = plain.strip()
         name, sep, rest = text.rpartition(" · ")
         if not sep:
             name, rest = text, ""
+        if pal.enabled:
+            name = _clean_tui_title(name)
+            rest = _strip_vs16(rest)
+            if rest and re.fullmatch(r"\d+\s*行", rest):
+                if name.endswith("个操作") or (rest == "1 行" and " · " in name):
+                    rest = ""
         arrow = ("▾" if blk.expanded else "▸") if blk.foldable else "■"
-        lead = indent[:-2] + pal.paint("❯ ", pal.accent, pal.bold) if selected else indent
+        lead = (indent[:-2] if len(indent) >= 2 else "") + pal.paint("❯ ", pal.accent, pal.bold) if selected else indent
         tag = pal.paint(name, pal.accent, pal.bold if selected else "") if pal.enabled else f"[{name}]"
         tail = pal.paint(f" · {rest}", pal.muted) if rest else ""
         mark = pal.paint(arrow, pal.accent, pal.bold) if selected else pal.paint(arrow, pal.accent)
         return f"{lead}{mark} {tag}{tail}"
+
+    def _series_header_row(self, title: str, expanded: bool, selected: bool, *, running: bool = False) -> str:
+        pal = self.palette
+        arrow = "▾" if expanded else ("⠋" if running else "▸")
+        lead = pal.paint("❯ ", pal.accent, pal.bold) if selected else "  "
+        mark_style = pal.accent if (selected or running) else pal.muted
+        mark = pal.paint(arrow, mark_style, pal.bold if selected else "")
+        label = pal.paint(title, pal.accent if selected else pal.muted, pal.bold if selected else "") if pal.enabled else title
+        return f"{lead}{mark} {label}"
+
+    def _render_paired_op_rows(self, rail: str, pair: Dict[str, Any],
+                               selected: ToggleTarget) -> List[Tuple[str, ToggleTarget]]:
+        """单个配对操作：收起为「▸ 操作名  输入预览 · 输出摘要」，展开同屏显示「输入 + 输出」。"""
+        pal = self.palette
+        op = pair["op"]
+        target: ToggleTarget = pair["target"]
+        is_sel = (target == selected)
+        expanded = bool(self._pair_expanded.get(target, False))
+        state = str(op.get("state") or "")
+        running = state in ("执行中", "准备执行")
+        failed = state == "失败"
+
+        arrow = "▾" if expanded else ("⠋" if running else "▸")
+        lead = pal.paint("❯ ", pal.accent, pal.bold) if is_sel else "  "
+        mark_color = pal.err if failed else (pal.accent if (is_sel or running) else pal.accent)
+        mark = pal.paint(arrow, mark_color, pal.bold if is_sel else "")
+
+        label = str(op.get("label") or "工具调用")
+        elapsed = op.get("elapsed")
+        dur_str = f" · {elapsed:.1f}s" if isinstance(elapsed, (int, float)) and elapsed >= 0 else ""
+        state_str = f" · {state}" if state in ("执行中", "准备执行", "失败", "已停止") else ""
+        head_tag = pal.paint(label + state_str + dur_str, pal.err if failed else pal.accent, pal.bold if is_sel else "") if pal.enabled else f"[{label}{state_str}{dur_str}]"
+
+        preview = str(op.get("preview") or op.get("path") or "").strip()
+        if len(preview) > 52:
+            preview = preview[:51] + "…"
+        preview_part = ("  " + preview) if preview else ""
+
+        out_sum = str(pair.get("output_summary") or "").strip()
+        if out_sum and out_sum == preview:
+            out_sum = ""
+        tail_part = pal.paint(f" · {out_sum}", pal.muted) if out_sum else ""
+
+        rows: List[Tuple[str, ToggleTarget]] = [(f"{rail}{lead}{mark} {head_tag}{preview_part}{tail_part}", target)]
+        if not expanded:
+            return rows
+
+        sub = rail + "    "
+        bar = pal.paint("│", pal.muted)
+        # 1) 输入段
+        in_lines: List[str] = []
+        op_path = str(op.get("path") or "").strip()
+        op_body = str(op.get("body") or "").strip("\n")
+        if op_path and op_path != op_body.strip():
+            in_lines.append(op_path)
+        if op_body:
+            in_lines.extend(op_body.splitlines())
+        elif not in_lines and preview:
+            in_lines.append(preview)
+        if in_lines:
+            rows.append((sub + pal.paint("输入", pal.muted), target))
+            for il in in_lines:
+                rows.append((f"{sub}{bar} {pal.paint(il, pal.code) if pal.enabled else il}", target))
+
+        # 2) 输出段
+        res_block = pair.get("result_block")
+        res_plain = pair.get("result_plain") or []
+        if res_block is not None:
+            out_hdr = f"输出 · {res_block.total_lines} 行"
+            rows.append((sub + pal.paint(out_hdr, pal.muted), target))
+            for ln in res_block.lines:
+                if _is_folded_label(ln):
+                    rows.append((sub + self._label_row(res_block, ln).lstrip(" "), None))
+                else:
+                    rows.append((sub + ln.lstrip(" "), target))
+        elif res_plain:
+            rows.append((sub + pal.paint("输出", pal.muted), target))
+            for pl in res_plain:
+                if pl.startswith("✓ ") and pal.enabled:
+                    rows.append((f"{sub}{bar} {pal.paint('✓', pal.ok)} {pl[2:]}", target))
+                else:
+                    rows.append((f"{sub}{bar} {pl}", target))
+        else:
+            wait_txt = "等待输出…" if running else "(无输出)"
+            rows.append((sub + pal.paint("输出", pal.muted), target))
+            rows.append((f"{sub}{bar} {pal.paint(wait_txt, pal.muted)}", target))
+        return rows
+
+    def _render_timeline_items(self, items: Sequence[TuiMessage], selected: ToggleTarget,
+                               *, show_round_headers: bool) -> List[Tuple[str, ToggleTarget]]:
+        pal = self.palette
+        rows: List[Tuple[str, ToggleTarget]] = []
+        rail = "  " + pal.paint("│", pal.muted) + " "
+        for round_no, (call_msg, rest) in enumerate(_split_group_rounds(items), start=1):
+            if show_round_headers:
+                r_dur = _format_exec_duration(call_msg.exec_seconds + sum(m.exec_seconds for m in rest))
+                r_head = f"第 {round_no} 轮 · {call_msg.exec_ops} 个操作" + (f" · {r_dur}" if r_dur else "")
+                rows.append((rail + pal.paint(r_head, pal.muted), None))
+            pairs, unmatched = _pair_round_ops(call_msg, rest)
+            for pair in pairs:
+                rows.extend(self._render_paired_op_rows(rail, pair, selected))
+            for extra in unmatched:
+                if extra.exec_kind == "media":
+                    for ml in extra.exec_media:
+                        rows.append((rail + "  " + ml, None))
+                elif extra.exec_kind == "result":
+                    has_fold = any(b.collapsible for b in extra.blocks)
+                    if has_fold:
+                        for bi, blk in enumerate(extra.blocks):
+                            if not blk.collapsible:
+                                continue
+                            target: ToggleTarget = (extra.key, bi) if blk.foldable else None
+                            rows.append((rail + self._header_row(blk, target is not None and target == selected, indent_override="  "), target))
+                            if blk.foldable and not blk.expanded:
+                                for ln in blk.code_lines[:self.preview_lines]:
+                                    rows.append((rail + "  " + ln.lstrip(" "), target))
+                                continue
+                            for ln in blk.lines:
+                                if _is_folded_label(ln):
+                                    rows.append((rail + self._label_row(blk, ln).lstrip(" "), None))
+                                else:
+                                    rows.append((rail + "  " + ln.lstrip(" "), target))
+                    else:
+                        for pl in _extract_result_plain_lines(extra):
+                            if pl.startswith("✓ ") and pal.enabled:
+                                rows.append((rail + "  " + pal.paint("✓", pal.ok) + " " + pl[2:], None))
+                            else:
+                                rows.append((rail + "  " + pl, None))
+        return rows
+
+    def _series_rows(self, group: List[TuiMessage], selected: ToggleTarget,
+                     hint: Optional[str], *, is_tail: bool,
+                     suppress_ai_header: bool) -> List[Tuple[str, ToggleTarget]]:
+        pal = self.palette
+        anchor = group[0]
+        series_target: ToggleTarget = (anchor.key, -1)
+        expanded = bool(self._series_expanded.get(anchor.key, False))
+        call_msgs = [m for m in group if m.exec_kind == "call"]
+        rounds = len(call_msgs)
+        total_ops = sum(m.exec_ops for m in call_msgs)
+        if total_ops <= 0:
+            total_ops = max(1, sum(m.exec_ops for m in group if m.exec_kind == "round"))
+        total_secs = sum(m.exec_seconds for m in group)
+        dur = _format_exec_duration(total_secs)
+        media_lines = [ln for m in group if m.exec_kind == "media" for ln in m.exec_media]
+        last_call_idx = max((idx for idx, m in enumerate(group) if m.exec_kind == "call"), default=-1)
+        has_after_last_call = any(
+            m.exec_kind == "result" or (m.exec_kind == "round" and not m.exec_running)
+            for m in group[last_call_idx + 1:]
+        )
+        tail_thinking = group[-1].exec_kind == "thinking"
+        any_live_round = any(m.exec_kind == "round" and m.exec_running for m in group[last_call_idx + 1:])
+        is_running = tail_thinking or any_live_round or any(m.exec_running for m in call_msgs[-1:]) or (is_tail and not has_after_last_call)
+        live_preview = ""
+        if is_running and not tail_thinking and call_msgs:
+            live_preview = call_msgs[-1].exec_step_preview
+
+        if is_running:
+            phase = " · 思考中…" if tail_thinking else (f" · {call_msgs[-1].exec_label}" if call_msgs and call_msgs[-1].exec_label else "")
+            summary = f"正在执行 · 第 {rounds} 轮，{total_ops} 个操作{phase}" + (f" · {dur}" if dur else "")
+        else:
+            verb = f" · {call_msgs[0].exec_label}" if rounds == 1 and call_msgs[0].exec_label else ""
+            summary = f"共执行 {rounds} 轮，{total_ops} 个操作{verb}" + (f" · {dur}" if dur else "")
+
+        rows: List[Tuple[str, ToggleTarget]] = []
+        if not suppress_ai_header and any(m.has_ai_header for m in group):
+            rows.append((pal.paint("XGent", pal.accent, pal.bold), None))
+        rows.append((self._series_header_row(summary, expanded, selected == series_target, running=is_running), series_target))
+
+        if not expanded:
+            if is_running and live_preview:
+                rows.append(("    " + pal.paint("└ " + live_preview, pal.muted), None))
+            for ml in media_lines:
+                rows.append(("  " + ml, None))
+            return rows
+
+        rows.extend(self._render_timeline_items(group, selected, show_round_headers=(rounds >= 2)))
+        if is_running and tail_thinking:
+            rail = "  " + pal.paint("│", pal.muted) + " "
+            rows.append((rail + "  " + pal.paint("⠋ 思考中…", pal.muted), None))
+        return rows
+
+    def _turn_step_rows(self, group: List[TuiMessage], selected: ToggleTarget,
+                        hint: Optional[str], *, is_tail: bool,
+                        suppress_ai_header: bool) -> List[Tuple[str, ToggleTarget]]:
+        """带中间散文的执行轮：保留散文和视觉摘要可见，将该轮工具调用+输出折成单行可展开时间线。"""
+        pal = self.palette
+        anchor = group[0]
+        step_target: ToggleTarget = (anchor.key, -1)
+        expanded = bool(self._series_expanded.get(anchor.key, False))
+        ops = anchor.exec_ops or max(1, sum(m.exec_ops for m in group[1:] if m.exec_kind == "round"))
+        total_secs = sum(m.exec_seconds for m in group)
+        dur = _format_exec_duration(total_secs)
+        media_lines = [ln for m in group[1:] if m.exec_kind == "media" for ln in m.exec_media]
+        has_after = any(
+            m.exec_kind == "result" or (m.exec_kind == "round" and not m.exec_running)
+            for m in group[1:]
+        )
+        tail_thinking = group[-1].exec_kind == "thinking"
+        any_live_round = any(m.exec_kind == "round" and m.exec_running for m in group[1:])
+        is_running = tail_thinking or any_live_round or anchor.exec_running or (is_tail and not has_after)
+
+        rows: List[Tuple[str, ToggleTarget]] = []
+        if not suppress_ai_header and anchor.has_ai_header:
+            rows.append((pal.paint("XGent", pal.accent, pal.bold), None))
+        # 展示本轮散文与视觉摘要（跳过抬头 XGent 与中间轮次用量脚注）
+        for bi, blk in enumerate(anchor.blocks):
+            if blk.collapsible:
+                continue
+            in_usage = False
+            for li, raw_ln in enumerate(blk.lines):
+                plain = _strip_ansi(raw_ln).strip()
+                if bi == 0 and li == 0 and plain == "XGent":
+                    continue
+                if _LIVE_HINT_LINE_RE.match(plain):
+                    continue
+                if not in_usage and plain and _USAGE_LINE_RE.match(plain):
+                    in_usage = True
+                if in_usage:
+                    continue
+                rows.append((raw_ln, None))
+        while rows and not _strip_ansi(rows[-1][0]).strip():
+            rows.pop()
+
+        verb = f" · {anchor.exec_label}" if anchor.exec_label else ""
+        if is_running:
+            phase = " · 思考中…" if tail_thinking else verb
+            summary = f"正在执行 · {ops} 个操作{phase}" + (f" · {dur}" if dur else "")
+        else:
+            summary = f"已执行 {ops} 个操作{verb}" + (f" · {dur}" if dur else "")
+        rows.append((self._series_header_row(summary, expanded, selected == step_target, running=is_running), step_target))
+
+        if not expanded:
+            if is_running and not tail_thinking and anchor.exec_step_preview:
+                rows.append(("    " + pal.paint("└ " + anchor.exec_step_preview, pal.muted), None))
+            for ml in media_lines:
+                rows.append(("  " + ml, None))
+            return rows
+
+        rows.extend(self._render_timeline_items(group, selected, show_round_headers=False))
+        if is_running and tail_thinking:
+            rail = "  " + pal.paint("│", pal.muted) + " "
+            rows.append((rail + "  " + pal.paint("⠋ 思考中…", pal.muted), None))
+        return rows
 
     def _label_row(self, blk: Block, ln: str) -> str:
         pal = self.palette
@@ -381,12 +1197,14 @@ class MessageModel:
         return max(0, blk.total_lines - self.preview_lines)
 
     def _message_rows(self, msg: TuiMessage, selected: ToggleTarget,
-                      hint: Optional[str]) -> List[Tuple[str, ToggleTarget]]:
+                      hint: Optional[str], *, suppress_ai_header: bool = False) -> List[Tuple[str, ToggleTarget]]:
         pal = self.palette
         rows: List[Tuple[str, ToggleTarget]] = []
+        skip_first_ai = suppress_ai_header and msg.has_ai_header
         for bi, blk in enumerate(msg.blocks):
             if not blk.collapsible:
-                rows.extend((ln, None) for ln in blk.lines)
+                lines = blk.lines[1:] if (skip_first_ai and bi == 0) else blk.lines
+                rows.extend((ln, None) for ln in lines)
                 continue
             target: ToggleTarget = (msg.key, bi) if blk.foldable else None
             rows.append((self._header_row(blk, target is not None and target == selected), target))
@@ -411,18 +1229,50 @@ class MessageModel:
 
         可折叠块：收起 = 块头 + 前 3 行预览（hint 给了就再加一行「… 还有 N 行 · hint」）；
         展开 = 块头 + 完整正文；旧预览的「已折叠 K 行」只作缺失说明。≤3 行的块整块显示、不带目标。
-        「已折叠 K 行」只是文字，不带目标。
+        「已折叠 K 行」只是文字，不带目标。连续的纯工具执行轮自动合并成一条总折叠。
         """
-        msgs = self.messages if messages is None else list(messages)
+        groups = self._groups() if messages is None else self._build_render_groups(list(messages))
         rows: List[Tuple[str, ToggleTarget]] = []
-        for mi, msg in enumerate(msgs):
-            if mi > 0 and msg.leading_blank:
+        total_groups = len(groups)
+        for gi, (kind, payload, suppress_ai) in enumerate(groups):
+            if kind == "series":
+                anchor = payload[0]
+                if gi > 0 and anchor.leading_blank:
+                    rows.append(("", None))
+                rows.extend(self._series_rows(
+                    payload, selected, hint,
+                    is_tail=(gi == total_groups - 1),
+                    suppress_ai_header=suppress_ai,
+                ))
+                continue
+            if kind == "turn_step":
+                anchor = payload[0]
+                if gi > 0 and anchor.leading_blank:
+                    rows.append(("", None))
+                rows.extend(self._turn_step_rows(
+                    payload, selected, hint,
+                    is_tail=(gi == total_groups - 1),
+                    suppress_ai_header=suppress_ai,
+                ))
+                continue
+            if kind == "thinking":
+                msg = payload
+                pal = self.palette
+                if gi > 0 and msg.leading_blank and not suppress_ai:
+                    rows.append(("", None))
+                if not suppress_ai and msg.has_ai_header:
+                    rows.append((pal.paint("XGent", pal.accent, pal.bold), None))
+                label = msg.exec_label or "思考中…"
+                rows.append(("  " + pal.paint("⠋", pal.accent) + " " + pal.paint(label, pal.muted), None))
+                continue
+            msg = payload
+            if gi > 0 and msg.leading_blank:
                 rows.append(("", None))
             # 选中块只影响所在消息；流式更新也只使对应消息的布局失效。
             local_selected = selected if selected is not None and selected[0] == msg.key else None
-            key = (local_selected, hint)
+            key = (local_selected, hint, suppress_ai)
             if msg.rows_key != key:
-                msg.rows_cache = self._message_rows(msg, local_selected, hint)
+                msg.rows_cache = self._message_rows(msg, local_selected, hint, suppress_ai_header=suppress_ai)
                 msg.rows_key = key
             rows.extend(msg.rows_cache)
         return rows
@@ -455,10 +1305,11 @@ class _SourceCodeLine(str):
 
 
 class _ArchiveLine(str):
-    """Carry display-only archive metadata through the existing list-of-lines API."""
-    def __new__(cls, text: str, output_path: str):
+    """Carry display-only archive / paired-op metadata through the existing list-of-lines API."""
+    def __new__(cls, text: str, output_path: Optional[str] = None, call_ops: Optional[List[Dict[str, Any]]] = None):
         value = super().__new__(cls, text)
         value.output_path = output_path
+        value.call_ops = call_ops or []
         return value
 
 
@@ -482,11 +1333,37 @@ class TuiMessageRenderer(MessageRenderer):
 
     def render_text(self, text: str, parse_mode: Any = None, indent: str = "  ") -> List[str]:
         lines = super().render_text(text, parse_mode, indent)
+        if lines and self.palette.enabled:
+            cleaned: List[str] = []
+            for ln in lines:
+                val = _strip_vs16(ln)
+                if "◦" in val:
+                    val = _NESTED_BULLET_RE.sub(r"\1·\2", val)
+                if hasattr(ln, 'source_body'):
+                    val = _SourceCodeLine(val, ln.source_body)
+                elif getattr(ln, 'force_folded', False):
+                    from .cli_render import CompactFoldHeader
+                    val = CompactFoldHeader(val)
+                cleaned.append(val)
+            lines = cleaned
         if lines and parse_mode is not None and "html" in str(parse_mode).lower():
-            match = re.search(r'<blockquote\b[^>]*\bdata-output-path="([^"]+)"', str(text))
-            if match:
-                line = _ArchiveLine(lines[0], html.unescape(match[1]))
+            raw_html = str(text)
+            out_match = re.search(r'<blockquote\b[^>]*\bdata-output-path="([^"]+)"', raw_html)
+            ops_match = re.search(r'<blockquote\b[^>]*\bdata-ops="([^"]+)"', raw_html)
+            out_path = html.unescape(out_match[1]) if out_match else None
+            parsed_ops: List[Dict[str, Any]] = []
+            if ops_match:
+                try:
+                    loaded = json.loads(html.unescape(ops_match[1]))
+                    if isinstance(loaded, list):
+                        parsed_ops = [item for item in loaded if isinstance(item, dict)]
+                except Exception:
+                    parsed_ops = []
+            if out_path or parsed_ops:
+                line = _ArchiveLine(lines[0], output_path=out_path, call_ops=parsed_ops)
                 line.force_folded = bool(getattr(lines[0], 'force_folded', False))
+                if hasattr(lines[0], 'source_body'):
+                    line.source_body = lines[0].source_body
                 lines[0] = line
         return lines
 
@@ -494,29 +1371,55 @@ class TuiMessageRenderer(MessageRenderer):
                        parse_mode: Any = None, title: str = "XGent",
                        marker: str = "◆", style: str = "ai") -> List[str]:
         lines = self.render_text(text, parse_mode, indent="  ")
-        menu_buttons, hints = split_control_buttons(buttons)
+        menu_buttons, _hints = split_control_buttons(buttons)
         button_lines = self.render_buttons(menu_buttons, indent="  ")
         if button_lines:
             if lines:
                 lines.append("")
             lines.extend(button_lines)
-        lines.extend(self.render_hints(hints, indent="  "))
         if not any(line.strip() for line in lines):
             return []
         pal = self.palette
         if style == "token":
             return [pal.paint(_strip_ansi(line), pal.muted) for line in lines]
-        if not menu_buttons and not hints:
-            if style == "system" and len(lines) == 1 and _COMPACT_ROUND_RE.match(_strip_ansi(lines[0]).strip()):
-                return ["  " + pal.paint("└ " + _strip_ansi(lines[0]).strip(), pal.muted)]
-            if style == "cmd" and lines and _is_fold_header(lines[0]):
-                return lines
+        if not menu_buttons:
+            if style == "system" and len(lines) == 1:
+                sys_plain = _strip_ansi(lines[0]).strip()
+                if _COMPACT_ROUND_RE.match(sys_plain) or (
+                    _LIVE_ROUND_STATUS_RE.match(sys_plain)
+                    and not any(w in sys_plain for w in ("停止", "失败", "超过", "超限"))
+                ):
+                    return ["  " + pal.paint("└ " + sys_plain, pal.muted)]
+            if style == "cmd" and lines:
+                if _is_fold_header(lines[0]):
+                    return lines
+                if len(lines) == 1:
+                    m_write = _COMPACT_WRITE_RE.match(_strip_ansi(lines[0]).strip())
+                    if m_write:
+                        if pal.enabled:
+                            return ["  " + pal.paint("✓", pal.ok) + " " + m_write.group(1)]
+                        return lines
+        if pal.enabled and style == "ai" and not menu_buttons:
+            in_usage = False
+            styled_lines: List[str] = []
+            for ln in lines:
+                plain = _strip_ansi(ln).strip()
+                if not in_usage and plain and _USAGE_LINE_RE.match(plain):
+                    in_usage = True
+                if in_usage and plain:
+                    indent = ln[:len(ln) - len(ln.lstrip(" "))]
+                    styled_lines.append(indent + pal.paint(plain, pal.muted))
+                else:
+                    styled_lines.append(ln)
+            lines = styled_lines
         color = pal.accent if style == "ai" else ""
         return [pal.paint(title, color, pal.bold)] + lines
 
 
 class PtScreen:
     """与 `cli_render.TerminalScreen` 同接口，但写进 `MessageModel`。"""
+
+    is_tui = True
 
     def __init__(self, palette: Optional[Palette] = None,
                  width: Optional[int] = None) -> None:
@@ -686,7 +1589,8 @@ class PtScreen:
         cid, model = self._target()
         if leading_blank and lines and model.messages:
             first_plain = _strip_ansi(lines[0]).strip()
-            if first_plain.startswith("└ Agent 第 ") or _is_fold_header(lines[0]):
+            if (first_plain.startswith("└ Agent 第 ") or _is_fold_header(lines[0])
+                    or _COMPACT_WRITE_RE.match(first_plain)):
                 leading_blank = False
         model.upsert(message_id, list(lines), leading_blank)
         if self.conversation_routing:
@@ -751,6 +1655,12 @@ class TuiHooks:
     queue_snapshot: Callable[[], dict] = lambda: {'items': []}
     queue_action: Optional[Callable[..., Any]] = None
     take_queue_edits: Callable[[], list] = lambda: []
+    read_settings: Optional[Callable[[], Any]] = None
+    write_setting: Optional[Callable[[str, Any], Any]] = None
+    list_models: Optional[Callable[[], Any]] = None
+    select_model: Optional[Callable[[str, str, str], Any]] = None
+    search_history: Optional[Callable[[dict], Any]] = None
+    read_usage: Optional[Callable[[str], Any]] = None
 
 
 def fit_title(text, width):
@@ -771,10 +1681,10 @@ def fit_title(text, width):
     return clean
 
 
-def title_fragments(conversation, model, columns, busy=False):
+def title_fragments(conversation, model, columns, busy=False, spinner_idx: int = 0):
     from wcwidth import wcswidth
     columns = max(1, int(columns))
-    icon = '⠧' if busy else '☰'
+    icon = _SPINNER[spinner_idx % len(_SPINNER)] if busy else '☰'
     overhead = max(0, wcswidth(' ' + icon + ' ')) + 2
     if columns <= overhead + 2:
         return [('class:title.name', fit_title(conversation or 'xgent', columns))]
@@ -826,6 +1736,73 @@ def slash_completions(text: str, names: Sequence[str],
     return [("/" + name, describe(name)) for name in matches]
 
 
+def _active_completion_index(complete_state: Any) -> Optional[int]:
+    """补全菜单展开时默认选中第一项（索引 0），不篡改已键入前缀。"""
+    if not complete_state or not getattr(complete_state, "completions", None):
+        return None
+    idx = complete_state.complete_index
+    if idx is None or idx < 0 or idx >= len(complete_state.completions):
+        return 0
+    return idx
+
+
+_TUI_STYLE_DICT: Dict[str, str] = {
+    "title": "bg:#161b22 #8b949e",
+    "title.name": "bg:#161b22 #79c0ff bold",
+    "title.model": "bg:#161b22 #a5d6ff",
+    "title.btn": "bg:#161b22 #8b949e",
+    "title.ok": "bg:#161b22 #5faf87",
+    "title.busy": "bg:#161b22 #d7af5f bold",
+    "title.warn": "bg:#161b22 #d7af5f",
+    "rule": "#3b4252",
+    "rule.label": "#8b949e",
+    "hint": "#808080",
+    "hint.flash": "#d7af5f bold",
+    "queue.action": "#79c0ff bold",
+    "queue.warn": "#d7af5f",
+    "scrollbar.background": "noinherit bg:default",
+    "scrollbar.button": "noinherit bg:#444444",
+    "completion-menu": "noinherit bg:#121212 #d0d0d0",
+    "completion-menu.completion": "noinherit bg:#121212 #d0d0d0",
+    "completion-menu.completion.current": "noinherit bg:#303030 #5fafff bold",
+    "completion-menu.meta.completion": "noinherit bg:#121212 #8a8a8a",
+    "completion-menu.meta.completion.current": "noinherit bg:#303030 #ffffff",
+    "completion-menu.multi-column-meta": "noinherit bg:#121212 #8a8a8a",
+    "completion-menu scrollbar.background": "noinherit bg:#121212",
+    "completion-menu scrollbar.button": "noinherit bg:#444444",
+    # Modern dark modal / dialog surface (eliminates prompt_toolkit's default white BIOS dialog)
+    "shadow": "noinherit bg:#070a0f",
+    "dialog": "noinherit bg:#161b22 #e6edf3",
+    "dialog.body": "noinherit bg:#161b22 #e6edf3",
+    "frame.border": "noinherit bg:#161b22 #3b4a5e",
+    "frame.label": "noinherit bg:#161b22 #79c0ff bold",
+    "modal": "noinherit bg:#161b22 #e6edf3",
+    "modal.body": "noinherit bg:#161b22 #e6edf3",
+    "modal.footer": "noinherit bg:#161b22 #c9d1d9",
+    "modal.border": "noinherit bg:#161b22 #3b4a5e",
+    "modal.divider": "noinherit bg:#161b22 #2a3340",
+    "modal.title": "noinherit bg:#161b22 #79c0ff bold",
+    "modal.subtitle": "noinherit bg:#161b22 #8b949e",
+    "label": "bg:#161b22 #c9d1d9",
+    "text-area": "noinherit bg:#0d1117 #e6edf3",
+    "text-area.prompt": "noinherit bg:#0d1117 #79c0ff bold",
+    "button": "noinherit bg:#21262d #c9d1d9",
+    "button.focused": "noinherit bg:#1f6feb #ffffff bold",
+    "button.arrow": "",
+    "button.text": "",
+    "panel.item": "noinherit bg:#161b22 #c9d1d9",
+    "panel.item.selected": "noinherit bg:#1f3b5c #ffffff bold",
+    "panel.item.active": "noinherit bg:#161b22 #7ee787",
+    "panel.item.dim": "noinherit bg:#161b22 #7d8590",
+    "panel.item.selected.dim": "noinherit bg:#1f3b5c #b6d4fe",
+    "panel.section": "noinherit bg:#161b22 #79c0ff bold",
+    "panel.badge.on": "noinherit bg:#161b22 #7ee787 bold",
+    "panel.badge.off": "noinherit bg:#161b22 #7d8590",
+    "panel.hint": "noinherit bg:#161b22 #8b949e",
+    "panel.error": "noinherit bg:#161b22 #f85149 bold",
+}
+
+
 def copy_to_clipboard(text: str, write_raw: Optional[Callable[[str], None]] = None) -> bool:
     """复制到系统剪贴板：OSC 52（SSH/WSL/多数现代终端都认）+ 本机剪贴板命令兜底。"""
     import base64
@@ -856,6 +1833,52 @@ def copy_to_clipboard(text: str, write_raw: Optional[Callable[[str], None]] = No
         except Exception:
             continue
     return ok
+
+
+def read_from_clipboard() -> Optional[str]:
+    """从系统剪贴板读取纯文本（兼容 Windows/WSL、macOS、Wayland、X11）。"""
+    import shutil
+    import subprocess
+
+    candidates = []
+    if shutil.which("win32yank.exe"):
+        candidates.append(["win32yank.exe", "-o", "--lf"])
+    if shutil.which("pbpaste"):
+        candidates.append(["pbpaste"])
+    if shutil.which("wl-paste"):
+        candidates.append(["wl-paste", "--no-newline"])
+    if shutil.which("xclip"):
+        candidates.append(["xclip", "-selection", "clipboard", "-o"])
+    if shutil.which("xsel"):
+        candidates.append(["xsel", "--clipboard", "--output"])
+    if sys.platform.startswith("win") or shutil.which("powershell.exe"):
+        candidates.append([
+            "powershell.exe",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; "
+            "$t=Get-Clipboard -Raw; if($null -ne $t){[Console]::Out.Write($t)}",
+        ])
+    for cmd in candidates:
+        if not shutil.which(cmd[0]):
+            continue
+        try:
+            proc = subprocess.run(
+                cmd,
+                timeout=3,
+                check=True,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+            )
+            text = proc.stdout.decode("utf-8", errors="replace")
+            if text.startswith("\ufeff"):
+                text = text[1:]
+            return text.replace("\r\n", "\n").replace("\r", "\n")
+        except Exception:
+            continue
+    return None
 
 
 def block_text(blk: "Block", whole: bool = True) -> str:
@@ -900,10 +1923,12 @@ async def run_tui(screen: "PtScreen", hooks: TuiHooks) -> None:
         import asyncio as _asyncio
 
         from prompt_toolkit.application import Application
+        from prompt_toolkit.application.current import get_app
         from prompt_toolkit.buffer import Buffer
         from prompt_toolkit.document import Document
         from prompt_toolkit.widgets import TextArea
         from prompt_toolkit.completion import Completer, Completion
+        from prompt_toolkit.cursor_shapes import CursorShape
         from prompt_toolkit.filters import Condition, has_focus
         from prompt_toolkit.formatted_text import ANSI, to_formatted_text
         from prompt_toolkit.formatted_text.utils import fragment_list_width
@@ -915,7 +1940,7 @@ async def run_tui(screen: "PtScreen", hooks: TuiHooks) -> None:
         from prompt_toolkit.layout.controls import BufferControl, FormattedTextControl, UIContent, UIControl
         from prompt_toolkit.layout.dimension import D
         from prompt_toolkit.layout.margins import ConditionalMargin, ScrollbarMargin
-        from prompt_toolkit.layout.menus import CompletionsMenu
+        from prompt_toolkit.layout.menus import CompletionsMenu, CompletionsMenuControl
         from prompt_toolkit.mouse_events import MouseButton, MouseEventType
         from prompt_toolkit.styles import Style
     except Exception as exc:  # pt 不在/装坏 → 回退 legacy
@@ -932,6 +1957,7 @@ async def run_tui(screen: "PtScreen", hooks: TuiHooks) -> None:
         "flash_until": 0.0,
         "help": False,
         "archive": False,
+        "spin": 0,
     }
 
     def _invalidate() -> None:
@@ -950,10 +1976,14 @@ async def run_tui(screen: "PtScreen", hooks: TuiHooks) -> None:
             return state["busy"]
 
     copy_lock = _asyncio.Lock()
+    paste_lock = _asyncio.Lock()
+    last_copied: List[str] = [""]
+    right_click_down: List[bool] = [False]
 
     def _copy(text: str, what: str) -> None:
         # Clipboard commands may block for seconds. Never run them on the input
         # event loop; serialize copies so the newest selection wins in order.
+        last_copied[0] = text
         async def perform():
             import base64
             async with copy_lock:
@@ -973,6 +2003,38 @@ async def run_tui(screen: "PtScreen", hooks: TuiHooks) -> None:
                     pass
                 _flash(f"已复制{what}（{len(text)} 字）" if ok
                        else "复制失败：终端不支持 OSC52 且没有剪贴板命令")
+        if app_ref:
+            app_ref[0].create_background_task(perform())
+
+    def _paste_to_input() -> None:
+        """从系统剪贴板异步读取文本并粘贴到输入框光标处。"""
+        if app_ref:
+            state["sel"] = None
+            app_ref[0].layout.focus(input_window)
+            _invalidate()
+
+        async def perform():
+            async with paste_lock:
+                text = await _asyncio.to_thread(read_from_clipboard)
+                if text is None and last_copied[0]:
+                    text = last_copied[0]
+                if text is None:
+                    _flash("未能读取系统剪贴板（可用 Shift+右键 或 Ctrl+Shift+V 粘贴）", 3.5)
+                    return
+                if not text:
+                    _flash("剪贴板为空")
+                    return
+                if len(text) > 200_000:
+                    text = text[:200_000]
+                    _flash("剪贴板内容过长，已截取前 200,000 字粘贴", 3.5)
+                if input_buffer.selection_state:
+                    input_buffer.cut_selection()
+                input_buffer.insert_text(text)
+                if app_ref:
+                    app_ref[0].layout.focus(input_window)
+                _flash(f"已粘贴（{len(text)} 字）", 1.8)
+                _invalidate()
+
         if app_ref:
             app_ref[0].create_background_task(perform())
 
@@ -1089,7 +2151,11 @@ async def run_tui(screen: "PtScreen", hooks: TuiHooks) -> None:
                 output_window.scroll_by(-3)
             elif et == MouseEventType.SCROLL_DOWN:
                 output_window.scroll_by(3)
+            elif et == MouseEventType.MOUSE_DOWN and ev.button == MouseButton.RIGHT:
+                right_click_down[0] = True
+                drag.update(anchor=None, end=None, active=False, moved=False, edge=0)
             elif et == MouseEventType.MOUSE_DOWN and ev.button == MouseButton.LEFT:
+                right_click_down[0] = False
                 drag.update(anchor=pos, end=pos, active=True, moved=False, edge=0)
                 if output_window.follow:
                     output_window.vertical_scroll = output_window.max_top
@@ -1103,6 +2169,11 @@ async def run_tui(screen: "PtScreen", hooks: TuiHooks) -> None:
                 drag["moved"] = drag["moved"] or pos != drag["anchor"]
                 drag["edge"] = _drag_edge(pos)
             elif et == MouseEventType.MOUSE_UP:
+                if ev.button == MouseButton.RIGHT or right_click_down[0]:
+                    right_click_down[0] = False
+                    drag.update(anchor=None, end=None, active=False, moved=False, edge=0)
+                    _paste_to_input()
+                    return None
                 was_drag = drag["active"] and drag["moved"] and _sel_range() is not None
                 drag.update(active=False, edge=0)
                 if was_drag:
@@ -1134,6 +2205,21 @@ async def run_tui(screen: "PtScreen", hooks: TuiHooks) -> None:
                     _copy(text, "选中内容")
                 _invalidate()
                 return None
+            if direction > 0 and not drag["active"]:
+                btn = getattr(ev, "button", MouseButton.LEFT)
+                if ev.event_type == MouseEventType.MOUSE_DOWN and btn == MouseButton.RIGHT:
+                    right_click_down[0] = True
+                    return None
+                if ev.event_type == MouseEventType.MOUSE_UP and (btn == MouseButton.RIGHT or right_click_down[0]):
+                    right_click_down[0] = False
+                    _paste_to_input()
+                    return None
+                if ev.event_type == MouseEventType.MOUSE_DOWN and btn == MouseButton.LEFT and app_ref:
+                    right_click_down[0] = False
+                    state["sel"] = None
+                    app_ref[0].layout.focus(input_window)
+                    _invalidate()
+                    return None
             return NotImplemented
         return _mouse
 
@@ -1193,6 +2279,10 @@ async def run_tui(screen: "PtScreen", hooks: TuiHooks) -> None:
                 if row >= count:
                     return []
                 text = rows[row][0]
+                if _busy() and "⠋" in text:
+                    glyph = _SPINNER[state["spin"] % len(_SPINNER)]
+                    if glyph != "⠋":
+                        text = text.replace("⠋", glyph, 1)
                 line = _line_fragments(text)
                 if rng is not None and rng[0][0] <= row <= rng[1][0]:
                     a = rng[0][1] if row == rng[0][0] else 0
@@ -1299,8 +2389,33 @@ async def run_tui(screen: "PtScreen", hooks: TuiHooks) -> None:
             return frags
         return [("", " " * fragment_list_width(frags))]
 
+    class _InputBufferControl(BufferControl):
+        """支持单击立即聚焦并定位光标、以及鼠标右键直接粘贴。"""
+
+        def mouse_handler(self, mouse_event):
+            et = mouse_event.event_type
+            btn = getattr(mouse_event, "button", MouseButton.LEFT)
+            if et == MouseEventType.MOUSE_DOWN and btn == MouseButton.RIGHT:
+                right_click_down[0] = True
+                if app_ref:
+                    state["sel"] = None
+                    app_ref[0].layout.focus(input_window)
+                _invalidate()
+                return None
+            if et == MouseEventType.MOUSE_UP and (btn == MouseButton.RIGHT or right_click_down[0]):
+                right_click_down[0] = False
+                _paste_to_input()
+                return None
+            if et == MouseEventType.MOUSE_DOWN and btn == MouseButton.LEFT:
+                right_click_down[0] = False
+                state["sel"] = None
+                if app_ref and not app_ref[0].layout.has_focus(input_window):
+                    app_ref[0].layout.focus(input_window)
+                    _invalidate()
+            return super().mouse_handler(mouse_event)
+
     input_window = Window(
-        content=BufferControl(buffer=input_buffer),
+        content=_InputBufferControl(buffer=input_buffer, focus_on_click=True),
         height=D(min=1, max=6), get_line_prefix=_prefix, wrap_lines=True,
         dont_extend_height=True)
 
@@ -1394,20 +2509,20 @@ async def run_tui(screen: "PtScreen", hooks: TuiHooks) -> None:
         items = data.get('items') or []
         result = [('class:hint', f' 待发 {len(items)} 条 · /queue 管理 ')]
         if data.get('paused') and data.get('reason') != 'ask':
-            result.append(('class:title.name', '[继续发送] ', _queue_click('resume', data)))
+            result.append(('class:queue.action', '[继续发送] ', _queue_click('resume', data)))
         def expand(event):
             if event.event_type == MouseEventType.MOUSE_UP:
                 queue_expanded[0] = not queue_expanded[0]
                 _invalidate()
         if len(items) > 3:
-            result.append(('class:title.name', '[收起]\n' if queue_expanded[0] else '[展开]\n', expand))
+            result.append(('class:queue.action', '[收起]\n' if queue_expanded[0] else '[展开]\n', expand))
         else:
             result.append(('', '\n'))
         for item in items[:12 if queue_expanded[0] else 3]:
             preview = fit_title(item['text'], max(12, _columns() - 30))
             result += [('class:hint', f" {item['id'][:8]} {preview} "),
-                       ('class:title.warn', '[❌]', _queue_click('cancel', item)),
-                       ('class:title.name', ' [编辑]', _queue_click('edit', item)),
+                       ('class:queue.warn', '[❌]', _queue_click('cancel', item)),
+                       ('class:queue.action', ' [编辑]', _queue_click('edit', item)),
                        ('class:hint', '\n ' + REASONS.get(item['reason'], '排队中') + '\n')]
         return result[:-1] + [('class:hint', result[-1][1].rstrip('\n'))] if result else []
 
@@ -1421,15 +2536,6 @@ async def run_tui(screen: "PtScreen", hooks: TuiHooks) -> None:
             return app_ref[0].output.get_size().columns
         except Exception:
             return 80
-
-    def _status_bar():
-        try:
-            snapshot = hooks.conversation()
-            name = snapshot.get('name') or 'xgent'
-            model_name = hooks.status_text()
-        except Exception:
-            name, model_name = 'xgent', ''
-        return title_fragments(name, model_name, _columns(), _busy())
 
     def _mode() -> str:
         if state["archive"]:
@@ -1447,16 +2553,17 @@ async def run_tui(screen: "PtScreen", hooks: TuiHooks) -> None:
         return "input"
 
     def _hint_bar():
+        cols = _columns()
         if screen.flash_text and time.monotonic() < screen.flash_until:
-            return [('class:hint.flash', ' ' + fit_title(screen.flash_text, _columns() - 1))]
+            return [('class:hint.flash', ' ' + fit_title(screen.flash_text, cols - 1))]
         if state["flash"] and time.monotonic() < state["flash_until"]:
-            return [("class:hint.flash", " " + state["flash"])]
+            return [("class:hint.flash", " " + fit_title(state["flash"], cols - 1))]
         running = hooks.running() or {}
         current = hooks.conversation().get('conversation_id')
         if running and running.get('conversation_id') != current:
-            return [('class:hint', ' ' + fit_title('后台：' + str(running.get('name') or '其他对话') + ' · 运行中 · F4 对话', _columns() - 1))]
-        extra = 'F4 对话 · F5 更早 · ' if hooks.manage_conversation is not None else ''
-        return [("class:hint", " " + fit_title(extra + compact_hint_text(_mode()), _columns() - 1))]
+            return [('class:hint', ' ' + fit_title('后台：' + str(running.get('name') or '其他对话') + ' · 运行中 · F4 对话', cols - 1))]
+        extra = 'Ctrl+K 面板 · F4 对话 · F7 模型 · ' if hooks.manage_conversation is not None else 'Ctrl+K 面板 · '
+        return [("class:hint", " " + fit_title(extra + compact_hint_text(_mode()), cols - 1))]
 
     def _input_rule():
         typing = bool(app_ref) and app_ref[0].layout.has_focus(input_window)
@@ -1466,24 +2573,78 @@ async def run_tui(screen: "PtScreen", hooks: TuiHooks) -> None:
         return [("class:rule", "──"), ("class:rule.label", label), ("class:rule", "─" * rest)]
 
     up_edge, down_edge = _edge_handler(-1), _edge_handler(1)
-    status_window = Window(FormattedTextControl(
-        lambda: [(st, t, (lambda ev: screen.on_conversations() if ev.event_type == MouseEventType.MOUSE_UP and not drag['active'] else up_edge(ev))) for st, t, *_ in _status_bar()]), height=1, style="class:title")
+    panel_actions: Dict[str, Callable[[], None]] = {}
+
+    def _top_click(action_key: str):
+        def _handle(ev):
+            if drag['active']:
+                return up_edge(ev)
+            if ev.event_type == MouseEventType.MOUSE_UP and getattr(ev, 'button', MouseButton.LEFT) not in (MouseButton.RIGHT, MouseButton.MIDDLE):
+                fn = panel_actions.get(action_key)
+                if fn is not None:
+                    fn()
+                return None
+            return up_edge(ev)
+        return _handle
+
+    def _interactive_status_bar():
+        from wcwidth import wcswidth
+        cols = _columns()
+        try:
+            snapshot = hooks.conversation()
+            name = snapshot.get('name') or 'xgent'
+            model_name = hooks.status_text()
+        except Exception:
+            name, model_name = 'xgent', ''
+        if hooks.manage_conversation is None and hooks.list_models is None and hooks.read_settings is None:
+            return [(st, t, _top_click('conversations')) for st, t, *_ in title_fragments(name, model_name, cols, _busy(), state["spin"])]
+
+        icon = _SPINNER[state["spin"] % len(_SPINNER)] if _busy() else '☰'
+        right_parts = []
+        if cols >= 104:
+            right_parts.append(('class:title.btn', ' ⌘K ', _top_click('palette')))
+        if hooks.search_history is not None and cols >= 74:
+            right_parts.append(('class:title.btn', ' ⌕ ', _top_click('search')))
+        if (hooks.read_settings is not None or hooks.manage_conversation is not None) and cols >= 64:
+            right_parts.append(('class:title.btn', ' ⚙ ', _top_click('settings')))
+
+        right_fixed_w = sum(max(0, wcswidth(t)) for _, t, _ in right_parts)
+        icon_prefix = ' ' + icon + ' '
+        icon_w = max(0, wcswidth(icon_prefix))
+        avail = max(4, cols - right_fixed_w - icon_w - 3)
+        name_budget = max(4, int(avail * 0.56))
+        model_budget = max(0, avail - name_budget)
+        name_fit = fit_title(name or '选择对话', name_budget)
+        model_raw = (model_name or '未设置模型') + (' ▾' if hooks.list_models is not None and model_budget >= 8 else '')
+        model_fit = fit_title(model_raw, model_budget) if model_budget >= 4 else ''
+        model_str = (model_fit + ' ') if model_fit else ''
+        used = icon_w + max(0, wcswidth(name_fit)) + right_fixed_w + max(0, wcswidth(model_str))
+        gap = max(1, cols - used)
+
+        out = [
+            ('class:title.busy' if _busy() else 'class:title.name', icon_prefix + name_fit, _top_click('conversations')),
+            ('class:title', ' ' * gap, _top_click('conversations')),
+        ]
+        out.extend(right_parts)
+        if model_str:
+            out.append(('class:title.model', model_str, _top_click('models' if hooks.list_models is not None else 'palette')))
+        return out
+
+    status_window = Window(FormattedTextControl(_interactive_status_bar), height=1, style="class:title")
     rule_window = Window(FormattedTextControl(
         lambda: [(st, t, down_edge) for st, t, *_ in _input_rule()]), height=1)
     hint_window = Window(FormattedTextControl(_hint_bar), height=1, style="class:hint")
     help_window = ConditionalContainer(
         Window(FormattedTextControl(
             " 操作帮助 · F1 关闭\n"
-            " Enter 发送 · Alt+Enter 换行\n"
-            " Ctrl+C 中断/退出 · Esc 浏览\n"
-            " Tab / Shift+Tab 补全或选块\n"
-            " 浏览：Enter 折叠 · y/Y 复制\n"
-            " PgUp/PgDn 翻页 · Ctrl+Home/End 首尾\n"
-            " Ctrl+O 最近工具 · F2 原生选择\n"
-            " F4 对话管理 · F5 更早历史\n"
-            " F3 输出存档 · F5/F6 存档翻页\n"
-            " 鼠标：滚轮翻页 · 拖选复制"),
-            height=D(min=1, max=10), dont_extend_height=True,
+            " Ctrl+K 命令面板 · F7 切换模型 · F6 快捷设置\n"
+            " Ctrl+F 全局搜索 · F8 用量统计 · F4 对话管理\n"
+            " F5 更早历史 · F3 输出存档 · F2 原生选择\n"
+            " Enter 发送 · Alt+Enter 换行 · Ctrl+C 中断/退出\n"
+            " Esc 浏览 · Tab 选块 · Enter 折叠 · y/Y 复制\n"
+            " PgUp/PgDn 翻页 · Ctrl+O 最近工具\n"
+            " 顶栏图标可直接点击 · 对话列表双击直接进入 · 右键直接粘贴"),
+            height=D(min=1, max=9), dont_extend_height=True,
             wrap_lines=True, style="class:hint"),
         filter=Condition(lambda: state["help"]),
     )
@@ -1549,6 +2710,65 @@ async def run_tui(screen: "PtScreen", hooks: TuiHooks) -> None:
     in_input = has_focus(input_window)
     in_out = has_focus(output_window)
     has_sel = Condition(lambda: state["sel"] is not None)
+    has_menu = Condition(lambda: bool(
+        input_buffer.complete_state and input_buffer.complete_state.completions
+    ))
+
+    def _move_completion(delta: int, *, wrap: bool = True) -> None:
+        cs = input_buffer.complete_state
+        if not cs or not cs.completions:
+            return
+        cur = _active_completion_index(cs) or 0
+        count = len(cs.completions)
+        nxt = (cur + delta) % count if wrap else max(0, min(count - 1, cur + delta))
+        cs.go_to_index(nxt)
+        _invalidate()
+
+    def _apply_active_completion(buf: Buffer) -> Optional[str]:
+        cs = buf.complete_state
+        idx = _active_completion_index(cs)
+        if idx is None:
+            return None
+        cs.go_to_index(idx)
+        new_text, new_cursor = cs.new_text_and_position()
+        buf.complete_state = None
+        buf.set_document(Document(new_text, new_cursor), bypass_readonly=True)
+        _invalidate()
+        return new_text
+
+    class _SlashCompletionsMenuControl(CompletionsMenuControl):
+        """菜单弹出即默认高亮首项，不提前改写输入缓冲中的前缀。"""
+
+        def create_content(self, width, height):
+            complete_state = get_app().current_buffer.complete_state
+            if complete_state and complete_state.completions:
+                prev_index = complete_state.complete_index
+                if prev_index is None:
+                    complete_state.complete_index = 0
+                try:
+                    return super().create_content(width, height)
+                finally:
+                    complete_state.complete_index = prev_index
+            return super().create_content(width, height)
+
+        def mouse_handler(self, mouse_event):
+            buf = get_app().current_buffer
+            cs = buf.complete_state
+            if not cs or not cs.completions:
+                return None
+            if mouse_event.event_type == MouseEventType.MOUSE_UP:
+                row = mouse_event.position.y
+                if 0 <= row < len(cs.completions):
+                    cs.go_to_index(row)
+                    _apply_active_completion(buf)
+                return None
+            if mouse_event.event_type == MouseEventType.SCROLL_DOWN:
+                _move_completion(3, wrap=False)
+                return None
+            if mouse_event.event_type == MouseEventType.SCROLL_UP:
+                _move_completion(-3, wrap=False)
+                return None
+            return None
 
     def _to_input(event) -> None:
         state["sel"] = None
@@ -1564,9 +2784,8 @@ async def run_tui(screen: "PtScreen", hooks: TuiHooks) -> None:
     def _submit(event):
         _sync_view()
         buf = input_buffer
-        if buf.complete_state and buf.complete_state.current_completion:
-            buf.apply_completion(buf.complete_state.current_completion)
-            return
+        if buf.complete_state and buf.complete_state.completions:
+            _apply_active_completion(buf)
         text = buf.text
         if not text.strip():
             buf.reset()
@@ -1636,6 +2855,36 @@ async def run_tui(screen: "PtScreen", hooks: TuiHooks) -> None:
     def _conversations(event):
         screen.on_conversations()
 
+    @kb.add('c-k', filter=~viewing_archive)
+    def _open_palette(event):
+        fn = panel_actions.get('palette')
+        if fn is not None:
+            fn()
+
+    @kb.add('f7', filter=~viewing_archive)
+    def _open_models(event):
+        fn = panel_actions.get('models')
+        if fn is not None:
+            fn()
+
+    @kb.add('f6', filter=~viewing_archive)
+    def _open_settings(event):
+        fn = panel_actions.get('settings')
+        if fn is not None:
+            fn()
+
+    @kb.add('c-f', filter=~viewing_archive)
+    def _open_search(event):
+        fn = panel_actions.get('search')
+        if fn is not None:
+            fn()
+
+    @kb.add('f8', filter=~viewing_archive)
+    def _open_usage(event):
+        fn = panel_actions.get('usage')
+        if fn is not None:
+            fn()
+
     @kb.add('f5', filter=~viewing_archive)
     def _older(event):
         if hooks.load_older is None:
@@ -1661,28 +2910,44 @@ async def run_tui(screen: "PtScreen", hooks: TuiHooks) -> None:
     @kb.add("tab", filter=in_input)
     def _tab(event):
         buf = input_buffer
-        if buf.complete_state:
-            buf.complete_next()
-        elif buf.text.startswith("/"):
-            buf.start_completion(select_first=True)
+        if buf.complete_state and buf.complete_state.completions:
+            _apply_active_completion(buf)
+        elif buf.text.startswith("/") and " " not in buf.text and "\n" not in buf.text:
+            buf.start_completion(select_first=False)
         else:
             buf.insert_text("    ")
 
     @kb.add("s-tab", filter=in_input)
     def _stab(event):
-        if input_buffer.complete_state:
-            input_buffer.complete_previous()
+        if input_buffer.complete_state and input_buffer.complete_state.completions:
+            _move_completion(-1)
 
-    @kb.add("escape", filter=in_input)
-    def _esc_input(event):
-        if input_buffer.complete_state:
-            input_buffer.cancel_completion()
+    @kb.add("backspace", filter=in_input)
+    def _backspace(event):
+        buf = input_buffer
+        if buf.selection_state:
+            buf.cut_selection()
         else:
-            _to_output(event)   # 草稿保留
+            buf.delete_before_cursor(count=event.arg)
+        if (buf.text.startswith("/") and " " not in buf.text
+                and "\n" not in buf.text and buf.cursor_position == len(buf.text)):
+            buf.start_completion(select_first=False)
+
+    @kb.add("escape", filter=in_input & has_menu, eager=True)
+    def _esc_menu(event):
+        input_buffer.cancel_completion()
+
+    @kb.add("escape", filter=in_input & ~has_menu)
+    def _esc_input(event):
+        _to_output(event)   # 草稿保留
 
     @kb.add("c-p", filter=in_input)
     def _hist_prev(event):
         input_buffer.history_backward()
+
+    @kb.add("c-v", filter=in_input)
+    def _ctrl_v_paste(event):
+        _paste_to_input()
 
     @kb.add("c-n", filter=in_input)
     def _hist_next(event):
@@ -1831,6 +3096,14 @@ async def run_tui(screen: "PtScreen", hooks: TuiHooks) -> None:
     # even after typing a draft, rather than unexpectedly changing input history.
     native_mouse = Condition(lambda: not state["mouse"] and not state["archive"])
 
+    @kb.add("up", filter=in_input & has_menu & ~native_mouse)
+    def _menu_up(event):
+        _move_completion(-1)
+
+    @kb.add("down", filter=in_input & has_menu & ~native_mouse)
+    def _menu_down(event):
+        _move_completion(1)
+
     @kb.add("up", filter=native_mouse)
     def _native_up(event):
         output_window.scroll_by(-1)
@@ -1901,9 +3174,9 @@ async def run_tui(screen: "PtScreen", hooks: TuiHooks) -> None:
 
     @kb.add("y", filter=in_out & has_sel)
     def _copy_block(event):
-        blk = model._block(state["sel"])
-        if blk is not None:
-            _copy(block_text(blk, whole=False), "代码")
+        copied = model.copy_text_for(state["sel"])
+        if copied is not None:
+            _copy(copied, "代码")
 
     @kb.add("Y", filter=in_out & has_sel)
     def _copy_message(event):
@@ -1942,6 +3215,8 @@ async def run_tui(screen: "PtScreen", hooks: TuiHooks) -> None:
         input_buffer.insert_text(data)
 
     # -- 布局 / App ---------------------------------------------------------
+    completion_menu = CompletionsMenu(max_height=10, scroll_offset=1)
+    completion_menu.content.content = _SlashCompletionsMenuControl()
     body = FloatContainer(
         HSplit([
             status_window,
@@ -1953,32 +3228,15 @@ async def run_tui(screen: "PtScreen", hooks: TuiHooks) -> None:
             input_window,
             hint_window,
         ]),
-        floats=[Float(xcursor=True, ycursor=True,
-                      content=CompletionsMenu(max_height=10, scroll_offset=1))],
+        floats=[Float(xcursor=True, ycursor=True, content=completion_menu)],
     )
-    style = Style.from_dict({
-        "title": "#808080",
-        "title.name": "#5fafff bold",
-        "title.model": "#808080",
-        "title.ok": "#5faf87",
-        "title.busy": "#d7af5f",
-        "title.warn": "#d7af5f",
-        "rule": "#585858",
-        "rule.label": "#808080",
-        "hint": "#808080",
-        "hint.flash": "#d7af5f bold",
-        "completion-menu": "",
-        "completion-menu.completion.current": "reverse",
-        "completion-menu.meta.completion": "#808080",
-        "completion-menu.meta.completion.current": "reverse",
-        "scrollbar.background": "",
-        "scrollbar.button": "#585858",
-    })
+    style = Style.from_dict(_TUI_STYLE_DICT)
 
     try:
         app = Application(
             layout=Layout(body, focused_element=input_window),   # 一进来就聚焦输入框
             key_bindings=kb, style=style, full_screen=True,
+            cursor=CursorShape.BLINKING_BEAM,
             mouse_support=Condition(lambda: state["mouse"]),
             min_redraw_interval=1 / 30,
         )
@@ -1987,8 +3245,104 @@ async def run_tui(screen: "PtScreen", hooks: TuiHooks) -> None:
     app_ref.append(app)
 
     from .tui_conversations import ConversationPanel
-    panel = ConversationPanel(lambda: app, lambda: body, hooks, lambda: app.layout.focus(input_window))
+    from .tui_panels import (
+        CommandPalettePanel,
+        GlobalSearchPanel,
+        ModelPickerPanel,
+        PanelHost,
+        QuickSettingsPanel,
+        UsageDashboardPanel,
+    )
+
+    host = PanelHost(lambda: app, lambda: body, lambda: app.layout.focus(input_window), _flash)
+    panel = ConversationPanel(
+        lambda: app,
+        lambda: body,
+        hooks,
+        lambda: app.layout.focus(input_window),
+        on_before_open=lambda: host.close_all(restore_focus=False),
+    )
+    host.register_external(lambda: panel.active, lambda: panel.close(restore_focus=False))
+
+    creating_conv = [False]
+
+    def _create_conversation() -> None:
+        if creating_conv[0] or hooks.manage_conversation is None:
+            return
+        creating_conv[0] = True
+
+        async def _go():
+            try:
+                await hooks.manage_conversation('create', None)
+            except Exception as exc:
+                _flash(str(exc), 4)
+            finally:
+                creating_conv[0] = False
+                _invalidate()
+
+        app.create_background_task(_go())
+
+    def _toggle_mouse_from_panel() -> None:
+        state["mouse"] = not state["mouse"]
+        drag.update(anchor=None, end=None, active=False, moved=False, edge=0)
+        _alt_scroll(not state["mouse"])
+        _invalidate()
+
+    def _run_slash_from_palette(cmd: str) -> None:
+        input_buffer.set_document(Document(cmd, len(cmd)))
+        app.layout.focus(input_window)
+        _submit(type('_Ev', (), {'app': app})())
+
+    model_panel = ModelPickerPanel(host, hooks)
+    search_panel = GlobalSearchPanel(host, hooks)
+    usage_panel = UsageDashboardPanel(host, hooks, _copy)
+    settings_panel = QuickSettingsPanel(
+        host,
+        hooks,
+        {
+            'get_mouse': lambda: state["mouse"],
+            'toggle_mouse': _toggle_mouse_from_panel,
+            'open_models': (lambda: host.open_panel(model_panel, 'chat')) if hooks.list_models is not None else None,
+            'open_usage': (lambda: host.open_panel(usage_panel)) if hooks.read_usage is not None else None,
+        },
+    )
+
+    def _palette_actions() -> list[dict]:
+        items: list[dict] = []
+        if hooks.manage_conversation is not None:
+            items.append({'title': '对话记录与管理', 'desc': '切换、搜索、归档或删除对话', 'shortcut': 'F4', 'action': screen.on_conversations})
+            items.append({'title': '新建对话', 'desc': '开启一段新的空对话', 'shortcut': '/new', 'action': _create_conversation})
+        if hooks.list_models is not None:
+            items.append({'title': '切换对话模型', 'desc': '图形化筛选并切换提供商与模型', 'shortcut': 'F7', 'action': lambda: host.open_panel(model_panel, 'chat')})
+            items.append({'title': '切换媒体模型', 'desc': '选择生图 / 多模态媒体模型', 'shortcut': 'F7', 'action': lambda: host.open_panel(model_panel, 'media')})
+        items.append({'title': '快捷设置与开关', 'desc': 'Agent / 思考强度 / 流式 / 深度实时开关', 'shortcut': 'F6', 'action': lambda: host.open_panel(settings_panel)})
+        if hooks.search_history is not None:
+            items.append({'title': '全局搜索历史消息', 'desc': '跨所有对话全文检索并跳转', 'shortcut': 'Ctrl+F', 'action': lambda: host.open_panel(search_panel)})
+        if hooks.read_usage is not None:
+            items.append({'title': '用量与费用统计', 'desc': 'Token 消耗、缓存命中率与柱状图', 'shortcut': 'F8', 'action': lambda: host.open_panel(usage_panel)})
+        items.append({'title': '展开所有折叠块', 'desc': '展开当前对话全部工具与代码输出', 'shortcut': 'a', 'action': lambda: (model.set_all_expanded(True), _invalidate())})
+        items.append({'title': '收起所有折叠块', 'desc': '收起当前对话全部工具与代码输出', 'shortcut': 'z', 'action': lambda: (model.set_all_expanded(False), _invalidate())})
+        items.append({'title': '切换鼠标模式', 'desc': 'TUI 鼠标接管 / 终端原生选择', 'shortcut': 'F2', 'action': _toggle_mouse_from_panel})
+        items.append({'title': '显示 / 隐藏操作帮助', 'desc': '查看全部快捷键说明', 'shortcut': 'F1', 'action': lambda: (state.__setitem__('help', not state['help']), _invalidate())})
+        try:
+            for name in hooks.command_names() or ():
+                cmd = '/' + str(name).lstrip('/')
+                items.append({'title': cmd, 'desc': str(hooks.describe_command(str(name)) or ''), 'shortcut': '', 'command': cmd})
+        except Exception:
+            pass
+        return items
+
+    palette_panel = CommandPalettePanel(host, _palette_actions, _run_slash_from_palette)
+
     screen.on_conversations = lambda: panel.close() if panel.active else panel.open()
+    panel_actions.update({
+        'conversations': screen.on_conversations,
+        'palette': lambda: host.open_panel(palette_panel),
+        'models': lambda: host.open_panel(model_panel, 'chat'),
+        'settings': lambda: host.open_panel(settings_panel),
+        'search': lambda: host.open_panel(search_panel),
+        'usage': lambda: host.open_panel(usage_panel),
+    })
 
     def _on_change() -> None:
         _sync_view()
@@ -2011,6 +3365,8 @@ async def run_tui(screen: "PtScreen", hooks: TuiHooks) -> None:
             frame = int(time.monotonic() * 10)
             if (_busy() or state["flash"] or state["exit_armed"] or screen.flash_until > time.monotonic()) and frame != last_frame:
                 last_frame = frame
+                if _busy():
+                    state["spin"] = (state["spin"] + 1) % len(_SPINNER)
                 if state["flash"] and time.monotonic() >= state["flash_until"]:
                     state["flash"] = ""
                 if state["exit_armed"] and time.monotonic() - state["exit_armed"] >= 2.0:

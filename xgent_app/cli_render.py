@@ -282,13 +282,18 @@ def wrap_line(text: str, width: int) -> List[str]:
                 continue
             word_width = display_width(word)
             space_width = display_width(pending_space)
-            if current_width and current_width + space_width + word_width > width:
+            if (
+                current_width
+                and current_width + space_width + word_width > width
+                and word_width <= width
+                and not re.search(r"[\u4e00-\u9fff]", word)
+            ):
                 flush()
             elif pending_space:
                 current += pending_space
                 current_width += space_width
                 pending_space = ""
-            if word_width <= width:
+            if current_width + word_width <= width:
                 current += word
                 current_width += word_width
                 continue
@@ -595,7 +600,367 @@ def html_to_ansi(text: str, palette: Optional[Palette] = None) -> str:
         result = new_result
 
     result = re.sub(r"<[^>]+>", "", result)          # 剩余未知标签一律剥掉
-    return _html.unescape(result)
+    return _html.unescape(result).replace("\u00a0", " ")
+
+
+# --------------------------------------------------------------------------
+# 终端数学公式 Unicode 渲染（纯显示层，不修改原文、剪贴板或代码段）
+# --------------------------------------------------------------------------
+
+_MATH_SYMBOLS = {
+    "alpha": "α", "beta": "β", "gamma": "γ", "delta": "δ", "epsilon": "ε",
+    "varepsilon": "ε", "zeta": "ζ", "eta": "η", "theta": "θ", "vartheta": "ϑ",
+    "iota": "ι", "kappa": "κ", "lambda": "λ", "mu": "μ", "nu": "ν", "xi": "ξ",
+    "pi": "π", "rho": "ρ", "sigma": "σ", "tau": "τ", "upsilon": "υ",
+    "phi": "φ", "varphi": "φ", "chi": "χ", "psi": "ψ", "omega": "ω",
+    "Gamma": "Γ", "Delta": "Δ", "Theta": "Θ", "Lambda": "Λ", "Xi": "Ξ",
+    "Pi": "Π", "Sigma": "Σ", "Upsilon": "Υ", "Phi": "Φ", "Psi": "Ψ", "Omega": "Ω",
+    "oint": "∮", "iiint": "∭", "iint": "∬", "int": "∫", "sum": "∑", "prod": "∏",
+    "partial": "∂", "nabla": "∇", "infty": "∞", "times": "×", "cdot": "·",
+    "div": "÷", "pm": "±", "mp": "∓", "leq": "≤", "le": "≤", "geq": "≥", "ge": "≥",
+    "neq": "≠", "ne": "≠", "approx": "≈", "equiv": "≡", "sim": "∼", "propto": "∝",
+    "to": "→", "rightarrow": "→", "leftarrow": "←", "leftrightarrow": "↔",
+    "Rightarrow": "⇒", "Leftarrow": "⇐", "Leftrightarrow": "⇔", "mapsto": "↦",
+    "in": "∈", "notin": "∉", "subset": "⊂", "subseteq": "⊆", "supset": "⊃",
+    "supseteq": "⊇", "cup": "∪", "cap": "∩", "emptyset": "∅", "forall": "∀",
+    "exists": "∃", "neg": "¬", "land": "∧", "lor": "∨", "degree": "°",
+    "dots": "…", "ldots": "…", "cdots": "⋯", "vdots": "⋮", "ddots": "⋱",
+    "circ": "∘", "perp": "⊥", "parallel": "∥", "angle": "∠", "star": "⋆",
+}
+_MATH_FUNCS = (
+    "sin", "cos", "tan", "cot", "sec", "csc", "arcsin", "arccos", "arctan",
+    "sinh", "cosh", "tanh", "log", "ln", "exp", "lim", "sup", "inf",
+    "max", "min", "arg", "det", "dim", "ker", "deg", "gcd", "mod",
+)
+_SUP_MAP = str.maketrans("0123456789+-=()nijk", "⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻⁼⁽⁾ⁿⁱʲᵏ")
+_SUB_MAP = str.maketrans("0123456789+-=()ijkmnx", "₀₁₂₃₄₅₆₇₈₉₊₋₌₍₎ᵢⱼₖₘₙₓ")
+
+
+def _math_is_escaped(text: str, pos: int) -> bool:
+    bs = 0
+    idx = pos - 1
+    while idx >= 0 and text[idx] == "\\":
+        bs += 1
+        idx -= 1
+    return (bs & 1) == 1
+
+
+def _is_likely_inline_math(body: str) -> bool:
+    if not body or not body.strip():
+        return False
+    if body[0].isspace() or body[-1].isspace() or "\n" in body:
+        return False
+    if re.search(r"[\u4e00-\u9fff]", body) and not re.search(r"[\\^_=+\-*/<>()\[\]{}|]", body):
+        return False
+    if body[0].isdigit() and re.search(r"\s", body) and not re.search(r"[\\^_=+\-*/<>()\[\]{}|]", body):
+        return False
+    return True
+
+
+def _extract_braced(text: str, start: int) -> Tuple[Optional[str], int]:
+    """Read `{...}` starting at `start`; returns `(inner, next_pos)` or `(None, start)`."""
+    n = len(text)
+    pos = start
+    while pos < n and text[pos].isspace():
+        pos += 1
+    if pos >= n or text[pos] != "{":
+        return None, start
+    depth = 0
+    i = pos
+    while i < n:
+        ch = text[i]
+        if ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return text[pos + 1:i], i + 1
+        i += 1
+    return None, start
+
+
+def _format_tex_expr(expr: str) -> str:
+    """Best-effort LaTeX -> readable Unicode math expression for terminal display."""
+    s = str(expr or "").strip()
+    if not s:
+        return ""
+    # Unwrap \text{...}, \mathbf{...}, \mathrm{...}, \operatorname{...}, etc.
+    for _ in range(64):
+        m = re.search(r"\\(?:text|textbf|textit|textrm|mathbf|mathrm|mathit|mathsf|mathtt|mathcal|mathbb|boldsymbol|operatorname|hat|bar|vec|tilde|overline)\s*\{", s)
+        if not m:
+            break
+        inner, end_pos = _extract_braced(s, m.end() - 1)
+        if inner is None:
+            break
+        s = s[:m.start()] + inner.strip() + s[end_pos:]
+
+    # \frac{a}{b} -> a/b (parenthesize compound numerator/denominator)
+    for _ in range(24):
+        m = re.search(r"\\(?:d|t)?frac\b", s)
+        if not m:
+            break
+        num, pos1 = _extract_braced(s, m.end())
+        if num is None:
+            break
+        den, pos2 = _extract_braced(s, pos1)
+        if den is None:
+            break
+        nf = _format_tex_expr(num)
+        df = _format_tex_expr(den)
+        if any(c in nf for c in " +-=×·") and not (nf.startswith("(") and nf.endswith(")")):
+            nf = f"({nf})"
+        if any(c in df for c in " +-=×·/") and not (df.startswith("(") and df.endswith(")")):
+            df = f"({df})"
+        s = s[:m.start()] + f"{nf} / {df}" + s[pos2:]
+
+    # \sqrt{x} -> √(x) or √x
+    for _ in range(6):
+        m = re.search(r"\\sqrt\b", s)
+        if not m:
+            break
+        inner, end_pos = _extract_braced(s, m.end())
+        if inner is None:
+            break
+        body = _format_tex_expr(inner)
+        rep = f"√({body})" if len(body) > 2 or " " in body else f"√{body}"
+        s = s[:m.start()] + rep + s[end_pos:]
+
+    # Remove sizing / spacing commands
+    s = re.sub(r"\\(?:left|right|big|Big|bigg|Bigg|displaystyle|textstyle)\b", "", s)
+    s = re.sub(r"\\[,;:! ]", " ", s)
+    s = re.sub(r"\\q?quad\b", "  ", s)
+    s = s.replace(r"\%", "%").replace(r"\{", "{").replace(r"\}", "}").replace(r"\_", "_")
+
+    # Named functions (\sin, \cos, \log, ...)
+    s = re.sub(r"\\(" + "|".join(_MATH_FUNCS) + r")\b", r"\1", s)
+    # Named symbols (\alpha, \oint, \times, ...)
+    s = re.sub(r"\\([A-Za-z]+)", lambda m: _MATH_SYMBOLS.get(m.group(1), m.group(0)), s)
+
+    # Superscripts & subscripts (Unicode when representable for short indices/digits)
+    def _script_pass(text: str, marker: str, trans: dict, max_unicode_len: int) -> str:
+        out: List[str] = []
+        i, n = 0, len(text)
+        while i < n:
+            if text[i] == marker and i + 1 < n:
+                if text[i + 1] == "{":
+                    inner, nxt = _extract_braced(text, i + 1)
+                    if inner is not None:
+                        clean = inner.strip()
+                        if clean and len(clean) <= max_unicode_len and all(ord(c) in trans for c in clean):
+                            out.append(clean.translate(trans))
+                        else:
+                            out.append(f"{marker}{clean}" if re.fullmatch(r"[\w\u4e00-\u9fff]+", clean) else f"{marker}({clean})")
+                        i = nxt
+                        continue
+                else:
+                    ch = text[i + 1]
+                    if ch == "(":
+                        out.append(marker + "(")
+                    else:
+                        out.append(ch.translate(trans) if ord(ch) in trans else f"{marker}{ch}")
+                    i += 2
+                    continue
+            out.append(text[i])
+            i += 1
+        return "".join(out)
+
+    s = _script_pass(s, "^", _SUP_MAP, 4)
+    s = _script_pass(s, "_", _SUB_MAP, 2)
+
+    # Strip remaining decorative braces around simple groups
+    s = re.sub(r"\{([^{}]+)\}", r"\1", s)
+    s = re.sub(r"[ \t]{2,}", " ", s).strip()
+    return s
+
+
+def _format_tex_block(tex: str) -> List[str]:
+    """Format a display math block (supporting matrices and multi-line aligned blocks)."""
+    raw = str(tex or "").strip()
+    if not raw:
+        return []
+    env_re = re.compile(
+        r"\\begin\{([pbBvV]?matrix|cases|aligned|align\*?|gather\*?)\}(.*?)\\end\{\1\}",
+        re.S,
+    )
+    if not env_re.search(raw):
+        # Plain single- or multi-line display formula
+        lines = [_format_tex_expr(part) for part in re.split(r"\\\\|\n", raw) if part.strip()]
+        return lines or [_format_tex_expr(raw)]
+
+    out_lines: List[str] = []
+    pos = 0
+    for m in env_re.finditer(raw):
+        before = raw[pos:m.start()].strip()
+        if before:
+            for ln in re.split(r"\\\\|\n", before):
+                if ln.strip():
+                    out_lines.append(_format_tex_expr(ln))
+        env = m.group(1)
+        body = m.group(2).strip()
+        rows_raw = [r.strip().rstrip("\\").strip() for r in re.split(r"\\\\|\\\s*\n|\n", body) if r.strip().rstrip("\\").strip()]
+        grid = [[_format_tex_expr(cell) for cell in row.split("&")] for row in rows_raw]
+        if grid and env.endswith("matrix"):
+            ncols = max(len(r) for r in grid)
+            for r in grid:
+                while len(r) < ncols:
+                    r.append("")
+            widths = [max(display_width(r[c]) for r in grid) for c in range(ncols)]
+            lb, rb = {
+                "pmatrix": ("(", ")"),
+                "bmatrix": ("[", "]"),
+                "Bmatrix": ("{", "}"),
+                "vmatrix": ("|", "|"),
+                "Vmatrix": ("‖", "‖"),
+            }.get(env, ("[", "]"))
+            for ri, r in enumerate(grid):
+                cells = "  ".join(pad_to_width(r[c], widths[c]) for c in range(ncols))
+                if len(grid) == 1:
+                    lch, rch = lb, rb
+                elif lb == "[":
+                    lch = "⎡" if ri == 0 else ("⎣" if ri == len(grid) - 1 else "⎢")
+                    rch = "⎤" if ri == 0 else ("⎦" if ri == len(grid) - 1 else "⎥")
+                elif lb == "(":
+                    lch = "⎛" if ri == 0 else ("⎝" if ri == len(grid) - 1 else "⎜")
+                    rch = "⎞" if ri == 0 else ("⎠" if ri == len(grid) - 1 else "⎟")
+                else:
+                    lch, rch = lb, rb
+                out_lines.append(f"{lch} {cells} {rch}")
+        else:
+            for r in grid:
+                out_lines.append("  ".join(c for c in r if c))
+        pos = m.end()
+    tail = raw[pos:].strip()
+    if tail:
+        for ln in re.split(r"\\\\|\n", tail):
+            if ln.strip():
+                out_lines.append(_format_tex_expr(ln))
+    return out_lines
+
+
+def _format_terminal_math_text(text: str, palette: Optional[Palette] = None, *, from_html: bool = False) -> str:
+    """Replace inline/display LaTeX math in non-code terminal text with readable Unicode."""
+    if not text or ("$" not in text and "\\(" not in text and "\\[" not in text):
+        return text
+    pal = palette or Palette(False)
+    bar = pal.paint("⋮", pal.muted) if pal.enabled else "⋮"
+    out: List[str] = []
+    i, n = 0, len(text)
+    plain_start = 0
+
+    def push_plain(end: int) -> None:
+        if end > plain_start:
+            out.append(text[plain_start:end])
+
+    def _safe_out(val: str) -> str:
+        return _html.escape(val, quote=False) if from_html else val
+
+    def emit_block(tex: str) -> None:
+        raw_tex = _html.unescape(tex) if from_html else tex
+        lines = _format_tex_block(raw_tex)
+        if not lines:
+            return
+        rendered = "\n".join(
+            f"{bar} {pal.paint(_safe_out(ln), pal.code) if pal.enabled else _safe_out(ln)}"
+            for ln in lines
+        )
+        prefix = "".join(out)
+        if prefix and not prefix.endswith("\n"):
+            out.append("\n")
+        out.append(rendered + "\n")
+
+    def emit_inline(tex: str) -> None:
+        raw_tex = _html.unescape(tex) if from_html else tex
+        pretty = _safe_out(_format_tex_expr(raw_tex))
+        out.append(pal.paint(pretty, pal.code) if pal.enabled else pretty)
+
+    while i < n:
+        ch = text[i]
+        if ch == "\\" and not _math_is_escaped(text, i) and i + 1 < n:
+            nxt = text[i + 1]
+            if nxt in ("[", "("):
+                close_seq = "\\]" if nxt == "[" else "\\)"
+                pos = i + 2
+                found = -1
+                while pos < n:
+                    cand = text.find(close_seq, pos)
+                    if cand < 0:
+                        break
+                    if not _math_is_escaped(text, cand):
+                        found = cand
+                        break
+                    pos = cand + 2
+                if found > i + 2:
+                    inner = text[i + 2:found]
+                    if inner.strip() and (nxt == "[" or "\n\n" not in inner):
+                        push_plain(i)
+                        if nxt == "[":
+                            emit_block(inner)
+                        else:
+                            emit_inline(inner)
+                        i = found + 2
+                        plain_start = i
+                        continue
+            i += 1
+            continue
+        if ch == "$" and not _math_is_escaped(text, i):
+            if i + 1 < n and text[i + 1] == "$":
+                pos = i + 2
+                found = -1
+                while pos < n:
+                    cand = text.find("$$", pos)
+                    if cand < 0:
+                        break
+                    if not _math_is_escaped(text, cand):
+                        found = cand
+                        break
+                    pos = cand + 2
+                if found > i + 2:
+                    inner = text[i + 2:found]
+                    if inner.strip():
+                        push_plain(i)
+                        emit_block(inner)
+                        i = found + 2
+                        plain_start = i
+                        continue
+                i += 2
+                continue
+            prev_ch = text[i - 1] if i > 0 else ""
+            if not re.match(r"[0-9$]", prev_ch):
+                j = i + 1
+                found = -1
+                while j < n:
+                    if text[j] == "\n":
+                        break
+                    if text[j] == "$" and not _math_is_escaped(text, j):
+                        after_ch = text[j + 1] if j + 1 < n else ""
+                        if not re.match(r"[0-9$]", after_ch):
+                            found = j
+                            break
+                    j += 1
+                if found > i + 1:
+                    inner = text[i + 1:found]
+                    if _is_likely_inline_math(inner):
+                        push_plain(i)
+                        emit_inline(inner)
+                        i = found + 1
+                        plain_start = i
+                        continue
+        i += 1
+    push_plain(n)
+    return "".join(out)
+
+
+def _format_html_math_outside_code(chunk: str, palette: Optional[Palette] = None) -> str:
+    """Apply terminal math formatting on HTML prose chunks while skipping <code>...</code> spans."""
+    if "$" not in chunk and "\\(" not in chunk and "\\[" not in chunk:
+        return chunk
+    parts = re.split(r"(<code\b[^>]*>.*?</code>)", chunk, flags=re.S | re.I)
+    for idx in range(0, len(parts), 2):
+        parts[idx] = _format_terminal_math_text(parts[idx], palette, from_html=True)
+    return "".join(parts)
 
 
 # --------------------------------------------------------------------------
@@ -723,20 +1088,33 @@ class MessageRenderer:
         is_html = parse_mode is not None and "html" in str(parse_mode).lower()
         compact_headers = set()
         if is_html:
-            # 折叠电报风格的 Mermaid 可展开源码块，避免把图表 DSL 原文铺满终端。
+            # 折叠电报风格的 Mermaid 可展开源码块与流式占位块，避免把图表 DSL 原文铺满终端。
             def _fold_mermaid_bq(match: "re.Match[str]") -> str:
-                header = match.group(1).strip()
-                return f"<blockquote>{header}（输入 /open 打开 · /open source 看源码）</blockquote>"
+                header = re.sub(r"^📊\s*", "", match.group(1).strip())
+                return f"<blockquote>[Mermaid] {header} · /open 打开 · /open source 看源码</blockquote>"
             raw = re.sub(
                 r'<blockquote[^>]*expandable[^>]*>(📊[^<]*<b>.*?</b>[^\n<]*)\n(?:<pre>)?<code[^>]*>.*?</code>(?:</pre>)?</blockquote>',
                 _fold_mermaid_bq,
                 raw,
                 flags=re.S | re.I,
             )
-            # 给已完成的 HTML/SVG 摘要块附上终端快捷打开提示。
+            def _fold_mermaid_pending_bq(match: "re.Match[str]") -> str:
+                header = re.sub(r"^📊\s*", "", match.group(1).strip())
+                return f"<blockquote>[Mermaid] {header}</blockquote>"
             raw = re.sub(
-                r'<blockquote>((?:🧩|🎨)\s*<b>.*?</b>\s*·\s*(?:HTML 交互页面|SVG 矢量图)\s*·\s*[0-9,]+\s*字符)</blockquote>',
-                r'<blockquote>\1（输入 /open 打开 · /open source 看源码）</blockquote>',
+                r'<blockquote>(📊\s*<b>.*?</b>\s*·\s*Mermaid 图表[^\n<]*生成中…)</blockquote>',
+                _fold_mermaid_pending_bq,
+                raw,
+                flags=re.S | re.I,
+            )
+            # 给已完成的 HTML/SVG 摘要块附上简洁终端快捷打开提示。
+            def _fold_visual_bq(match: "re.Match[str]") -> str:
+                tag = "SVG" if match.group(1) == "🎨" else "HTML"
+                body = match.group(2).strip()
+                return f"<blockquote>[{tag}] {body} · /open 打开 · /open source 看源码</blockquote>"
+            raw = re.sub(
+                r'<blockquote>(🧩|🎨)\s*(<b>.*?</b>\s*·\s*(?:HTML 交互页面|SVG 矢量图)\s*·\s*[0-9,]+\s*字符(?:\s*·\s*生成中…)?)</blockquote>',
+                _fold_visual_bq,
                 raw,
                 flags=re.S,
             )
@@ -755,7 +1133,7 @@ class MessageRenderer:
             if kind == "pre":
                 lines.extend(self._indent_pre_line(line, indent) for line in self._render_pre(chunk, body_width))
                 continue
-            rendered = html_to_ansi(chunk, self.palette) if is_html else chunk
+            rendered = html_to_ansi(_format_html_math_outside_code(chunk, self.palette), self.palette) if is_html else _format_terminal_math_text(chunk, self.palette)
             for paragraph in rendered.split("\n"):
                 if not paragraph.strip():
                     lines.append("")

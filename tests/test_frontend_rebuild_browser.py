@@ -174,3 +174,61 @@ def test_new_provider_fetch_uses_unsaved_connection_and_preserves_editor(browser
     assert dialog.locator('[name=models]').input_value()=='draft-small'
     assert dialog.locator('[name=api_key]').input_value()=='FAKE-DRAFT-KEY'
     page.once('dialog',lambda dialog:dialog.accept());page.keyboard.press('Escape');page.close()
+
+
+def test_provider_save_reminds_when_candidate_selection_not_applied(browser_context,workspace_url):
+    page=browser_context.new_page();ready(page,workspace_url['url'],'models')
+    saved_payloads=[]
+    def fetch(route):
+        route.fulfill(json={'models':['cand-a','cand-b','cand-c']})
+    def save(route):
+        saved_payloads.append(route.request.post_data_json)
+        route.fulfill(json={'ok':True})
+    page.route('**/api/workbench/providers/fetch',fetch)
+    page.route('**/api/workbench/providers/save',save)
+
+    page.get_by_role('button',name='添加提供商',exact=True).first.click()
+    dialog=page.locator('#wb-dialog')
+    dialog.locator('[name=name]').fill('提醒验证提供商')
+    dialog.locator('[name=base_url]').fill('https://remind.invalid/v1')
+    dialog.locator('[name=models]').fill('manual-only\ncand-a')
+    dialog.get_by_role('button',name='拉取候选模型',exact=True).click()
+    dialog.locator('.wb-candidate-list').wait_for()
+
+    # Check cand-b without clicking 应用到列表
+    dialog.get_by_role('checkbox',name='cand-b',exact=True).check()
+    assert 'is-pending' in (dialog.get_by_role('button',name='应用到列表',exact=True).get_attribute('class') or '')
+
+    # Click 保存配置 -> reminder modal appears; choosing 取消 keeps editor open without saving
+    dialog.get_by_role('button',name='保存配置',exact=True).click()
+    reminder=page.locator('.wb-subdialog')
+    reminder.wait_for()
+    assert '应用到列表' in reminder.inner_text()
+    reminder.get_by_role('button',name='取消',exact=True).click()
+    reminder.wait_for(state='detached')
+    assert saved_payloads==[]
+    assert dialog.is_visible()
+
+    # Click 保存配置 again -> choosing 不应用直接保存 preserves original textarea list
+    dialog.get_by_role('button',name='保存配置',exact=True).click()
+    reminder=page.locator('.wb-subdialog');reminder.wait_for()
+    reminder.get_by_role('button',name='不应用直接保存',exact=True).click()
+    dialog.wait_for(state='hidden')
+    assert len(saved_payloads)==1
+    assert saved_payloads[0]['models']==['manual-only','cand-a']
+
+    # Open again, check cand-b without applying, choose 应用并保存 -> merges manual-only + checked candidates
+    page.get_by_role('button',name='添加提供商',exact=True).first.click()
+    dialog.locator('[name=name]').fill('提醒验证提供商2')
+    dialog.locator('[name=base_url]').fill('https://remind.invalid/v1')
+    dialog.locator('[name=models]').fill('manual-only\ncand-a')
+    dialog.get_by_role('button',name='拉取候选模型',exact=True).click()
+    dialog.locator('.wb-candidate-list').wait_for()
+    dialog.get_by_role('checkbox',name='cand-b',exact=True).check()
+    dialog.get_by_role('button',name='保存配置',exact=True).click()
+    reminder=page.locator('.wb-subdialog');reminder.wait_for()
+    reminder.get_by_role('button',name='应用并保存',exact=True).click()
+    dialog.wait_for(state='hidden')
+    assert len(saved_payloads)==2
+    assert saved_payloads[1]['models']==['manual-only','cand-a','cand-b']
+    page.close()

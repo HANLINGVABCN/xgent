@@ -34,6 +34,7 @@ const query = new URLSearchParams(location.search);
 const conversationId = (query.get('conversation') || '').trim();
 const recordId = (query.get('record') || '').trim();
 const pageIndex = (query.get('index') || '0').trim();
+const pageKind = (query.get('kind') || '').trim().toLowerCase();
 
 let currentPage = null;
 let sourceMode = false;
@@ -41,6 +42,8 @@ let loginChallenge = null;
 let svgScale = 1;
 let frameToken = '';
 let toastTimer = null;
+let mermaidLoader = null;
+let mermaidSeq = 0;
 
 function esc(value) {
   return String(value).replace(/[&<>"']/g, ch => ({
@@ -178,7 +181,51 @@ function setSourceMode(enabled) {
   if (currentPage) {
     frameWrap.hidden = sourceMode;
     sourcePre.hidden = !sourceMode;
-    zoomGroup.hidden = sourceMode || currentPage.format !== 'svg';
+    zoomGroup.hidden = sourceMode || (currentPage.format !== 'svg' && currentPage.format !== 'mermaid');
+  }
+}
+
+function loadMermaid() {
+  if (window.mermaid && typeof window.mermaid.render === 'function') {
+    return Promise.resolve(window.mermaid);
+  }
+  if (mermaidLoader) return mermaidLoader;
+  mermaidLoader = new Promise((resolve, reject) => {
+    const script = document.createElement('script');
+    script.src = '/vendor/mermaid.min.js';
+    script.async = true;
+    script.onload = () => (window.mermaid && typeof window.mermaid.render === 'function'
+      ? resolve(window.mermaid)
+      : reject(new Error('Mermaid 渲染库未就绪')));
+    script.onerror = () => {
+      mermaidLoader = null;
+      reject(new Error('Mermaid 渲染库加载失败'));
+    };
+    document.head.appendChild(script);
+  });
+  return mermaidLoader;
+}
+
+async function renderMermaidToSvg(code) {
+  const mermaid = await loadMermaid();
+  const isDark = document.documentElement.dataset.theme === 'dark';
+  mermaid.initialize({
+    startOnLoad: false,
+    securityLevel: 'strict',
+    theme: isDark ? 'dark' : 'default',
+    fontFamily: "'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',system-ui,-apple-system,sans-serif",
+  });
+  const uid = 'xg-viewer-mmd-' + (++mermaidSeq);
+  const sandbox = document.createElement('div');
+  sandbox.style.cssText = 'position:fixed;left:-99999px;top:0;width:1200px;visibility:hidden;pointer-events:none;';
+  document.body.appendChild(sandbox);
+  try {
+    const rendered = await mermaid.render(uid, String(code || ''), sandbox);
+    return rendered && rendered.svg ? rendered.svg : '';
+  } finally {
+    sandbox.remove();
+    const stray = document.getElementById('d' + uid);
+    if (stray) stray.remove();
   }
 }
 
@@ -221,11 +268,11 @@ function buildSvgZoomRuntime(token) {
   })(${JSON.stringify(token)});</script>`;
 }
 
-function buildSrcdoc(page) {
+function buildSrcdoc(page, svgBg = '#ffffff') {
   frameToken = (globalThis.crypto?.randomUUID?.() || String(Date.now()));
   const meta = `<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="Content-Security-Policy" content="${esc(CSP)}">`;
   if (page.format === 'svg') {
-    const svgCss = `<style>html,body{margin:0;padding:16px;min-width:100%;min-height:100%;box-sizing:border-box;background:#ffffff;display:flex;align-items:center;justify-content:center;overflow:auto}</style>`;
+    const svgCss = `<style>html,body{margin:0;padding:16px;min-width:100%;min-height:100%;box-sizing:border-box;background:${svgBg};display:flex;align-items:center;justify-content:center;overflow:auto}</style>`;
     return `<!doctype html><html><head>${meta}${svgCss}</head><body>${page.source}${buildSvgZoomRuntime(frameToken)}</body></html>`;
   }
   const htmlCss = `<style>html,body{margin:0;min-height:100%;box-sizing:border-box}body{font-family:system-ui,-apple-system,sans-serif}</style>`;
@@ -239,7 +286,7 @@ function updateSvgZoom(nextScale) {
   }
 }
 
-function renderPage(page) {
+async function renderPage(page) {
   currentPage = page;
   svgScale = 1;
   const fmt = (page.format || 'html').toUpperCase();
@@ -253,17 +300,33 @@ function renderPage(page) {
     record_id: recordId,
     index: pageIndex,
   });
+  if (pageKind) params.set('kind', pageKind);
   btnDownload.href = '/api/workbench/visual/source?' + params.toString();
-  btnDownload.download = 'page.' + (page.format || 'html');
+  btnDownload.download = page.format === 'mermaid' ? 'diagram.mmd' : ('page.' + (page.format || 'html'));
   btnDownload.hidden = false;
 
   const chatParams = new URLSearchParams({
     conversation: conversationId,
-    visual: recordId,
   });
+  if (page.format !== 'mermaid') chatParams.set('visual', recordId);
   btnOpenChat.href = '/#/chat?' + chatParams.toString();
 
   sourceCode.textContent = page.source || '';
+  if (page.format === 'mermaid') {
+    try {
+      const svg = await renderMermaidToSvg(page.source || '');
+      if (!svg) throw new Error('图表渲染结果为空');
+      const isDark = document.documentElement.dataset.theme === 'dark';
+      frameEl.srcdoc = buildSrcdoc({ ...page, format: 'svg', source: svg }, isDark ? '#0f172a' : '#ffffff');
+      zoomGroup.hidden = sourceMode;
+      setViewState('ready');
+    } catch (err) {
+      setSourceMode(true);
+      setViewState('ready');
+      showToast('图表渲染失败，已切换至源码视图');
+    }
+    return;
+  }
   frameEl.srcdoc = buildSrcdoc(page);
   zoomGroup.hidden = sourceMode || page.format !== 'svg';
   setViewState('ready');
@@ -281,11 +344,12 @@ async function loadVisual() {
       record_id: recordId,
       index: pageIndex,
     });
+    if (pageKind) params.set('kind', pageKind);
     const page = await api('/api/workbench/visual?' + params.toString());
     if (page.version !== 2 || typeof page.source !== 'string') {
       throw new Error('页面数据格式无效');
     }
-    renderPage(page);
+    await renderPage(page);
   } catch (err) {
     if (err.status === 401) {
       showLogin();

@@ -278,9 +278,13 @@ def _folded_display_html(response: str, hide_unclosed: bool = False, monospace: 
                 piece=_folded_display_html(part['text'],hide_unclosed=hide_unclosed,monospace=monospace,raw_copy=raw_copy)
                 if piece.strip():rendered.append(piece.strip('\n'))
         return '\n'.join(rendered)
+    prose_renderer = (
+        (lambda chunk: markdown_to_telegram_html(chunk, generating=True))
+        if hide_unclosed else markdown_to_telegram_html
+    )
     if session is not None and session.mode == 'toolcall':
-        return markdown_to_telegram_html(response)
-    folded = ai_html(response, _presentation_mode(), markdown_to_telegram_html,
+        return prose_renderer(response)
+    folded = ai_html(response, _presentation_mode(), prose_renderer,
                      hide_unclosed=hide_unclosed)
     if not raw_copy:
         folded = re.sub(r' data-raw="[^"]*"', '', folded)
@@ -467,7 +471,7 @@ class TelegramStreamRenderer:
         hide_unclosed=False 定稿用（未闭合 / 截断 / 写错的块原样完整显示、不折叠，
         防止把整段回复吞成一行）。
         """
-        from xgent_app.visual_pages import scan_pages, telegram_page_plain_summary
+        from xgent_app.visual_pages import collapse_mermaid_plain, scan_pages, telegram_page_plain_summary
         parts = scan_pages(raw, generating=hide_unclosed)
         if any(part['kind'] != 'text' for part in parts):
             collapsed = '\n'.join(
@@ -478,6 +482,7 @@ class TelegramStreamRenderer:
             )
         else:
             collapsed = raw
+        collapsed = collapse_mermaid_plain(collapsed, generating=hide_unclosed)
         if not self._hide_blocks:
             return collapsed
         return ProtocolParser.redact_protocol_blocks(collapsed, hide_unclosed=hide_unclosed)

@@ -30,6 +30,10 @@ SVG_SOURCE = """<svg viewBox="0 0 240 160" xmlns="http://www.w3.org/2000/svg">
 <circle cx="120" cy="80" r="46" fill="#38bdf8"/>
 </svg>"""
 
+MERMAID_SOURCE = """flowchart LR
+  A[用户输入] --> B[模型规划]
+  B --> C[生成图表]"""
+
 
 def _sign_init_data(token: str, user_id: int) -> str:
     fields = {
@@ -80,6 +84,22 @@ def test_standalone_visual_viewer_initdata_sandbox_svg_zoom_and_archived(full_ou
                     "height": 600,
                     "source": SVG_SOURCE,
                 }
+            if resource == "visual" and cid == "conv_mmd" and rid == "303" and idx == "0" and data.get("kind") == "mermaid":
+                return {
+                    "version": 2,
+                    "format": "mermaid",
+                    "title": "流程图",
+                    "width": 800,
+                    "height": 600,
+                    "source": MERMAID_SOURCE,
+                }
+            if resource == "visual/source" and data.get("kind") == "mermaid":
+                return VisualSourceDownload(
+                    None,
+                    "diagram.mmd",
+                    "text/plain; charset=utf-8",
+                    content=MERMAID_SOURCE.encode("utf-8"),
+                )
             if resource == "visual/source":
                 return VisualSourceDownload(archived_svg, "render.svg", "image/svg+xml")
             raise AssertionError((method, resource, data))
@@ -166,6 +186,31 @@ def test_standalone_visual_viewer_initdata_sandbox_svg_zoom_and_archived(full_ou
             page.wait_for_timeout(100)
             reset_w = svg_frame.locator("svg").evaluate("el => el.getBoundingClientRect().width")
             assert abs(reset_w - initial_w) < 2
+
+            # 3. Mermaid interactive viewer: renders vendored mermaid.min.js SVG, supports zoom, source toggle & .mmd download
+            page.goto(f"{base}/visual?conversation=conv_mmd&record=303&index=0&kind=mermaid")
+            mmd_frame = page.frame_locator("#viewer-frame")
+            mmd_frame.locator("svg").wait_for(timeout=10000)
+            assert page.locator("#viewer-badge").inner_text() == "MERMAID"
+            assert page.locator("#viewer-title").inner_text() == "流程图"
+            assert page.locator("#viewer-zoom-controls").is_visible()
+            svg_text = mmd_frame.locator("svg").text_content() or ""
+            assert "用户输入" in svg_text
+            assert "生成图表" in svg_text
+            assert page.locator("#btn-open-chat").get_attribute("href") == "/#/chat?conversation=conv_mmd"
+            dl_href = page.locator("#btn-download").get_attribute("href") or ""
+            assert "kind=mermaid" in dl_href
+            dl_resp = page.request.get(base + dl_href)
+            assert dl_resp.status == 200
+            assert "flowchart LR" in dl_resp.text()
+            mmd_w0 = mmd_frame.locator("svg").evaluate("el => el.getBoundingClientRect().width")
+            page.get_by_role("button", name="放大").click()
+            page.wait_for_timeout(120)
+            mmd_w1 = mmd_frame.locator("svg").evaluate("el => el.getBoundingClientRect().width")
+            assert mmd_w1 > mmd_w0
+            page.get_by_role("button", name="源码").click()
+            assert page.locator("#viewer-source").is_visible()
+            assert "flowchart LR" in (page.locator("#viewer-source code").text_content() or "")
             assert not errors, errors
         finally:
             browser.close()

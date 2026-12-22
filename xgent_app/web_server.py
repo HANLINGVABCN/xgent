@@ -762,7 +762,10 @@ class _Handler:
                 result = self._run_coro(self.config.workbench(method, resource, data), timeout=120 if resource in {'conversations/export', 'usage/export', 'mcp/test', 'mcp/call', 'mcp/refresh'} else 45)
                 from .visual_pages import VisualSourceDownload
                 if isinstance(result,VisualSourceDownload):
-                    self._serve_media_file(str(result.path),result.filename,result.mime_type)
+                    if result.content is not None:
+                        self._send_bytes_download(result.content,result.filename,result.mime_type)
+                    else:
+                        self._serve_media_file(str(result.path),result.filename,result.mime_type)
                     return
                 from .conversation_export import ConversationDownload
                 if isinstance(result, ConversationDownload):

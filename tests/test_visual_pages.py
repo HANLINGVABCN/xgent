@@ -199,6 +199,51 @@ def test_https_webapp_targets_standalone_visual_viewer():
         webapp_url('https://xgent.example/app/', 'A', 23, index=2)
         == 'https://xgent.example/app/visual?conversation=A&record=23&index=2'
     )
+    assert (
+        webapp_url('https://xgent.example/', 'A', 23, index=1, kind='mermaid')
+        == 'https://xgent.example/visual?conversation=A&record=23&index=1&kind=mermaid'
+    )
+
+
+def test_read_visual_mermaid_spec_download_and_access_checks(tmp_path):
+    content = (
+        '先看两张图：\n'
+        '```mermaid\n'
+        'flowchart LR\n'
+        '  A[开始] --> B[完成]\n'
+        '```\n'
+        '```mermaid\n'
+        'sequenceDiagram\n'
+        '  U->>S: 请求\n'
+        '  S-->>U: 响应\n'
+        '```\n'
+    )
+    record = {'id': 19, 'session_id': 'A', 'withdrawn': 0, 'content': content, 'metadata': {}}
+    db = AsyncMock()
+    db.get_display_message.return_value = record
+
+    async def exercise():
+        spec0 = await read_visual(db, 'A', 19, tmp_path, index=0, kind='mermaid')
+        assert spec0['version'] == 2 and spec0['format'] == 'mermaid'
+        assert spec0['title'] == '流程图' and 'A[开始] --> B[完成]' in spec0['source']
+
+        spec1 = await read_visual(db, 'A', 19, tmp_path, index=1, kind='mermaid')
+        assert spec1['title'] == '时序图' and 'U->>S: 请求' in spec1['source']
+
+        dl = await read_visual(db, 'A', 19, tmp_path, download=True, index=0, kind='mermaid')
+        assert dl.path is None and dl.filename == 'diagram.mmd'
+        assert dl.mime_type == 'text/plain; charset=utf-8'
+        assert b'flowchart LR' in (dl.content or b'')
+
+        with pytest.raises(VisualPageError):
+            await read_visual(db, 'A', 19, tmp_path, index=2, kind='mermaid')
+        with pytest.raises(VisualPageError):
+            await read_visual(db, 'B', 19, tmp_path, index=0, kind='mermaid')
+        record['withdrawn'] = 1
+        with pytest.raises(VisualPageError):
+            await read_visual(db, 'A', 19, tmp_path, index=0, kind='mermaid')
+
+    asyncio.run(exercise())
 
 
 @pytest.mark.parametrize('provider', ['openai', 'vertex', 'claude'])
