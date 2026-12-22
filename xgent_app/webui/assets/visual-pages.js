@@ -100,11 +100,11 @@ function drawingSize(source,format){
 }
 
 function pageRuntime(token,draft){
-  let queued=false,lastSize='',observed=new Set(),compactRoot=null,compactWidth=0,compactSignature='';
+  let queued=false,lastSize='',observed=new Set(),compactRoot=null,compactWidth=0,compactViewport=0,compactSignature='';
   const observer=new ResizeObserver(schedule);
   function schedule(){if(!queued){queued=true;requestAnimationFrame(report);}}
   function report(){
-    queued=false;if(!document.body||!document.body.getClientRects().length)return;
+    queued=false;const vw=Math.max(document.documentElement.clientWidth||0,innerWidth||0);if(!document.body||!document.body.getClientRects().length||vw<=0||(!document.documentElement.hasAttribute('data-xgent-graphic')&&!compactWidth&&vw<200))return;
     const body=document.body,children=Array.from(body.children).filter(node=>!['SCRIPT','STYLE','LINK','META','TITLE','BASE','TEMPLATE'].includes(node.tagName)&&node.getClientRects().length);
     // Floating decorations belong to the scene, not its layout. Confetti and
     // hearts are frequently appended directly to body after the card is ready.
@@ -147,16 +147,17 @@ function pageRuntime(token,draft){
         // Computed vw/% sizes change when our own iframe changes. Only source
         // declarations may invalidate a pinned width, never their pixel result.
         const signature=[child.style.maxWidth,child.style.minWidth,child.style.width,paddingX,marginX].join(':');
-        if(compactRoot!==child||signature!==compactSignature){compactWidth=0;compactSignature=signature;}
+        if(compactRoot!==child||signature!==compactSignature){compactWidth=0;compactViewport=0;compactSignature=signature;}
         // A scrollbar or reserved gutter is not a smaller design canvas. Pin
-        // the first natural width; later height changes must never deduct it.
+        // the first natural width; later height changes must never deduct it,
+        // unless the viewport itself widened from an earlier narrower layout.
         const gutter=Math.max(0,Math.min(64,innerWidth-document.documentElement.offsetWidth));
-        if(!compactWidth||(draft&&measured>compactWidth))compactWidth=measured+(measured>=document.documentElement.offsetWidth-2?gutter:0);
+        if(!compactWidth||((draft||vw>compactViewport+4)&&measured>compactWidth)){compactWidth=measured+(measured>=document.documentElement.offsetWidth-2?gutter:0);compactViewport=vw;}
         width=compactWidth;compact=true;compactRoot=child;
         // A 100vh centered body is viewport filler, not the card's canvas.
         // Size from the complete card and its real outer spacing instead.
         height=(child.offsetHeight||rect.height)+paddingY+marginY;
-      }else{compactRoot=null;compactWidth=0;}
+      }else{compactRoot=null;compactWidth=0;compactViewport=0;}
       if(!compact)height=Math.max(height,rect.height+paddingY+marginY);
       const svgs=child.tagName.toLowerCase()==='svg'?[child]:Array.from(child.querySelectorAll('svg'));
       if(svgs.length===1&&child.textContent.trim()===svgs[0].textContent.trim()&&!child.matches('button,a')){
@@ -186,8 +187,8 @@ function pageRuntime(token,draft){
       }
     }
     if(document.documentElement.hasAttribute('data-xgent-graphic')){width=document.documentElement.clientWidth;height=innerHeight;compact=false;}
-    const size=JSON.stringify([Math.ceil(width),Math.ceil(height),compact,drawing,viewportPage,Math.ceil(minHeight)]);
-    if(size!==lastSize){lastSize=size;parent.postMessage({type:'xgent-visual-size',token,width:Math.ceil(width),height:Math.ceil(height),compact,drawing,viewportPage,minHeight:Math.ceil(minHeight)},'*');}
+    const size=JSON.stringify([Math.ceil(width),Math.ceil(height),compact,drawing,viewportPage,Math.ceil(minHeight),Math.round(vw)]);
+    if(size!==lastSize){lastSize=size;parent.postMessage({type:'xgent-visual-size',token,width:Math.ceil(width),height:Math.ceil(height),compact,drawing,viewportPage,minHeight:Math.ceil(minHeight),viewportWidth:Math.round(vw)},'*');}
   }
   function layout(data){
     document.documentElement.toggleAttribute('data-xgent-graphic',!!data.graphic);
@@ -195,7 +196,7 @@ function pageRuntime(token,draft){
     document.documentElement.toggleAttribute('data-xgent-card',!!data.compact);
     // A fitted root can fill its own viewport exactly. Keep its identity during
     // reset, otherwise it is mistaken for a long page before re-measurement.
-    if(data.reset){compactWidth=0;compactSignature='';lastSize='';}schedule();
+    if(data.reset){compactWidth=0;compactViewport=0;compactSignature='';lastSize='';}schedule();
   }
   function attrs(target,source){
     for(const attr of Array.from(target.attributes))if(!source.hasAttribute(attr.name))target.removeAttribute(attr.name);
@@ -220,7 +221,7 @@ function pageRuntime(token,draft){
     parsed.querySelectorAll('script,iframe,object,embed,base,link,meta').forEach(node=>node.remove());
     parsed.querySelectorAll('*').forEach(node=>{for(const attr of Array.from(node.attributes))if(/^on/i.test(attr.name)||/^\s*javascript:/i.test(attr.value))node.removeAttribute(attr.name);});
     const head=document.createElement('div');for(const style of parsed.head.querySelectorAll('style'))head.append(style.cloneNode(true));
-    if(head.innerHTML!==styles.innerHTML){compactWidth=0;compactSignature='';lastSize='';}
+    if(head.innerHTML!==styles.innerHTML){compactWidth=0;compactViewport=0;compactSignature='';lastSize='';}
     patch(styles,head);
     attrs(document.body,parsed.body);patch(document.body,parsed.body);schedule();
     parent.postMessage({type:'xgent-visual-painted',token,visible:!!document.body.querySelector('svg,canvas,img,article,main,section,div,button,h1,p')||!!document.body.textContent.trim()},'*');
@@ -547,7 +548,7 @@ export function syncVisualPage(entry,descriptor,recordId,mount=entry.body){
     if(sourceMode||destroyed)return;
     if(!draftStarted){
       draftStarted=true;draftReady=false;draftInFlight=false;sentDraft=null;token=crypto.randomUUID();
-      if(!graphic){frame.style.width=Math.min(current?.width||800,1600)+'px';frame.style.height=(current?.height||200)+'px';}
+      if(!graphic){frame.style.width=Math.min(current?.width||800,1600)+'px';frame.style.height=(current?.height||200)+'px';void frame.offsetWidth;}
       frame.srcdoc='<!doctype html><html'+(graphic&&!graphic.embedded?' data-xgent-graphic':'')+'><head>'+base+compactStyle+'</head><body><script>('+pageRuntime.toString()+')('+JSON.stringify(token)+',true);</script></body></html>';
     }
     if(!timer)timer=setTimeout(flushDraft,120);
@@ -561,7 +562,8 @@ export function syncVisualPage(entry,descriptor,recordId,mount=entry.body){
     const next=document.createElement('iframe');next.className='visual-page-frame visual-page-staging';next.title=current.title||'渲染页面';next.setAttribute('sandbox','allow-scripts');next.referrerPolicy='no-referrer';next.hidden=sourceMode;
     if(!graphic){next.style.width=Math.min(current?.width||800,1600)+'px';next.style.height=Math.max(contentHeight||0,current?.height||600)+'px';}
     const old=frame;frame=next;viewport.insertBefore(next,old);old.className='visual-page-previous';
-    next.onload=()=>{if(destroyed||token!==activeToken)return;requestAnimationFrame(()=>{if(destroyed||token!==activeToken)return;next.classList.remove('visual-page-staging');old.remove();showPreview();status.hidden=true;applySvgZoom();});};
+    if(!graphic)void next.offsetWidth;
+    next.onload=()=>{if(destroyed||token!==activeToken)return;requestAnimationFrame(()=>{if(destroyed||token!==activeToken)return;next.classList.remove('visual-page-staging');old.remove();showPreview();status.hidden=true;applySvgZoom();if(!completeMeasured&&!sourceMode){resetMeasure=true;lastLayout='';scheduleLayout();}});};
     next.srcdoc='<!doctype html><html'+(graphic&&!graphic.embedded?' data-xgent-graphic':'')+'><head>'+base+compactStyle+bridge+'</head><body>'+source+'</body></html>';
     lastLayout='';scheduleLayout();
   }
@@ -604,6 +606,10 @@ export function syncVisualPage(entry,descriptor,recordId,mount=entry.body){
       else if(data.type==='xgent-visual-painted'){draftInFlight=false;if(data.visible)showPreview();if(sentDraft!==source&&!sourceMode)renderDraft();}
       else if(data.type==='xgent-visual-size'&&Number.isFinite(data.height)&&data.height>0&&!declaredGraphic){
         if(sourceMode)return;
+        const probeFloor=Math.min(current?.width||800,1600,240);
+        if(complete&&!completeMeasured&&!graphic&&!viewportPage&&Number.isFinite(data.viewportWidth)&&data.viewportWidth<probeFloor){
+          resetMeasure=true;lastLayout='';scheduleLayout();return;
+        }
         measured=true;if(complete)completeMeasured=true;
         const size=data.drawing;
         graphic=size&&Number.isFinite(size.width+size.height)&&size.width>0&&size.height>0?

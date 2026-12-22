@@ -108,8 +108,18 @@ def markdown_blocks(text):
         if kind == 'inline':
             stack[-1].children.append(Block(text=inline_html(token.children), inline=True))
         elif kind in {'fence', 'code_block'}:
-            code = Block('code', text=token.content)
             language = token.info.strip().split(' ', 1)[0] if token.info else ''
+            if language.lower() == 'mermaid' and str(token.content or '').strip():
+                from .visual_pages import detect_mermaid_title
+                raw_mmd = str(token.content).strip()
+                m_title = detect_mermaid_title(raw_mmd)
+                m_lines = raw_mmd.count('\n') + 1
+                stack[-1].children.append(Block('blockquote', attrs={'expandable': True}, children=[
+                    Block(text=f'📊 <b>{escape(m_title)}</b> · Mermaid 图表 · {m_lines} 行<br>', inline=True),
+                    Block('code', text=raw_mmd[:3000] + ('\n…（源码已截断）' if len(raw_mmd) > 3000 else '')),
+                ]))
+                continue
+            code = Block('code', text=token.content)
             if re.fullmatch(r'[A-Za-z0-9_+.-]+', language):
                 code.attrs['class'] = 'language-' + language
             stack[-1].children.append(Block('pre', children=[code]))

@@ -47,6 +47,85 @@ def scan_pages(text,*,generating=False):
     return parts
 
 
+def detect_mermaid_title(code: str) -> str:
+    text = str(code or '').strip()
+    title_match = re.search(r'(?m)^\s*title\s+(.+?)\s*$', text)
+    first_line = ''
+    for raw_line in text.splitlines():
+        s = raw_line.strip()
+        if s and not s.startswith('%%'):
+            first_line = s
+            break
+    low = first_line.lower()
+    kind = 'Mermaid 图表'
+    if low.startswith(('flowchart', 'graph')):
+        kind = '流程图'
+    elif low.startswith('sequencediagram'):
+        kind = '时序图'
+    elif low.startswith('statediagram'):
+        kind = '状态图'
+    elif low.startswith('gantt'):
+        kind = '甘特图'
+    elif low.startswith('classdiagram'):
+        kind = '类图'
+    elif low.startswith('erdiagram'):
+        kind = 'ER 关系图'
+    elif low.startswith('pie'):
+        kind = '饼图'
+    elif low.startswith('mindmap'):
+        kind = '思维导图'
+    elif low.startswith('timeline'):
+        kind = '时间线'
+    elif low.startswith('journey'):
+        kind = '用户旅程图'
+    elif low.startswith('gitgraph'):
+        kind = 'Git 分支图'
+    if title_match:
+        custom = title_match.group(1).strip()[:60]
+        if custom:
+            return f'{kind} · {custom}' if kind != 'Mermaid 图表' else custom
+    return kind
+
+
+def scan_mermaid_diagrams(text: str, *, limit: int = 4) -> list[dict]:
+    """Extract top-level closed ```mermaid fenced blocks (never inside xgent-html/svg)."""
+    lines = str(text or '').splitlines(keepends=True)
+    diagrams: list[dict] = []
+    idx = 0
+    while idx < len(lines) and len(diagrams) < limit:
+        opening = re.fullmatch(r'(`{3,16}|~{3,16})([^\r\n]*)\r?\n?', lines[idx])
+        if not opening:
+            idx += 1
+            continue
+        fence, info = opening.groups()
+        lang = info.strip().split(' ', 1)[0].lower() if info.strip() else ''
+        end = idx + 1
+        while end < len(lines) and not re.fullmatch(re.escape(fence[0]) + '{' + str(len(fence)) + r',}\s*', lines[end].rstrip('\r\n')):
+            end += 1
+        if end < len(lines) and lang == 'mermaid':
+            code = ''.join(lines[idx + 1:end]).strip()
+            if code and len(code.encode('utf-8')) <= MAX_SOURCE_BYTES:
+                diagrams.append({
+                    'index': len(diagrams),
+                    'title': detect_mermaid_title(code),
+                    'code': code,
+                    'source_chars': len(code),
+                })
+        idx = end + 1
+    return diagrams
+
+
+def telegram_mermaid_block(code: str, *, pending: bool = False) -> str:
+    raw = str(code or '').strip()
+    title = html.escape(detect_mermaid_title(raw))
+    line_count = raw.count('\n') + 1 if raw else 0
+    if pending:
+        return f'<blockquote>📊 <b>{title}</b> · Mermaid 图表 · 生成中…</blockquote>'
+    escaped = html.escape(raw[:3000])
+    suffix = '\n…（源码已截断）' if len(raw) > 3000 else ''
+    return f'<blockquote expandable>📊 <b>{title}</b> · Mermaid 图表 · {line_count} 行\n<code>{escaped}{suffix}</code></blockquote>'
+
+
 def mask_page_source(text):
     # Even oversized blocks and page examples are data, never Agent protocols.
     lines=str(text).splitlines(keepends=True);output=[];index=0
@@ -226,10 +305,11 @@ def _merge_markup(existing_markup,extra_rows):
 async def deliver_reply_pages(ns,context,row,facts):
     """Only client delivery; no tool result, Agent operation or model continuation."""
     from .presentation import message_presentation,metadata_dict
-    from .visual_preview import render_visual_preview
+    from .visual_preview import render_visual_preview, render_mermaid_preview, build_mermaid_viewer_html, _vendor_mermaid_js
     from telegram import InlineKeyboardButton,InlineKeyboardMarkup,WebAppInfo
     pages=metadata_dict(row.get('metadata')).get('rendered_pages') or []
-    if not pages or facts.get('pages_delivered'):return
+    diagrams=scan_mermaid_diagrams(row.get('content') or '')
+    if (not pages and not diagrams) or facts.get('pages_delivered'):return
     facts['pages_delivered']=True;db=await ns['BotMemoryDB'].get_instance()
     fallback_controls=[];cid=row['session_id'];settings=ns['UserDataManager'];ids=[];chat_id=row.get('chat_id') or ns['BotConfig'].AUTHORIZED_USER_ID
     webapp_ready=has_telegram_webapp(settings=settings,ns=ns)
@@ -272,6 +352,54 @@ async def deliver_reply_pages(ns,context,row,facts):
                         chat_id=chat_id,document=source,filename='page.'+fmt,
                         caption=f'完整源码：{title}（{char_count:,} 字符）')
                 if sent:ids.append(sent.message_id)
+
+        mermaid_js=_vendor_mermaid_js()
+        for diag in diagrams:
+            d_title=str(diag.get('title') or 'Mermaid 图表')
+            d_code=str(diag.get('code') or '')
+            d_chars=int(diag.get('source_chars') or len(d_code))
+            preview_bytes=await render_mermaid_preview(d_code,title=d_title)
+            viewer_path=None
+            if mermaid_js is not None:
+                try:
+                    viewer_html=build_mermaid_viewer_html(d_code,title=d_title,mermaid_script_uri=mermaid_js.as_uri())
+                    saved_viewer=ns['ArtifactManager'].save_generated_media(
+                        f'mermaid-view-{diag["index"]}.html',viewer_html.encode('utf-8'),'text/html')
+                    viewer_path=saved_viewer['abs_path']
+                except Exception:
+                    viewer_path=None
+            if preview_bytes:
+                saved_preview=ns['ArtifactManager'].save_generated_media(
+                    f'mermaid-preview-{diag["index"]}.png',preview_bytes,'image/png')
+                caption=f'<b>{html.escape(d_title)}</b> · Mermaid 图表 · {d_chars:,} 字符'
+                with open(saved_preview['abs_path'],'rb') as preview_file:
+                    sent=await context.bot.send_photo(
+                        chat_id=chat_id,photo=preview_file,caption=caption,parse_mode='HTML')
+                if sent:ids.append(sent.message_id)
+                if getattr(context.bot,'_is_xgent_cli_bot',False):
+                    try:
+                        from .cli_bridge import record_cli_visual
+                        record_cli_visual(title=d_title,kind='mermaid',source_path=viewer_path,preview_path=saved_preview['abs_path'],source_text=d_code)
+                    except Exception:
+                        pass
+            elif getattr(context.bot,'_is_xgent_cli_bot',False) and viewer_path:
+                try:
+                    from .cli_bridge import record_cli_visual
+                    record_cli_visual(title=d_title,kind='mermaid',source_path=viewer_path,preview_path=None,source_text=d_code)
+                except Exception:
+                    pass
+
+        if getattr(context.bot,'_is_xgent_cli_bot',False):
+            try:
+                from .cli_bridge import record_cli_visual
+                for page in pages:
+                    p_title=str(page.get('title') or '渲染页面')
+                    p_fmt=str(page.get('format') or 'html').lower()
+                    p_src=page.get('source_path')
+                    p_url=webapp_url(public,cid,row['id'],index=page['index']) if webapp_ready else None
+                    record_cli_visual(title=p_title,kind=p_fmt,source_path=p_src,preview_path=None,web_url=p_url)
+            except Exception:
+                pass
 
         if fallback_controls:
             msg_ids=facts.get('message_ids') or []

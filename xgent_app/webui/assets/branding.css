@@ -2,7 +2,7 @@
 .brand-logo { display:inline-flex!important; flex-shrink:0; overflow:hidden; contain:layout paint style; isolation:isolate; pointer-events:none; background:transparent!important; border:0!important; box-shadow:none!important; vertical-align:middle; }
 .brand-logo[hidden] { display:none!important; }
 .bubble-author-icon.brand-logo { width:24px; height:24px; border-radius:7px; }
-.bubble-author [data-brand-name] { min-width:0; max-width:100%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:var(--text); font-size:15px; font-weight:660; line-height:24px; }
+.bubble-author [data-brand-name] { min-width:0; max-width:100%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:var(--text); font-size:14.5px; font-weight:580; line-height:24px; }
 .wb-brand [data-brand-name] { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .login-card [data-brand-name] { overflow-wrap:anywhere; }
 .bubble-header:has(.brand-logo) .ai-generation-meta { padding:0; }

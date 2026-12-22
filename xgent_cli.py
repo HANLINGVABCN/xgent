@@ -390,8 +390,109 @@ async def _cmd_getchat(update: Any, context: Any) -> None:
     await _pull_cross_client_history(max(1, min(limit, 500)))
 
 
+def _open_in_browser_or_viewer(target: str) -> tuple[bool, str]:
+    """跨平台在默认浏览器/看图器打开本地 HTML/SVG/PNG 或 URL（支持 WSL -> Windows 宿主机）。"""
+    import shutil as _shutil
+    import subprocess as _subprocess
+    import webbrowser as _webbrowser
+    raw = str(target or "").strip()
+    if not raw:
+        return False, "目标路径为空"
+    is_url = raw.lower().startswith(("http://", "https://"))
+    if os.name == "posix" and _shutil.which("wslpath") and _shutil.which("cmd.exe"):
+        try:
+            win_target = raw
+            if not is_url:
+                conv = _subprocess.run(["wslpath", "-w", raw], capture_output=True, text=True, timeout=5)
+                if conv.returncode == 0 and conv.stdout.strip():
+                    win_target = conv.stdout.strip()
+            _subprocess.Popen(
+                ["cmd.exe", "/c", "start", "", win_target],
+                stdout=_subprocess.DEVNULL, stderr=_subprocess.DEVNULL,
+            )
+            return True, win_target
+        except Exception as exc:
+            return False, f"WSL 调用 Windows 打开失败：{exc}"
+    if os.name == "nt":
+        try:
+            if is_url:
+                _webbrowser.open(raw)
+            else:
+                os.startfile(raw)  # type: ignore[attr-defined]
+            return True, raw
+        except Exception as exc:
+            return False, str(exc)
+    for opener in ("open", "xdg-open"):
+        exe = _shutil.which(opener)
+        if exe:
+            try:
+                _subprocess.Popen([exe, raw], stdout=_subprocess.DEVNULL, stderr=_subprocess.DEVNULL)
+                return True, raw
+            except Exception:
+                pass
+    try:
+        uri = raw if is_url else Path(raw).resolve().as_uri()
+        if _webbrowser.open(uri):
+            return True, uri
+    except Exception as exc:
+        return False, str(exc)
+    return False, "当前环境未检测到可用浏览器或图形打开命令"
+
+
+async def _cmd_open(update: Any, context: Any) -> None:
+    """/open [编号|list|source]：在浏览器打开最近生成的 HTML/SVG/Mermaid 页面，或查看源码。"""
+    from xgent_app.cli_bridge import list_cli_visuals, get_cli_visual
+    args = list(getattr(context, "args", None) or [])
+    items = list_cli_visuals()
+    if not items:
+        SCREEN.notice("当前终端会话还没有记录到视觉页面、图表或预览图片。", "warn")
+        return
+    if args and args[0].lower() in ("list", "ls", "all"):
+        lines = ["最近生成的视觉输出（输入 /open 编号 打开，/open source 编号 看源码）："]
+        for idx, item in enumerate(items, 1):
+            icon = {"html": "🧩", "svg": "🎨", "mermaid": "📊"}.get(item.get("kind"), "🖼")
+            loc = item.get("source_path") or item.get("preview_path") or item.get("web_url") or ""
+            lines.append(f"  {idx}. {icon} {item.get('title')} ({item.get('kind')})  {loc}")
+        SCREEN.print_block(lines, message_id=None)
+        return
+    if args and args[0].lower() in ("source", "src", "code"):
+        idx = int(args[1]) if len(args) > 1 and args[1].isdigit() else None
+        item = get_cli_visual(idx)
+        if not item:
+            SCREEN.notice(f"编号超出范围，共 {len(items)} 项（输入 /open list 查看）。", "warn")
+            return
+        src_text = item.get("source_text")
+        if not src_text and item.get("source_path") and os.path.isfile(item["source_path"]):
+            try:
+                src_text = Path(item["source_path"]).read_text(encoding="utf-8", errors="replace")
+            except Exception as exc:
+                SCREEN.notice(f"读取源码失败：{exc}", "err")
+                return
+        if not src_text:
+            SCREEN.notice("该条目没有可显示的文本源码（可能是纯图片）。", "warn")
+            return
+        header = f"📄 {item.get('title')} ({item.get('kind')}) · {len(src_text):,} 字符"
+        SCREEN.print_block([header, *src_text.splitlines()], message_id=None)
+        return
+    idx = int(args[0]) if args and args[0].isdigit() else None
+    item = get_cli_visual(idx)
+    if not item:
+        SCREEN.notice(f"编号超出范围，共 {len(items)} 项（输入 /open list 查看）。", "warn")
+        return
+    target = item.get("source_path") or item.get("web_url") or item.get("preview_path")
+    if not target:
+        SCREEN.notice("该条目没有可用的本地文件或链接。", "warn")
+        return
+    ok, detail = _open_in_browser_or_viewer(target)
+    if ok:
+        SCREEN.notice(f"已打开「{item.get('title')}」：{detail}", "ok")
+    else:
+        SCREEN.notice(f"无法自动拉起浏览器（{detail}），请手动打开：{target}", "warn")
+
+
 _CLI_LOCAL_COMMANDS = {
     "getchat": _cmd_getchat,
+    "open": _cmd_open,
 }
 
 
@@ -425,6 +526,8 @@ def _describe_command(name: str) -> str:
     说明文字来自 lifecycle.py 的 TELEGRAM_COMMAND_DESCRIPTIONS——Telegram
     的 /命令 菜单用的就是它，CLI 读同一张表，不在这里抄第二份。
     """
+    if name == "open":
+        return "在浏览器打开最近生成的 HTML/SVG/Mermaid 视觉页（支持 list / source）"
     describe = _ns.get("command_description")
     if not callable(describe):
         return ""
@@ -488,6 +591,7 @@ def _banner() -> None:
         ("直接输入文字", "与 AI 对话（自动镜像到 Telegram）"),
         ("/", "列出全部命令，Tab 继续补全"),
         ("/getchat", "拉取 Telegram/Web 端的跨端对话"),
+        ("/open", "在浏览器打开最近生成的网页/SVG/图表（/open list 查看全部）"),
         ("数字", "选择菜单项，输入内容时用 :数字"),
         ("Ctrl+C", "红❯取消输入 / 黄❯关闭菜单 / 绿❯退出"),
     ]
@@ -1529,7 +1633,7 @@ def _management_input(line):
     if line in (_EXIT, _EOF, _CANCEL, _MENU_DISMISS):
         return True
     text = str(line).strip()
-    if text.split(' ', 1)[0] in {'/chats', '/new', '/getchat', '/menu', '/help', '/clear', '/clear_memory', '/queue'}:
+    if text.split(' ', 1)[0] in {'/chats', '/new', '/getchat', '/open', '/menu', '/help', '/clear', '/clear_memory', '/queue'}:
         return True
     if UserDataManager.get('state') == BotState.RENAME_CHAT:
         return True

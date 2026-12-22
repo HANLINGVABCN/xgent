@@ -13,7 +13,7 @@ import tempfile
 import weakref
 from typing import Any, Dict, Optional, Tuple
 
-from PIL import Image
+from PIL import Image, ImageChops
 
 logger = logging.getLogger(__name__)
 
@@ -123,7 +123,7 @@ def _build_preview_document(spec: Dict[str, Any]) -> Tuple[str, int, int, bool]:
         + meta_csp
         + "<style>"
         "html,body{margin:0;min-height:0;box-sizing:border-box}"
-        "body{font-family:system-ui,-apple-system,'Noto Sans SC','PingFang SC','Microsoft YaHei',sans-serif;background:#ffffff}"
+        "body{font-family:'PingFang SC','Noto Sans CJK SC','Noto Sans SC','Microsoft YaHei',system-ui,-apple-system,sans-serif;background:#ffffff}"
         "</style></head><body>"
         + source
         + "</body></html>"
@@ -257,6 +257,39 @@ async def close_preview_browser() -> None:
         await _close_state(state)
 
 
+def _find_playwright_cached_chromium() -> Optional[str]:
+    roots = []
+    env_dir = os.environ.get("PLAYWRIGHT_BROWSERS_PATH", "").strip()
+    if env_dir and env_dir != "0":
+        roots.append(Path(env_dir))
+    for base in (Path.home() / ".cache" / "ms-playwright", Path("/root/.cache/ms-playwright")):
+        if base not in roots:
+            roots.append(base)
+    home_root = Path("/home")
+    if home_root.is_dir():
+        try:
+            for user_dir in sorted(home_root.iterdir()):
+                cand = user_dir / ".cache" / "ms-playwright"
+                if cand not in roots:
+                    roots.append(cand)
+        except OSError:
+            pass
+    patterns = (
+        "chromium_headless_shell-*/chrome-headless-shell-linux*/chrome-headless-shell",
+        "chromium_headless_shell-*/chrome-linux*/headless_shell",
+        "chromium-*/chrome-linux*/chrome",
+    )
+    for root in roots:
+        if not root.is_dir():
+            continue
+        for pattern in patterns:
+            matches = sorted(root.glob(pattern), reverse=True)
+            for path in matches:
+                if path.is_file() and os.access(path, os.X_OK):
+                    return str(path)
+    return None
+
+
 def _find_system_chromium() -> Optional[str]:
     for name in ("chromium", "chromium-browser", "google-chrome", "google-chrome-stable", "msedge"):
         found = shutil.which(name)
@@ -273,7 +306,7 @@ def _find_system_chromium() -> Optional[str]:
     ):
         if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
             return candidate
-    return None
+    return _find_playwright_cached_chromium()
 
 
 async def _ensure_browser(state: Dict[str, Any]) -> Any:
@@ -431,6 +464,7 @@ async def _render_with_chromium_cli(spec: Dict[str, Any], timeout: float) -> Opt
             f"--user-data-dir={profile_dir}",
             f"--window-size={vw},{vh}",
             "--force-device-scale-factor=2",
+            "--virtual-time-budget=1500",
             f"--screenshot={png_path}",
             html_path.as_uri(),
             stdout=asyncio.subprocess.DEVNULL,
@@ -515,3 +549,210 @@ async def render_visual_preview(spec: Dict[str, Any], *, timeout: float = DEFAUL
         )
         _NO_BROWSER_WARNED = True
     return None
+
+
+def _vendor_mermaid_js() -> Optional[Path]:
+    path = Path(__file__).resolve().parent / "webui" / "vendor" / "mermaid.min.js"
+    return path if path.is_file() else None
+
+
+def _trim_solid_margin(raw_png: bytes, *, pad: int = 44, min_content_px: int = 24) -> Optional[bytes]:
+    """Trim excessive uniform background margins while keeping crisp breathing padding."""
+    with Image.open(io.BytesIO(raw_png)) as img:
+        img.load()
+        rgb = img.convert("RGB")
+        bg_color = rgb.getpixel((0, 0))
+        bg = Image.new("RGB", rgb.size, bg_color)
+        diff = ImageChops.difference(rgb, bg)
+        bbox = diff.getbbox()
+        if not bbox:
+            return None
+        left, top, right, bottom = bbox
+        if right - left < min_content_px or bottom - top < min_content_px:
+            return None
+        w, h = rgb.size
+        crop_box = (
+            max(0, left - pad),
+            max(0, top - pad),
+            min(w, right + pad),
+            min(h, bottom + pad),
+        )
+        cropped = rgb.crop(crop_box)
+        cw, ch = cropped.size
+        # Keep tall vertical diagrams (e.g. stateDiagram-v2) 100% intact instead of cropping bottom.
+        if ch > cw * 2.35:
+            target_w = int(round(ch / 2.35))
+            canvas = Image.new("RGB", (target_w, ch), bg_color)
+            canvas.paste(cropped, ((target_w - cw) // 2, 0))
+            cropped = canvas
+        elif cw > ch * 2.35:
+            target_h = int(round(cw / 2.35))
+            canvas = Image.new("RGB", (cw, target_h), bg_color)
+            canvas.paste(cropped, (0, (target_h - ch) // 2))
+            cropped = canvas
+        buf = io.BytesIO()
+        cropped.save(buf, format="PNG", optimize=True)
+        return _normalize_preview_png(buf.getvalue())
+
+
+def build_mermaid_viewer_html(code: str, *, title: str = "", mermaid_script_uri: str = "") -> str:
+    """Build an offline self-contained HTML page that renders a Mermaid diagram cleanly."""
+    import json as _json
+    safe_title = html.escape(title or "Mermaid 图表")
+    script_tag = f'<script src="{html.escape(mermaid_script_uri, quote=True)}"></script>' if mermaid_script_uri else ""
+    code_json = _json.dumps(str(code or ""), ensure_ascii=False).replace("</", "<\\/")
+    return (
+        "<!doctype html><html lang='zh-CN'><head><meta charset='utf-8'>"
+        f"<title>{safe_title}</title>"
+        "<style>"
+        "*{box-sizing:border-box}html,body{margin:0;padding:0;background:#ffffff;color:#18181b;"
+        "font-family:'PingFang SC','Noto Sans CJK SC','Noto Sans SC','Microsoft YaHei',system-ui,sans-serif}"
+        "#stage{padding:24px;display:inline-block;min-width:320px;max-width:960px}"
+        "#stage svg{display:block;height:auto;max-width:none}"
+        "</style>"
+        + script_tag
+        + "</head><body><div id='stage'></div><script>"
+        + f"const CODE = {code_json};"
+        + "(async () => {"
+        "  try {"
+        "    if (!window.mermaid) { window.__XGENT_MERMAID_ERR = 'no_mermaid'; window.__XGENT_MERMAID_DONE = true; return; }"
+        "    window.mermaid.initialize({"
+        "      startOnLoad: false, securityLevel: 'strict', suppressErrorRendering: true, theme: 'base',"
+        "      themeVariables: {"
+        "        darkMode: false, background: '#ffffff',"
+        "        fontFamily: '\"PingFang SC\", \"Noto Sans CJK SC\", \"Noto Sans SC\", \"Microsoft YaHei\", system-ui, sans-serif',"
+        "        fontSize: '14px', primaryColor: '#ffffff', primaryTextColor: '#18181b', primaryBorderColor: '#cbd5e1',"
+        "        secondaryColor: '#f4f5f7', secondaryTextColor: '#18181b', secondaryBorderColor: '#cbd5e1',"
+        "        tertiaryColor: '#f8fafc', tertiaryTextColor: '#475569', tertiaryBorderColor: '#e2e8f0',"
+        "        lineColor: '#475569', textColor: '#18181b', mainBkg: '#ffffff', nodeBorder: '#cbd5e1',"
+        "        clusterBkg: '#f8fafc', clusterBorder: '#cbd5e1', defaultLinkColor: '#475569', titleColor: '#18181b',"
+        "        edgeLabelBackground: '#f4f5f7', actorBkg: '#ffffff', actorBorder: '#cbd5e1', actorTextColor: '#18181b',"
+        "        noteBkgColor: '#eef2ff', noteBorderColor: '#4338ca', noteTextColor: '#18181b',"
+        "        sectionBkgColor: '#ffffff', altSectionBkgColor: '#f8fafc', gridColor: '#e2e8f0',"
+        "        taskBkgColor: '#4f46e5', taskBorderColor: '#4338ca', taskTextColor: '#ffffff',"
+        "        taskTextOutsideColor: '#18181b', taskTextLightColor: '#ffffff', taskTextDarkColor: '#18181b',"
+        "        activeTaskBkgColor: '#6366f1', activeTaskBorderColor: '#4338ca',"
+        "        doneTaskBkgColor: '#e2e8f0', doneTaskBorderColor: '#94a3b8',"
+        "        critBkgColor: '#ef4444', critBorderColor: '#b91c1c', todayLineColor: '#dc2626'"
+        "      },"
+        "      flowchart: { htmlLabels: true, curve: 'basis', padding: 14, nodeSpacing: 36, rankSpacing: 44, useMaxWidth: false },"
+        "      sequence: { useMaxWidth: false, actorMargin: 44, boxMargin: 10, messageMargin: 32 },"
+        "      gantt: { useMaxWidth: false, useWidth: 860, leftPadding: 115, rightPadding: 80, topPadding: 54, barHeight: 24, barGap: 6, fontSize: 12, sectionFontSize: 12, titleTopMargin: 22 },"
+        "      state: { useMaxWidth: false }, er: { useMaxWidth: false }, class: { useMaxWidth: false }, journey: { useMaxWidth: false }"
+        "    });"
+        "    const sandbox = document.createElement('div');"
+        "    sandbox.style.cssText = 'position:fixed;left:-99999px;top:0;width:860px;visibility:hidden;pointer-events:none;';"
+        "    document.body.appendChild(sandbox);"
+        "    try {"
+        "      const rendered = await window.mermaid.render('xg-mmd-preview', CODE, sandbox);"
+        "      if (rendered && rendered.svg) { document.getElementById('stage').innerHTML = rendered.svg; window.__XGENT_MERMAID_OK = true; }"
+        "    } finally { sandbox.remove(); }"
+        "  } catch (e) { window.__XGENT_MERMAID_ERR = String(e || 'err'); }"
+        "  finally { window.__XGENT_MERMAID_DONE = true; }"
+        "})();"
+        "</script></body></html>"
+    )
+
+
+async def render_mermaid_preview(code: str, *, title: str = "", timeout: float = DEFAULT_TIMEOUT_SECONDS) -> Optional[bytes]:
+    """Offline headless renderer for Mermaid diagrams -> crisp 2x PNG for Telegram."""
+    if not is_preview_enabled():
+        return None
+    src = str(code or "").strip()
+    if not src:
+        return None
+    mermaid_js = _vendor_mermaid_js()
+    if mermaid_js is None:
+        return None
+
+    # 1. Playwright path (if installed)
+    try:
+        state = _loop_state()
+        browser = await _ensure_browser(state)
+        if browser is not None:
+            _schedule_idle_close(state)
+            doc = build_mermaid_viewer_html(src, title=title)
+
+            async def _run_pw() -> Optional[bytes]:
+                context = await browser.new_context(
+                    viewport={"width": 1020, "height": 1600},
+                    device_scale_factor=2,
+                    java_script_enabled=True,
+                    offline=True,
+                    service_workers="block",
+                )
+                try:
+                    page = await context.new_page()
+                    await page.add_script_tag(path=str(mermaid_js))
+                    await page.set_content(doc, wait_until="load")
+                    await page.wait_for_function("() => window.__XGENT_MERMAID_DONE === true", timeout=max(2000, int(timeout * 800)))
+                    ok = await page.evaluate("() => window.__XGENT_MERMAID_OK === true")
+                    if not ok:
+                        return None
+                    raw_png = await page.locator("#stage").screenshot(type="png")
+                    return _trim_solid_margin(raw_png) or _normalize_preview_png(raw_png)
+                finally:
+                    await context.close()
+
+            rendered = await asyncio.wait_for(_run_pw(), timeout=timeout)
+            if rendered:
+                return rendered
+    except Exception as exc:
+        logger.debug("Playwright 渲染 Mermaid 预览失败，尝试系统 Chromium: %s", exc)
+
+    # 2. Zero-Playwright headless Chromium CLI fallback
+    exe = _find_system_chromium()
+    if not exe:
+        return None
+    doc = build_mermaid_viewer_html(src, title=title, mermaid_script_uri=mermaid_js.as_uri())
+    with tempfile.TemporaryDirectory(prefix="xgent-mermaid-cli-") as tmp_dir:
+        tmp_path = Path(tmp_dir)
+        html_path = tmp_path / "mermaid.html"
+        png_path = tmp_path / "mermaid.png"
+        profile_dir = tmp_path / "profile"
+        profile_dir.mkdir(exist_ok=True)
+        html_path.write_text(doc, encoding="utf-8")
+        proc = await asyncio.create_subprocess_exec(
+            exe,
+            "--headless",
+            "--no-sandbox",
+            "--disable-gpu",
+            "--disable-dev-shm-usage",
+            "--disable-background-networking",
+            "--allow-file-access-from-files",
+            "--host-resolver-rules=MAP * ~NOTFOUND",
+            "--hide-scrollbars",
+            f"--user-data-dir={profile_dir}",
+            "--window-size=1020,1600",
+            "--force-device-scale-factor=2",
+            "--virtual-time-budget=4000",
+            f"--screenshot={png_path}",
+            html_path.as_uri(),
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        try:
+            await asyncio.wait_for(proc.communicate(), timeout=timeout)
+        except asyncio.TimeoutError:
+            proc.kill()
+            await proc.wait()
+            return None
+        if proc.returncode != 0 or not png_path.is_file():
+            return None
+        raw_png = png_path.read_bytes()
+        if not raw_png:
+            return None
+        return _trim_solid_margin(raw_png)
+
+
+def has_visual_preview_renderer() -> bool:
+    """Return True if at least one offline visual screenshot renderer is available."""
+    if not is_preview_enabled():
+        return False
+    if _find_system_chromium() is not None:
+        return True
+    try:
+        import importlib.util as _iu
+        return bool(_iu.find_spec("playwright") or _iu.find_spec("resvg_py"))
+    except Exception:
+        return False

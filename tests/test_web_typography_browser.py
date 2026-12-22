@@ -60,8 +60,8 @@ def test_semantics_weights_spacing_safe_rendering_and_screenshots(full_output_se
                   return [parseFloat(s.fontSize),s.fontWeight,parseFloat(s.lineHeight),parseFloat(h.fontSize),h.fontWeight,s.letterSpacing];
                 }''')
                 assert metrics[0] == message_size and metrics[1] == '400'
-                assert abs(metrics[2] - message_size * 1.72) < .2
-                assert metrics[3] > message_size and metrics[4] == '650'
+                assert abs(metrics[2] - message_size * 1.78) < .2
+                assert metrics[3] > message_size and metrics[4] == '600'
                 assert page.locator('[data-record-id="102"]').evaluate('(e)=>e.classList.contains("followed-by-output")')
                 assert page.locator('[data-record-id="102"]').evaluate('(e)=>getComputedStyle(e).marginBottom') == '0px'
                 assert page.locator('[data-record-id="103"]').evaluate('(e)=>getComputedStyle(e).marginBottom') == '8px'

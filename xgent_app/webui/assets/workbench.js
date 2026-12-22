@@ -463,7 +463,7 @@ window.addEventListener('xgent-conversation-changed',()=>{
   closeDetail();if(state.route!=='chat'&&state.authenticated)render();
 });
 
-let convUsageController=null,convUsageData=null;
+let convUsageController=null,convUsageData=null,convUsageCid=null;
 function compactTokens(n){
   const v=Number(n||0);
   if(v>=1e6)return (v/1e6).toFixed(2).replace(/\.?0+$/,'')+'M';
@@ -477,20 +477,29 @@ function fmtUsd(value){
   return value<0.01?'$'+value.toFixed(4):'$'+value.toFixed(2);
 }
 function resetConversationUsage(){
-  convUsageController?.abort();convUsageController=null;convUsageData=null;
+  convUsageController?.abort();convUsageController=null;convUsageData=null;convUsageCid=null;
   const pill=$('conversation-usage-pill');
-  if(pill){pill.hidden=true;pill.textContent='';}
+  if(pill){pill.hidden=true;pill.textContent='';pill.title='';}
 }
 async function refreshConversationUsage(){
   const pill=$('conversation-usage-pill');
   if(!pill||!state.authenticated)return;
+  const cid=window.XGentConversations?.current||null;
+  if(!cid||window.XGentConversations?.isNew){
+    resetConversationUsage();
+    return;
+  }
+  if(convUsageCid!==cid){
+    convUsageData=null;convUsageCid=cid;
+    pill.hidden=true;pill.textContent='';pill.title='';
+  }
   convUsageController?.abort();
   const controller=new AbortController();convUsageController=controller;
   try{
-    const data=await wb('conversation-usage',{signal:controller.signal});
-    if(controller.signal.aborted||!state.authenticated)return;
+    const data=await wb('conversation-usage?conversation_id='+encodeURIComponent(cid),{signal:controller.signal});
+    if(controller.signal.aborted||!state.authenticated||window.XGentConversations?.current!==cid)return;
     convUsageData=data;
-    if(!data||!data.calls){pill.hidden=true;pill.textContent='';return;}
+    if(!data||!data.calls){pill.hidden=true;pill.textContent='';pill.title='';return;}
     const parts=[`${fmt(data.calls)} 轮`,compactTokens(data.total_tokens)+' tok'];
     if(data.cache_hit_rate!=null&&data.cached_tokens>0)parts.push(`缓存 ${data.cache_hit_rate}%`);
     if(data.cost!=null&&data.cost>0)parts.push(fmtUsd(data.cost));
@@ -499,7 +508,7 @@ async function refreshConversationUsage(){
     pill.hidden=false;
   }catch(err){
     if(err?.name==='AbortError')return;
-    pill.hidden=true;
+    pill.hidden=true;pill.textContent='';pill.title='';
   }
 }
 function openConversationUsageDialog(){

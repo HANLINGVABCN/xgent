@@ -468,6 +468,10 @@ def markdown_to_telegram_html(text: str, *, generating: bool = False) -> str:
                 info = m.group(1).strip()
                 lang = info.split()[0] if info else ''
                 code = m.group(2)
+                if lang and lang.lower() == 'mermaid' and code.strip():
+                    from xgent_app.visual_pages import telegram_mermaid_block
+                    result.append(telegram_mermaid_block(code, pending=generating))
+                    continue
                 # 无语言标注（或 text/plain）的代码块：检查是否是伪装的文本表格
                 if not lang or lang.lower() in ('text', 'plain'):
                     table_html = _try_parse_text_table_in_codeblock(code)

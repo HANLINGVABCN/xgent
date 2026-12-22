@@ -141,7 +141,7 @@ function ensureMermaidTheme(mermaid) {
     themeVariables: {
       darkMode: dark,
       background: 'transparent',
-      fontFamily: 'Inter, "Segoe UI Variable Text", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif',
+      fontFamily: '"PingFang SC", "HarmonyOS Sans SC", "MiSans", "Noto Sans SC", "Source Han Sans SC", "Microsoft YaHei", system-ui, sans-serif',
       fontSize: '13.5px',
       primaryColor: surface,
       primaryTextColor: text,

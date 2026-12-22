@@ -1,18 +1,18 @@
 /* Six luminous architectural light & dark palettes — crisp surfaces paired with refined accent highlights (no heavy black blocks). */
 :root {
-  /* a · 晨雾暖纸 (Default): Warm architectural alabaster paper + obsidian ink & restrained indigo */
-  --bg: #faf9f7;
+  /* a · 晨雾暖纸 (Default): Crisp warm alabaster canvas + quiet gallery sidebar */
+  --bg: #fcfbf9;
   --surface: #ffffff;
-  --surface-2: #f3f2ee;
-  --surface-3: #eae8e2;
-  --surface-hover: #efede8;
-  --sidebar-bg: #f4f3ef;
-  --settings-bg: #f7f6f2;
-  --text: #1a1918;
-  --text-2: #57544f;
-  --text-3: #8a867e;
-  --line: #e9e6df;
-  --line-2: #dad6cd;
+  --surface-2: #f4f3ef;
+  --surface-3: #e9e7e1;
+  --surface-hover: #eeede8;
+  --sidebar-bg: #f5f4f0;
+  --settings-bg: #f8f7f4;
+  --text: #18181b;
+  --text-2: #55534e;
+  --text-3: #8c8880;
+  --line: #ebe8e1;
+  --line-2: #dcd8ce;
   --btn-primary-bg: #1e1d1b;
   --btn-primary-hover: #34322e;
   --btn-primary-fg: #ffffff;
@@ -31,18 +31,18 @@
   --scroll: rgba(71,80,104,.2);
 }
 :root[data-theme="dark"] {
-  --bg: #111215;
-  --surface: #181a1f;
-  --surface-2: #20232a;
-  --surface-3: #2a2e38;
-  --surface-hover: #242831;
-  --sidebar-bg: #0d0e11;
-  --settings-bg: #121317;
-  --text: #f1f2f5;
-  --text-2: #9ea4b2;
-  --text-3: #6e7482;
-  --line: #262933;
-  --line-2: #363b48;
+  --bg: #141518;
+  --surface: #1b1d22;
+  --surface-2: #22252c;
+  --surface-3: #2b2f38;
+  --surface-hover: #262932;
+  --sidebar-bg: #101114;
+  --settings-bg: #141519;
+  --text: #f2f3f5;
+  --text-2: #a0a6b3;
+  --text-3: #707684;
+  --line: #272a33;
+  --line-2: #363b47;
   --btn-primary-bg: #f1f2f5;
   --btn-primary-hover: #ffffff;
   --btn-primary-fg: #111215;
@@ -62,19 +62,19 @@
 }
 
 :root[data-palette="slate"]:not([data-theme="dark"]) {
-  /* b · 青石雾白: Refined Nordic mineral alabaster + muted slate cobalt */
-  --bg: #f9fafb;
+  /* b · 青石雾白: Flagship crisp white reading canvas + whisper-neutral cool-zinc sidebar */
+  --bg: #ffffff;
   --surface: #ffffff;
-  --surface-2: #f1f3f6;
-  --surface-3: #e5e9ef;
-  --surface-hover: #eceff4;
-  --sidebar-bg: #f3f5f8;
-  --settings-bg: #f6f8fa;
-  --text: #14181f;
-  --text-2: #525c6a;
-  --text-3: #848e9c;
-  --line: #e7ebf0;
-  --line-2: #d5dce4;
+  --surface-2: #f4f5f7;
+  --surface-3: #e8eaef;
+  --surface-hover: #eff1f5;
+  --sidebar-bg: #f7f8fa;
+  --settings-bg: #f9fafb;
+  --text: #18181b;
+  --text-2: #525866;
+  --text-3: #8a92a0;
+  --line: #eaedf2;
+  --line-2: #d8dee7;
   --btn-primary-bg: #181c24;
   --btn-primary-hover: #2d3340;
   --btn-primary-fg: #ffffff;

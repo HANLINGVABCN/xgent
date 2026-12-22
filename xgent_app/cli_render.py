@@ -35,7 +35,7 @@ from typing import Any, Callable, List, Optional, Sequence, Tuple
 # 终端能力探测
 # --------------------------------------------------------------------------
 
-_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+_ANSI_RE = re.compile(r"\x1b(?:\[[0-9;?]*[A-Za-z]|\]8;;[^\x1b]*\x1b\\)")
 # 协议折叠块头：「{icon} {name}-x[ path] · {N} 行」（protocols._render_block_blockquote）
 _FOLD_HEADER_RE = re.compile(r"^\S+\s+.+·\s*\d+\s*行$")
 
@@ -112,6 +112,20 @@ def supports_color(stream: Any = None) -> bool:
     if os.name == "nt":
         return enable_windows_vt()
     return os.environ.get("TERM", "") != "dumb"
+
+
+def osc8_link(target: str, label: str, enabled: bool = True) -> str:
+    """在支持 OSC 8 的终端（Windows Terminal / iTerm2 / VS Code 等）生成可点击超链接。"""
+    if not enabled or not target:
+        return label
+    uri = target
+    if not re.match(r'^[a-zA-Z][a-zA-Z0-9+.-]*://', uri):
+        try:
+            from pathlib import Path as _Path
+            uri = _Path(target).resolve().as_uri()
+        except Exception:
+            return label
+    return f"\x1b]8;;{uri}\x1b\\{label}\x1b]8;;\x1b\\"
 
 
 def terminal_size(default_width: int = 80, default_height: int = 24) -> Tuple[int, int]:
@@ -677,9 +691,20 @@ class MessageRenderer:
         out: List[str] = []
         # 语言名：<code class="language-xxx"> -> dim 小标签「│ xxx」。
         lang = re.search(r'class="language-([^"]+)"', raw)
+        lang_name = lang.group(1).strip().lower() if lang else ""
+        inner = _html.unescape(re.sub(r"<[^>]+>", "", raw)).strip("\n")
+        # 终端防刷屏：HTML/SVG/Mermaid 视觉代码块默认折叠成简洁摘要，不把几千行源码灌满终端。
+        if lang_name in ("mermaid", "xgent-html", "xgent-svg"):
+            line_count = inner.count("\n") + 1 if inner else 0
+            icon, label = {
+                "mermaid": ("📊", "Mermaid 图表"),
+                "xgent-html": ("🧩", "HTML 交互页面"),
+                "xgent-svg": ("🎨", "SVG 矢量图"),
+            }[lang_name]
+            summary = f"{icon} {pal.paint(label, pal.bold)} · {line_count} 行 {pal.paint('(已折叠，输入 /open 查看 · /open source 看源码)', pal.muted)}"
+            return [f"{bar} {summary}"]
         if lang:
             out.append(f"{bar} {pal.paint(lang.group(1), pal.muted, pal.dim)}")
-        inner = _html.unescape(re.sub(r"<[^>]+>", "", raw)).strip("\n")
         for line in inner.split("\n"):
             # 先按纯文本硬切、再逐段上色：整行上色后再切会把色码留在首段，
             # 续段丢色。
@@ -698,6 +723,23 @@ class MessageRenderer:
         is_html = parse_mode is not None and "html" in str(parse_mode).lower()
         compact_headers = set()
         if is_html:
+            # 折叠电报风格的 Mermaid 可展开源码块，避免把图表 DSL 原文铺满终端。
+            def _fold_mermaid_bq(match: "re.Match[str]") -> str:
+                header = match.group(1).strip()
+                return f"<blockquote>{header}（输入 /open 打开 · /open source 看源码）</blockquote>"
+            raw = re.sub(
+                r'<blockquote[^>]*expandable[^>]*>(📊[^<]*<b>.*?</b>[^\n<]*)\n(?:<pre>)?<code[^>]*>.*?</code>(?:</pre>)?</blockquote>',
+                _fold_mermaid_bq,
+                raw,
+                flags=re.S | re.I,
+            )
+            # 给已完成的 HTML/SVG 摘要块附上终端快捷打开提示。
+            raw = re.sub(
+                r'<blockquote>((?:🧩|🎨)\s*<b>.*?</b>\s*·\s*(?:HTML 交互页面|SVG 矢量图)\s*·\s*[0-9,]+\s*字符)</blockquote>',
+                r'<blockquote>\1（输入 /open 打开 · /open source 看源码）</blockquote>',
+                raw,
+                flags=re.S,
+            )
             for match in re.finditer(r'<blockquote[^>]*data-compact="1"[^>]*>(.*?)\n<pre>', raw, re.S):
                 compact_headers.add(_html.unescape(re.sub(r'<[^>]+>', '', match[1])).strip())
             if not self.interactive_folds:

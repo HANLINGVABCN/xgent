@@ -24,13 +24,13 @@
   --r-lg: 12px;
   --r-xl: 16px;
   --r-full: 999px;
-  --header-h: 50px;
-  --sidebar: 264px;
+  --header-h: 52px;
+  --sidebar: 256px;
   --settings-rail: 224px;
   --detail-width: 440px;
   --footer-height: 142px;
   --nav-bottom: 0px;
-  --font: "Inter", "Segoe UI Variable Text", "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", system-ui, -apple-system, sans-serif;
+  --font: "PingFang SC", "HarmonyOS Sans SC", "MiSans", "Noto Sans SC", "Source Han Sans SC", "Noto Sans CJK SC", "Hiragino Sans GB", "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei", system-ui, -apple-system, sans-serif;
   --font-micro: calc(var(--web-ui-font-size,14px) * .642857);
   --font-xs: calc(var(--web-ui-font-size,14px) * .785714);
   --font-caption: calc(var(--web-ui-font-size,14px) * .857143);
@@ -38,7 +38,7 @@
   --font-md: calc(var(--web-ui-font-size,14px) * 1);
   --font-lg: calc(var(--web-ui-font-size,14px) * 1.142857);
   --font-title: calc(var(--web-ui-font-size,14px) * 1.357143);
-  --mono: "JetBrains Mono", "Cascadia Code", "SF Mono", Consolas, ui-monospace, monospace;
+  --mono: "JetBrains Mono", "Cascadia Code", "Cascadia Mono", "SF Mono", Consolas, "Noto Sans SC", ui-monospace, monospace;
   --ease: cubic-bezier(.2, .8, .2, 1);
   --spring: cubic-bezier(.22, 1, .36, 1);
   --t: 140ms var(--ease);
@@ -88,11 +88,9 @@ html { background: var(--bg); }
 body {
   background: var(--bg);
   color: var(--text);
-  font: var(--web-ui-font-size, 14px)/1.55 var(--font);
-  font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+  font: var(--web-ui-font-size, 14px)/1.58 var(--font);
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
-  text-rendering: optimizeLegibility;
 }
 button, input, select, textarea { font: inherit; color: inherit; }
 button, a, input, select, textarea, summary { -webkit-tap-highlight-color: transparent; }

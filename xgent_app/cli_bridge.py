@@ -70,6 +70,71 @@ def _allocate_cli_message_id() -> int:
         return mid
 
 
+# 最近生成的视觉页面 / 图表登记表：供 CLI 的 /open [编号|list|source] 直接在浏览器打开或查看源码。
+_CLI_VISUALS: List[Dict[str, Any]] = []
+_CLI_VISUALS_MAX = 30
+
+
+def record_cli_visual(
+    *,
+    title: str,
+    kind: str,
+    source_path: Optional[str] = None,
+    preview_path: Optional[str] = None,
+    web_url: Optional[str] = None,
+    source_text: Optional[str] = None,
+) -> int:
+    clean_title = str(title or "视觉页面").strip() or "视觉页面"
+    clean_kind = str(kind or "html").strip().lower()
+    for existing in reversed(_CLI_VISUALS[-6:]):
+        same_source = source_path and existing.get("source_path") == source_path
+        same_preview = preview_path and existing.get("preview_path") == preview_path
+        same_title_kind = (
+            existing.get("title") == clean_title
+            and existing.get("kind") == clean_kind
+            and (not existing.get("source_path") or not source_path or existing.get("source_path") == source_path)
+        )
+        if same_source or same_preview or same_title_kind:
+            if source_path and not existing.get("source_path"):
+                existing["source_path"] = source_path
+            if preview_path and not existing.get("preview_path"):
+                existing["preview_path"] = preview_path
+            if web_url and not existing.get("web_url"):
+                existing["web_url"] = web_url
+            if source_text and not existing.get("source_text"):
+                existing["source_text"] = source_text
+            return _CLI_VISUALS.index(existing) + 1
+    _CLI_VISUALS.append({
+        "title": clean_title,
+        "kind": clean_kind,
+        "source_path": source_path,
+        "preview_path": preview_path,
+        "web_url": web_url,
+        "source_text": source_text,
+    })
+    if len(_CLI_VISUALS) > _CLI_VISUALS_MAX:
+        del _CLI_VISUALS[:-_CLI_VISUALS_MAX]
+    return len(_CLI_VISUALS)
+
+
+def list_cli_visuals() -> List[Dict[str, Any]]:
+    return [dict(item) for item in _CLI_VISUALS]
+
+
+def get_cli_visual(index: Optional[int] = None) -> Optional[Dict[str, Any]]:
+    if not _CLI_VISUALS:
+        return None
+    if index is None:
+        return dict(_CLI_VISUALS[-1])
+    if 1 <= index <= len(_CLI_VISUALS):
+        return dict(_CLI_VISUALS[index - 1])
+    return None
+
+
+def clear_cli_visuals() -> None:
+    _CLI_VISUALS.clear()
+
+
 # --------------------------------------------------------------------------
 # 消息呈现分类信号（只服务显示层，不参与任何处理逻辑）
 # --------------------------------------------------------------------------
@@ -800,14 +865,19 @@ class CliBot:
         return True
 
     def _file_lines(self, icon: str, headline: str, path: Optional[str],
-                    caption: Optional[str], parse_mode: Any) -> List[str]:
+                    caption: Optional[str], parse_mode: Any,
+                    hint: Optional[str] = None) -> List[str]:
+        from .cli_render import osc8_link
         renderer = self._renderer()
         pal = self.screen.palette
         lines = [f"  {icon} {pal.paint(headline, pal.ok, pal.bold)}"]
         if path:
-            lines.append(f"     {pal.paint(path, pal.muted, pal.underline)}")
+            shown = osc8_link(path, pal.paint(path, pal.muted, pal.underline), enabled=pal.enabled)
+            lines.append(f"     {shown}")
         if caption:
             lines.extend(renderer.render_text(caption, parse_mode, indent="     "))
+        if hint:
+            lines.append(f"     {pal.paint(hint, pal.muted)}")
         return lines
 
     async def send_document(self, chat_id: Optional[int] = None, document: Any = None,
@@ -821,7 +891,16 @@ class CliBot:
             name = getattr(document, "name", None)
         display_name = str(name) if name else "文件"
         message_id = self._allocate_message_id()
-        lines = self._file_lines("📎", f"文件：{display_name}", local_path, caption, parse_mode)
+        hint = None
+        if local_path and str(local_path).lower().endswith((".html", ".htm", ".svg")):
+            import html as _html
+            ext = "svg" if str(local_path).lower().endswith(".svg") else "html"
+            clean_cap = _html.unescape(re.sub(r"<[^>]+>", "", str(caption or ""))).strip()
+            if clean_cap.startswith("完整源码："):
+                clean_cap = re.sub(r"（[\d,]+\s*字符）$", "", clean_cap[len("完整源码："):]).strip()
+            idx = record_cli_visual(title=clean_cap or display_name, kind=ext, source_path=local_path)
+            hint = f"输入 /open {idx} 在浏览器打开 · /open source {idx} 查看源码"
+        lines = self._file_lines("📎", f"文件：{display_name}", local_path, caption, parse_mode, hint=hint)
         self.screen.print_block(lines, message_id=message_id)
         _RELAY.emit(
             "send_document", message_id=message_id, path=local_path,
@@ -840,7 +919,15 @@ class CliBot:
         # 在同一台机器上（共享同一个数据库文件），路径天然可达。
         local_path = _local_path_from_send_arg(photo)
         message_id = self._allocate_message_id()
-        lines = self._file_lines("🖼", "图片已生成", local_path, caption, parse_mode)
+        hint = None
+        if local_path:
+            import html as _html
+            clean_cap = _html.unescape(re.sub(r"<[^>]+>", "", str(caption or ""))).split("\n", 1)[0].strip()
+            v_kind = "mermaid" if "Mermaid" in clean_cap else ("svg" if "SVG" in clean_cap else ("html" if "HTML" in clean_cap else "image"))
+            v_title = clean_cap.split(" · ", 1)[0].strip() if clean_cap else os.path.basename(local_path)
+            idx = record_cli_visual(title=v_title or "图片预览", kind=v_kind, preview_path=local_path)
+            hint = f"输入 /open {idx} 在浏览器/看图器打开（/open list 查看全部）"
+        lines = self._file_lines("🖼", "图片已生成", local_path, caption, parse_mode, hint=hint)
         self.screen.print_block(lines, message_id=message_id)
         _RELAY.emit(
             "send_photo", message_id=message_id, path=local_path,
@@ -981,4 +1068,8 @@ __all__ = [
     "get_screen",
     "set_screen",
     "reset_menu_state",
+    "record_cli_visual",
+    "list_cli_visuals",
+    "get_cli_visual",
+    "clear_cli_visuals",
 ]
