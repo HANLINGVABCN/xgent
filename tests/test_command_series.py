@@ -64,13 +64,17 @@ def test_series_fold_only_after_completion_and_count_each_series_independently(f
             server.outbox.put({'type':'chat_action','action':'typing','conversation_id':'global_memory','run_id':'series-run'})
             for value in frames():server.outbox.put({**value,'type':'record_snapshot','conversation_id':'global_memory'})
             page.locator('[data-record-id="910"]').wait_for()
-            assert page.locator('.command-series-control').count()==0
+            # Live execution shows the unified top summary immediately while staying expanded.
+            page.wait_for_function('document.querySelectorAll(".command-series-control.is-live").length===2')
+            assert page.locator('.command-series-control.series-open').count()==2
+            assert '正在执行 · 2 轮，3 个操作' in page.locator('.command-series-toggle em').first.inner_text()
+            assert page.locator('[data-record-id="901"] .body').is_visible()
             head=page.locator('[data-record-id="901"] .bubble-header')
             head.evaluate('node=>window.__seriesAuthor=node')
             body_left=page.locator('[data-record-id="901"] .body').bounding_box()['x']
             server.outbox.put({'type':'generation_end','conversation_id':'global_memory','run_id':'series-run',
                                'reply_group_id':'series-group','reply_complete':True})
-            page.wait_for_function('document.querySelectorAll(".command-series-control").length===2')
+            page.wait_for_function('!document.querySelector(".command-series-control.is-live")&&document.querySelectorAll(".command-series-control").length===2')
             assert page.locator('.command-series-toggle:visible').count()==2
             assert page.locator('.command-series-toggle em').all_inner_texts()==[
                 '共执行 2 轮，3 个操作 · 总耗时约 40 秒', '共执行 2 轮，2 个操作 · 总耗时约 30 秒']
@@ -78,7 +82,7 @@ def test_series_fold_only_after_completion_and_count_each_series_independently(f
             assert head.inner_text()=='XGent\nfixture-provider / fixture-model'
             assert head.locator('.bubble-author-icon[data-brand-logo]').count()==1
             assert page.locator('.msg-row.ai .bubble-header:visible').count()==1
-            assert abs(page.locator('.command-series-toggle').first.bounding_box()['x']-body_left)<1
+            assert abs(page.locator('.command-series-toggle').first.bounding_box()['x']-head.bounding_box()['x'])<1
             assert page.locator('[data-record-id="901"] .thinking-block').is_hidden()
             assert page.locator('[data-record-id="901"] .body').is_hidden()
             assert page.locator('[data-record-id="901"] .message-footer').is_hidden()
@@ -90,23 +94,19 @@ def test_series_fold_only_after_completion_and_count_each_series_independently(f
             assert page.locator('[data-record-id="905"]').is_visible()
             page.locator('.command-series-toggle').first.click()
             assert head.evaluate('node=>window.__seriesAuthor===node')
+            assert page.locator('.command-series-toggle').first.is_visible()
+            assert page.locator('.command-series-toggle').first.get_attribute('aria-expanded')=='true'
             assert page.locator('[data-record-id="901"] .thinking-block').is_visible()
             assert page.locator('[data-record-id="9010"]').is_visible()
             assert page.locator('[data-record-id="903"] .thinking-block').is_visible()
             assert page.locator('[data-record-id="9030"]').is_visible()
-            assert '↑ 1,000' in page.locator('[data-record-id="901"] .message-footer').inner_text()
+            assert '↑1,000' in page.locator('[data-record-id="901"] .message-footer').inner_text()
+            # Hovering the expanded command area reveals the right-side quick-collapse button too.
             head.hover()
             page.locator('.command-series-close:visible').wait_for(state='hidden')
             page.locator('[data-record-id="901"] .execution-row').first.hover()
             close=page.locator('.command-series-close:visible')
             close.wait_for()
-            close_box=close.bounding_box()
-            log_right=page.locator('#log').evaluate('node=>node.getBoundingClientRect().left+node.clientLeft+node.clientWidth')
-            assert abs(close_box['x']+close_box['width']-(log_right-8))<1
-            if not mobile:
-                first_bubble=page.locator('[data-record-id="901"] .bubble').bounding_box()
-                assert close_box['x']>first_bubble['x']+first_bubble['width']
-            assert close_box['y']>head.bounding_box()['y']+head.bounding_box()['height']
             page.screenshot(path=str(tmp_path/'series-expanded-hover.png'))
             page.locator('[data-record-id="905"] .body').hover()
             close.wait_for(state='hidden')
@@ -119,8 +119,9 @@ def test_series_fold_only_after_completion_and_count_each_series_independently(f
             page.locator('[data-record-id="901"] .thinking-head').click()
             page.locator('[data-record-id="901"] .thinking-body').wait_for(state='visible')
             before=page.locator('[data-record-id="901"] .body').inner_html()
-            page.locator('[data-record-id="9010"] .execution-row').hover()
-            page.locator('.command-series-close:visible').first.click()
+            # Clicking the always-visible top summary toggles collapse and re-expand without losing inner state.
+            page.locator('.command-series-toggle').first.click()
+            assert page.locator('[data-record-id="901"] .body').is_hidden()
             page.locator('.command-series-toggle').first.click()
             assert 'expanded' in block.get_attribute('class')
             assert page.locator('[data-record-id="901"] .body').inner_html()==before
@@ -131,8 +132,9 @@ def test_series_fold_only_after_completion_and_count_each_series_independently(f
             page.locator('#input').hover()
             page.locator('.command-series-close:visible').wait_for(state='hidden')
             assert head.is_visible()
-            assert page.locator('.command-series-toggle:visible').count()==1
-            page.locator('.command-series-toggle:visible').click()
+            assert page.locator('.command-series-toggle:visible').count()==2
+            assert page.locator('.command-series-control.series-open').count()==1
+            page.locator('.command-series-toggle').nth(1).click()
             assert page.locator('[data-record-id="909"] .body').inner_text()=='Agent 第 4 轮 · 1 个操作'
         finally:browser.close()
 
@@ -185,8 +187,8 @@ def test_touch_and_keyboard_can_collapse_without_hover(full_output_server):
             page.locator('.command-series-toggle').first.wait_for()
             page.locator('.command-series-toggle').first.focus()
             page.keyboard.press('Enter')
-            close=page.locator('.command-series-close:visible')
-            close.wait_for();close.focus();page.keyboard.press('Enter')
+            assert page.locator('[data-record-id="901"] .thinking-block').is_visible()
+            page.keyboard.press('Enter')
             assert page.locator('[data-record-id="901"] .thinking-block').is_hidden()
             assert page.locator('[data-record-id="901"] .bubble-header').is_visible()
             touch=browser.new_context(viewport={'width':390,'height':844},is_mobile=True,has_touch=True)
@@ -196,8 +198,8 @@ def test_touch_and_keyboard_can_collapse_without_hover(full_output_server):
             phone.locator('.command-series-toggle').first.wait_for()
             assert phone.evaluate('matchMedia("(hover: none) and (pointer: coarse)").matches')
             phone.locator('.command-series-toggle').first.tap()
-            phone.locator('.command-series-close:visible').first.wait_for()
-            phone.locator('.command-series-close:visible').first.tap()
+            assert phone.locator('[data-record-id="901"] .thinking-block').is_visible()
+            phone.locator('.command-series-toggle').first.tap()
             assert phone.locator('[data-record-id="901"] .thinking-block').is_hidden()
             assert phone.locator('[data-record-id="901"] .bubble-header').is_visible()
             touch.close()
@@ -217,8 +219,7 @@ def test_removed_command_sequence_removes_its_side_button(full_output_server):
             page=context.new_page();page.goto(base+'/#/chat?conversation=global_memory')
             page.locator('.command-series-toggle').first.wait_for()
             page.locator('.command-series-toggle').first.click()
-            page.locator('[data-record-id="901"] .execution-row').first.hover()
-            page.locator('.command-series-close:visible').wait_for()
+            page.locator('.command-series-control.series-open').first.wait_for()
             values.clear()
             page.evaluate('window.XGentChat.reload()')
             page.wait_for_function('!document.querySelector(".command-series-control")&&!document.querySelector(".command-series-close")')
@@ -289,15 +290,18 @@ def test_replies_with_dialog_and_commands_never_enter_the_large_fold(full_output
         try:
             page=context.new_page();page.goto(base+'/#/chat?conversation=global_memory')
             page.locator('[data-record-id="910"]').wait_for()
-            assert page.locator('.command-series-control').count()==0
-            assert page.locator('.command-series-collapsed').count()==0
+            assert page.locator('.command-series-control:not(.inline-command-control)').count()==0
             for record in (901,903):
                 assert page.locator(f'[data-record-id="{record}"]').is_visible()
                 assert '这轮有普通对话' in page.locator(f'[data-record-id="{record}"] .body').inner_text()
+                toggle=page.locator(f'[data-record-id="{record}"] .inline-command-toggle')
+                assert toggle.is_visible()
+                assert page.locator(f'[data-record-id="{record}"] .execution-row').first.is_hidden()
+                toggle.click()
                 assert page.locator(f'[data-record-id="{record}"] .execution-row').first.is_visible()
             assert page.locator('[data-record-id="910"] .body').inner_text()=='最后正文'
             page.reload();page.locator('[data-record-id="910"]').wait_for()
-            assert page.locator('.command-series-control').count()==0
+            assert page.locator('.command-series-control:not(.inline-command-control)').count()==0
         finally:browser.close()
 
 
@@ -329,18 +333,18 @@ def test_only_consecutive_command_replies_count_toward_the_two_round_threshold(f
             assert page.locator('[data-record-id="801"] .body').is_visible()
             assert '开场说明留在外面' in page.locator('[data-record-id="801"] .body').inner_text()
             assert page.locator('[data-record-id="899"] .body').is_visible()
-            if command_rounds<2:
-                assert page.locator('.command-series-control').count()==0
-                assert page.locator('[data-record-id="804"] .execution-row').is_visible()
-            else:
-                page.locator('.command-series-toggle').wait_for()
-                assert page.locator('.command-series-control').count()==1
-                assert page.locator('.command-series-toggle em').inner_text()==(
-                    f'共执行 {command_rounds} 轮，{command_rounds} 个操作 · 总耗时约 {command_rounds*15} 秒')
-                for index in range(1,command_rounds+1):
-                    assert page.locator(f'[data-record-id="{801+index*3}"] .body').is_hidden()
-                page.locator('.command-series-toggle').click()
-                for index in range(1,command_rounds+1):
-                    assert page.locator(f'[data-record-id="{802+index*3}"] .body').inner_text()==f'Agent 第 {index+1} 轮 · 1 个操作'
-                assert '最后说明也留在外面' in page.locator('#log').inner_text()
+            assert page.locator('[data-record-id="801"] .inline-command-toggle').is_visible()
+            assert page.locator('[data-record-id="801"] .execution-row').first.is_hidden()
+            series_ctrl=page.locator('.command-series-control:not(.inline-command-control)')
+            series_toggle=page.locator('.command-series-toggle:not(.inline-command-toggle)')
+            series_toggle.wait_for()
+            assert series_ctrl.count()==1
+            assert series_toggle.locator('em').inner_text()==(
+                f'共执行 {command_rounds} 轮，{command_rounds} 个操作 · 总耗时约 {command_rounds*15} 秒')
+            for index in range(1,command_rounds+1):
+                assert page.locator(f'[data-record-id="{801+index*3}"] .body').is_hidden()
+            series_toggle.click()
+            for index in range(1,command_rounds+1):
+                assert page.locator(f'[data-record-id="{802+index*3}"] .body').inner_text()==f'Agent 第 {index+1} 轮 · 1 个操作'
+            assert '最后说明也留在外面' in page.locator('#log').inner_text()
         finally:browser.close()

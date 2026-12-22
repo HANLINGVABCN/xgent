@@ -73,7 +73,7 @@ body[data-page="settings"] #workspace-search-open,body[data-page="settings"] .he
 /* Conversation reading surface (message composition & JS logic strictly preserved) */
 #wb-chat { position:relative; display:flex; flex-direction:column; flex:1; min-height:0; overflow:hidden; }
 #wb-chat #log { flex:1; min-height:0; overflow:auto; overscroll-behavior:contain; overflow-anchor:none; scroll-padding:30px; padding:32px clamp(20px,5vw,72px) 38px; }
-.msg-row { position:relative; display:flex; max-width:768px; min-width:0; margin:0 auto 28px; }
+.msg-row { position:relative; display:flex; max-width:768px; min-width:0; margin:0 auto 20px; }
 .msg-row.user { justify-content:flex-end; }
 .msg-row.ai,.msg-row.cmd,.msg-row.sys { justify-content:flex-start; }
 .msg-row.cmd,.msg-row.sys,.msg-row.token { margin-top:0; margin-bottom:8px; }
@@ -89,7 +89,7 @@ body[data-page="settings"] #workspace-search-open,body[data-page="settings"] .he
 }
 .bubble.cmd { font-size:calc(var(--web-message-font-size,16px)*.9); }
 .bubble.sys { font-size:var(--font-sm); font-weight:400; }
-.bubble-header { display:flex; align-items:center; gap:8px; margin-bottom:9px; padding-bottom:0; border:0; font-size:var(--font-sm); color:var(--text-2); }
+.bubble-header { display:flex; align-items:center; gap:8px; margin-bottom:5px; padding-bottom:0; border:0; font-size:var(--font-sm); color:var(--text-2); }
 .bubble-author { display:inline-flex; align-items:center; gap:8px; min-width:0; color:var(--text); font-weight:580; }
 .bubble-author-icon { display:inline-flex; align-items:center; justify-content:center; width:24px; height:24px; border-radius:7px; background:var(--surface-2); color:var(--text); font-size:var(--font-sm); }
 .bubble-author-icon.cmd,.bubble-author-icon.sys { width:18px; height:18px; border-radius:5px; background:transparent; color:var(--text-2); }

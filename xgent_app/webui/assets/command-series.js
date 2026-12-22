@@ -1,8 +1,12 @@
-// Fold only completed runs of command-only replies. Original message nodes stay in place.
+// Unified execution trace header: live summary while running, borderless inline toggle when expanded/collapsed.
+// Supports both pure-command multi-round series AND inline command folding inside mixed prose+command rounds.
+const CHEVRON_SVG='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 18 6-6-6-6"/></svg>';
+
 export function installCommandSeries(log, {conversation, currentRun, captureAnchor, restoreAnchor, restoreAfterLayout, scrollAdjusted}) {
-  const controls=new Map(),completed=new Set();
+  const controls=new Map(),inlineControls=new Map(),completed=new Set();
   const commandCounts=new WeakMap();
   const memberships=new WeakMap();
+  const inlineMemberships=new WeakMap();
   let queued=false,positionQueued=false;
   let pointer=null;
   const touchControls=window.matchMedia('(hover: none) and (pointer: coarse)');
@@ -42,17 +46,72 @@ export function installCommandSeries(log, {conversation, currentRun, captureAnch
     const keys=Object.keys(preferences);for(const old of keys.slice(0,Math.max(0,keys.length-200)))delete preferences[old];
     try{sessionStorage.setItem('xgent-command-series',JSON.stringify(preferences));}catch{}
   }
+  function clearMemberClasses(row){
+    row.classList.remove('command-series-collapsed','command-series-anchor','command-series-member','command-series-last');
+  }
+  function clearInlineBlockClasses(block){
+    block.classList.remove('inline-command-member','inline-command-collapsed','inline-command-last');
+  }
   function setCollapsed(control,collapsed){
     control.collapsed=collapsed;
-    control.button.hidden=!collapsed;
+    control.button.hidden=false;
     if(collapsed)control.close.hidden=true;
     control.button.setAttribute('aria-expanded',String(!collapsed));
+    control.button.setAttribute('aria-label',control.label.textContent+(collapsed?'，点击展开':'，点击收起'));
     control.node.classList.toggle('series-open',!collapsed);
+    const last=control.members.at(-1);
     for(const row of control.members){
+      row.classList.add('command-series-member');
       row.classList.toggle('command-series-anchor',row===control.members[0]);
+      row.classList.toggle('command-series-last',row===last);
       row.classList.toggle('command-series-collapsed',collapsed);
     }
     position();
+  }
+  function setInlineCollapsed(control,collapsed){
+    control.collapsed=collapsed;
+    control.button.hidden=false;
+    if(collapsed)control.close.hidden=true;
+    control.button.setAttribute('aria-expanded',String(!collapsed));
+    control.button.setAttribute('aria-label',control.label.textContent+(collapsed?'，点击展开':'，点击收起'));
+    control.node.classList.toggle('series-open',!collapsed);
+    const lastBlock=control.blocks.at(-1);
+    for(const block of control.blocks){
+      block.classList.add('inline-command-member');
+      block.classList.toggle('inline-command-last',block===lastBlock);
+      block.classList.toggle('inline-command-collapsed',collapsed);
+    }
+    for(const row of control.trailing){
+      row.classList.toggle('command-series-collapsed',collapsed);
+    }
+    position();
+  }
+  function collectInlineGroups(body){
+    const groups=[];
+    let current=null;
+    const isWhitespaceText=node=>node.nodeType===3&&!node.textContent.trim();
+    const walk=parent=>{
+      for(const child of Array.from(parent.childNodes)){
+        if(child.nodeType===1&&child.classList.contains('inline-command-control'))continue;
+        if(child.nodeType===1&&child.matches('blockquote[data-protocol]')){
+          if(!current||current.parent!==parent){current={parent,blocks:[]};groups.push(current);}
+          current.blocks.push(child);
+        }else if(isWhitespaceText(child)){
+          continue;
+        }else{
+          current=null;
+          if(child.nodeType===1&&child.querySelector('blockquote[data-protocol]'))walk(child);
+        }
+      }
+      current=null;
+    };
+    walk(body);
+    return groups;
+  }
+  function parseBlockDuration(block){
+    const label=block.querySelector('.execution-label')?.textContent||'';
+    const match=/·\s*(\d+(?:\.\d+)?)s\b/.exec(label);
+    return match?parseFloat(match[1]):null;
   }
   function position(){
     if(positionQueued)return;positionQueued=true;
@@ -60,20 +119,26 @@ export function installCommandSeries(log, {conversation, currentRun, captureAnch
       positionQueued=false;
       const viewport=log.getBoundingClientRect();
       const right=viewport.left+log.clientLeft+log.clientWidth;
-      for(const control of controls.values()){
-        if(control.collapsed||!control.node.isConnected||!log.getClientRects().length){control.close.hidden=true;continue;}
-        const origin=control.node.getBoundingClientRect().top;
-        const bottom=control.members.at(-1)?.getBoundingClientRect().bottom??origin;
-        const left=entry(control.members[0])?.bubble.getBoundingClientRect().left??viewport.left;
+      const placeClose=(control,bottomEl,leftEl,focusTargets)=>{
+        if(control.collapsed||!control.node.isConnected||!log.getClientRects().length){control.close.hidden=true;return;}
+        const origin=control.node.getBoundingClientRect().bottom;
+        const bottom=bottomEl?.getBoundingClientRect().bottom??origin;
+        const left=leftEl?.getBoundingClientRect().left??viewport.left;
         const top=Math.max(origin,viewport.top+6),end=Math.min(bottom,viewport.bottom-6);
         const hovered=pointer&&pointer.x>=left&&pointer.x<=right&&pointer.y>=top&&pointer.y<=end;
         const focused=document.activeElement?.matches(':focus-visible')&&
-          (document.activeElement===control.close||control.members.some(row=>row.contains(document.activeElement)));
-        if(end-top<28||!touchControls.matches&&!hovered&&!focused){control.close.hidden=true;continue;}
+          (document.activeElement===control.close||focusTargets.some(el=>el?.contains(document.activeElement)));
+        if(end-top<24||!touchControls.matches&&!hovered&&!focused){control.close.hidden=true;return;}
         control.close.hidden=false;
         const width=control.close.offsetWidth,height=control.close.offsetHeight;
         control.close.style.left=Math.max(viewport.left+4,right-width-8)+'px';
         control.close.style.top=Math.round(top+(end-top-height)/2)+'px';
+      };
+      for(const control of controls.values()){
+        placeClose(control,control.members.at(-1),entry(control.members[0])?.bubble,control.members);
+      }
+      for(const control of inlineControls.values()){
+        placeClose(control,control.blocks.at(-1),control.blocks[0],control.blocks);
       }
     });
   }
@@ -104,10 +169,26 @@ export function installCommandSeries(log, {conversation, currentRun, captureAnch
       }
     }
   }
+  function createTriggerDom(extraClass){
+    const node=document.createElement('div');node.className='command-series-control'+(extraClass?' '+extraClass:'');
+    const button=document.createElement('button');button.type='button';button.className='command-series-toggle'+(extraClass?' inline-command-toggle':'');
+    const dot=document.createElement('span');dot.className='command-series-dot';dot.setAttribute('aria-hidden','true');
+    const label=document.createElement('em');
+    const chevron=document.createElement('span');chevron.className='command-series-chevron';chevron.setAttribute('aria-hidden','true');chevron.innerHTML=CHEVRON_SVG;
+    button.append(dot,label,chevron);
+    const close=document.createElement('button');close.type='button';close.className='command-series-close';close.textContent='收起';
+    close.hidden=true;close.title='收起这段命令';close.setAttribute('aria-label','收起这段命令');
+    node.append(button);document.body.append(close);
+    return {node,button,label,close};
+  }
   function repaint(){
     queued=false;
     const anchor=captureAnchor?.();
     for(const control of controls.values())for(const row of control.members)memberships.delete(row);
+    for(const control of inlineControls.values()){
+      inlineMemberships.delete(control.row);
+      for(const row of control.trailing)inlineMemberships.delete(row);
+    }
     const messages=rows();stopNotices(messages);
     const ended=new Set(completed),waiting=new Set(),summaries=new Map();
     for(const row of messages){
@@ -122,8 +203,10 @@ export function installCommandSeries(log, {conversation, currentRun, captureAnch
     }
     while(completed.size>1000)completed.delete(completed.values().next().value);
     const sequences=[];let sequence=null;
-    function finish(){if(sequence&&sequence.replies.length>1)sequences.push(sequence);sequence=null;}
-    for(const row of messages){
+    const mixedRows=[];
+    function finish(){if(sequence&&sequence.replies.length>=1)sequences.push(sequence);sequence=null;}
+    for(let i=0;i<messages.length;i++){
+      const row=messages[i];
       if(row.classList.contains('presentation-hidden'))continue;
       const value=entry(row),key=owner(row),count=commands(row);
       const boundary=value?.askState||value?.ui||value?.messageType==='ui_message'||value?.messagePolicy?.purpose==='menu'||
@@ -135,53 +218,84 @@ export function installCommandSeries(log, {conversation, currentRun, captureAnch
         if(!sequence)sequence={owner:key,members:[],replies:[],count:0};
         sequence.members.push(row);sequence.replies.push(row);sequence.count+=count;
       }else if(sequence&&(row.classList.contains('cmd')||row.classList.contains('sys')||row.classList.contains('token'))&&
-          (key===sequence.owner||!row.dataset.replyGroupId&&!row.dataset.runId))sequence.members.push(row);
-      else finish();
+          (key===sequence.owner||!row.dataset.replyGroupId&&!row.dataset.runId)){
+        sequence.members.push(row);
+      }else{
+        finish();
+        if(value?.messageType==='ai_reply'&&value.body){
+          const inlineGroups=collectInlineGroups(value.body);
+          if(inlineGroups.length){
+            const trailing=[];
+            let j=i+1;
+            while(j<messages.length){
+              const next=messages[j];
+              if(next.classList.contains('presentation-hidden')){j++;continue;}
+              const nv=entry(next),nk=owner(next);
+              const nextBoundary=nv?.askState||nv?.ui||nv?.messageType==='ui_message'||nv?.messageType==='runtime_error'||
+                next.querySelector('.has-media')||nv?.webDisplay?.terminal_notice?.only||next.classList.contains('user');
+              if(nextBoundary)break;
+              if((next.classList.contains('cmd')||next.classList.contains('agent-round-message'))&&
+                  (nk===key||!next.dataset.replyGroupId&&!next.dataset.runId)){
+                trailing.push(next);j++;
+              }else break;
+            }
+            mixedRows.push({row,owner:key,groups:inlineGroups,trailing});
+          }
+        }
+      }
     }
-    finish();const retained=new Set();
+    finish();
+    const running=currentRun();
+    const retained=new Set();
     for(const group of sequences){
-      const running=currentRun();
-      const isCurrent=running&&group.members.some(row=>row.dataset.runId===running.run_id);
-      if(!ended.has(group.owner)||waiting.has(group.owner)||group.members.some(row=>waiting.has(runKey(row)))||
-          isCurrent&&!completed.has((running.conversation_id||conversation()||'global_memory')+':'+running.run_id))continue;
+      const isWaiting=waiting.has(group.owner)||group.members.some(row=>waiting.has(runKey(row)));
+      const isCurrent=!!(running&&group.members.some(row=>row.dataset.runId===running.run_id));
+      const isDone=ended.has(group.owner)&&!isWaiting&&
+        !(isCurrent&&!completed.has((running.conversation_id||conversation()||'global_memory')+':'+running.run_id));
+      const isLive=!isDone&&(isCurrent||!entry(group.replies[0])?.loadedFromHistory);
+      if(!isLive&&!isDone)continue;
       const first=group.replies[0];
       const key=group.owner+':'+(first.dataset.recordId||first.dataset.runId||first.dataset.turnId||group.replies.indexOf(first));
       let control=controls.get(key);
       if(!control){
-        // The first loaded round moves when a page extends the same sequence.
-        // Keep its existing control and user choice while the ranges overlap.
         const overlap=Array.from(controls.values()).find(value=>value.owner===group.owner&&
           !retained.has(value.key)&&value.members.some(row=>group.members.includes(row)));
         if(overlap){
           controls.delete(overlap.key);control=overlap;control.key=key;controls.set(key,control);
-          save(key,control.collapsed);
+          if(overlap.key in preferences)save(key,control.collapsed);
         }
       }
       retained.add(key);
       if(!control){
-        const node=document.createElement('div');node.className='command-series-control';
-        const button=document.createElement('button');button.type='button';button.className='command-series-toggle';
-        const arrow=document.createElement('span');arrow.textContent='▸';arrow.setAttribute('aria-hidden','true');
-        const label=document.createElement('em');button.append(arrow,label);
-        const close=document.createElement('button');close.type='button';close.className='command-series-close';close.textContent='收起';
-        close.hidden=true;close.title='收起这段命令';close.setAttribute('aria-label','收起这段命令');node.append(button);document.body.append(close);
-        control={node,button,label,close,key,owner:group.owner,members:[],collapsed:preferences[key]!==false};controls.set(key,control);
-        button.onclick=event=>{
-          const anchor={row:control.node,top:control.node.getBoundingClientRect().top};
-          save(control.key,false);setCollapsed(control,false);
-          restoreAnchor?.(anchor);
-          restoreAfterLayout?.(anchor);
-          if(event.detail===0&&!touchControls.matches){control.close.hidden=false;control.close.focus({preventScroll:true});}
+        const dom=createTriggerDom('');
+        const hasPref=Object.prototype.hasOwnProperty.call(preferences,key);
+        const initialCollapsed=isLive?(hasPref?preferences[key]===true:false):(hasPref?preferences[key]!==false:true);
+        control={...dom,key,owner:group.owner,members:[],collapsed:initialCollapsed,wasLive:isLive};
+        controls.set(key,control);
+        dom.button.onclick=()=>{
+          const nextCollapsed=!control.collapsed;
+          const top=control.node.getBoundingClientRect().top,viewport=log.getBoundingClientRect();
+          save(control.key,nextCollapsed);setCollapsed(control,nextCollapsed);
+          if(top>=viewport.top&&top<=viewport.bottom){
+            const snap={row:control.node,top};
+            restoreAnchor?.(snap);
+            restoreAfterLayout?.(snap);
+          }else{control.node.scrollIntoView({block:'nearest'});scrollAdjusted?.();}
         };
-        close.onclick=()=>{
+        dom.close.onclick=()=>{
           const top=control.node.getBoundingClientRect().top,viewport=log.getBoundingClientRect();
           save(control.key,true);setCollapsed(control,true);
           if(top>=viewport.top&&top<=viewport.bottom)restoreAnchor?.({row:control.node,top});
           else{control.node.scrollIntoView({block:'nearest'});scrollAdjusted?.();}
           control.button.focus({preventScroll:true});
         };
+      }else if(control.wasLive&&!isLive){
+        control.wasLive=false;
+        if(!Object.prototype.hasOwnProperty.call(preferences,control.key))control.collapsed=true;
+      }else if(isLive){
+        control.wasLive=true;
       }
-      for(const old of control.members)if(!group.members.includes(old))old.classList.remove('command-series-collapsed','command-series-anchor');
+      for(const old of control.members)if(!group.members.includes(old))clearMemberClasses(old);
       control.members=group.members;
       for(const row of control.members)memberships.set(row,control);
       const bubble=entry(first).bubble,head=entry(first).head;
@@ -195,17 +309,108 @@ export function installCommandSeries(log, {conversation, currentRun, captureAnch
       const count=summary?unique.size:unique.size||group.count;
       const response=group.replies.map(row=>entry(row)?.executionMetrics?.response_seconds);
       const times=[...response,...Array.from(unique.values(),item=>item.elapsed_seconds)];
-      const duration=times.every(value=>typeof value==='number'&&Number.isFinite(value)&&value>=0)?times.reduce((a,b)=>a+b,0):null;
-      const time=duration==null?'总耗时未记录':'总耗时约 '+(duration<10?duration.toFixed(1):Math.round(duration))+' 秒';
-      control.label.textContent='共执行 '+group.replies.length+' 轮，'+count+' 个操作 · '+time;
-      control.button.setAttribute('aria-label',control.label.textContent+'，点击展开');
+      const knownTimes=times.filter(value=>typeof value==='number'&&Number.isFinite(value)&&value>=0);
+      const allKnown=times.length>0&&knownTimes.length===times.length;
+      const duration=allKnown?knownTimes.reduce((a,b)=>a+b,0):null;
+      const partialDuration=knownTimes.length?knownTimes.reduce((a,b)=>a+b,0):null;
+      control.node.classList.toggle('is-live',isLive);
+      if(isLive){
+        const liveTime=partialDuration!=null&&partialDuration>0?(' · '+(partialDuration<10?partialDuration.toFixed(1):Math.round(partialDuration))+'s'):'';
+        control.label.textContent='正在执行 · '+group.replies.length+' 轮，'+count+' 个操作'+liveTime;
+      }else{
+        const time=duration==null?'总耗时未记录':'总耗时约 '+(duration<10?duration.toFixed(1):Math.round(duration))+' 秒';
+        control.label.textContent='共执行 '+group.replies.length+' 轮，'+count+' 个操作 · '+time;
+      }
       setCollapsed(control,control.collapsed);
     }
     for(const [key,control] of controls)if(!retained.has(key)){
-      control.members.forEach(row=>row.classList.remove('command-series-collapsed','command-series-anchor'));
+      control.members.forEach(clearMemberClasses);
       control.node.remove();control.close.remove();controls.delete(key);
     }
-    const members=new Set(Array.from(controls.values()).flatMap(control=>control.members));
+
+    // Inline command folding for mixed prose + command rounds (prose stays visible, only commands fold)
+    const retainedInline=new Set();
+    for(const mixed of mixedRows){
+      const row=mixed.row;
+      const isWaiting=waiting.has(mixed.owner)||waiting.has(runKey(row));
+      const isCurrent=!!(running&&row.dataset.runId===running.run_id);
+      const isDone=(ended.has(mixed.owner)||!!entry(row)?.loadedFromHistory)&&!isWaiting&&
+        !(isCurrent&&!completed.has((running.conversation_id||conversation()||'global_memory')+':'+running.run_id));
+      const hasRunningBlock=mixed.groups.some(g=>g.blocks.some(b=>b.dataset.state==='running'||b.dataset.state==='generating'));
+      const isLive=!isDone&&(isCurrent||!entry(row)?.loadedFromHistory||hasRunningBlock);
+      if(!isLive&&!isDone)continue;
+      const rowKey=mixed.owner+':inline:'+(row.dataset.recordId||row.dataset.runId||row.dataset.turnId||'0');
+      row.classList.add('has-inline-command-fold');
+      mixed.groups.forEach((grp,idx)=>{
+        const key=rowKey+':'+idx;
+        const trailing=idx===mixed.groups.length-1?mixed.trailing:[];
+        retainedInline.add(key);
+        let control=inlineControls.get(key);
+        if(!control){
+          const dom=createTriggerDom('inline-command-control');
+          const hasPref=Object.prototype.hasOwnProperty.call(preferences,key);
+          const initialCollapsed=isLive?(hasPref?preferences[key]===true:false):(hasPref?preferences[key]!==false:true);
+          control={...dom,key,row,blocks:[],trailing:[],collapsed:initialCollapsed,wasLive:isLive};
+          inlineControls.set(key,control);
+          dom.button.onclick=()=>{
+            const nextCollapsed=!control.collapsed;
+            const top=control.node.getBoundingClientRect().top,viewport=log.getBoundingClientRect();
+            save(control.key,nextCollapsed);setInlineCollapsed(control,nextCollapsed);
+            if(top>=viewport.top&&top<=viewport.bottom){
+              const snap={row:control.node,top};
+              restoreAnchor?.(snap);
+              restoreAfterLayout?.(snap);
+            }else{control.node.scrollIntoView({block:'nearest'});scrollAdjusted?.();}
+          };
+          dom.close.onclick=()=>{
+            const top=control.node.getBoundingClientRect().top,viewport=log.getBoundingClientRect();
+            save(control.key,true);setInlineCollapsed(control,true);
+            if(top>=viewport.top&&top<=viewport.bottom)restoreAnchor?.({row:control.node,top});
+            else{control.node.scrollIntoView({block:'nearest'});scrollAdjusted?.();}
+            control.button.focus({preventScroll:true});
+          };
+        }else if(control.wasLive&&!isLive){
+          control.wasLive=false;
+          if(!Object.prototype.hasOwnProperty.call(preferences,control.key))control.collapsed=true;
+        }else if(isLive){
+          control.wasLive=true;
+        }
+        for(const old of control.blocks)if(!grp.blocks.includes(old))clearInlineBlockClasses(old);
+        for(const old of control.trailing)if(!trailing.includes(old))old.classList.remove('command-series-collapsed');
+        control.row=row;control.blocks=grp.blocks;control.trailing=trailing;
+        if(!inlineMemberships.has(row))inlineMemberships.set(row,[]);
+        inlineMemberships.get(row).push(control);
+        for(const t of trailing){
+          if(!inlineMemberships.has(t))inlineMemberships.set(t,[]);
+          inlineMemberships.get(t).push(control);
+        }
+        const firstBlock=grp.blocks[0];
+        if(firstBlock.previousSibling!==control.node)grp.parent.insertBefore(control.node,firstBlock);
+        const blockTimes=grp.blocks.map(parseBlockDuration).filter(v=>typeof v==='number'&&Number.isFinite(v)&&v>=0);
+        const opDuration=blockTimes.length?blockTimes.reduce((a,b)=>a+b,0):null;
+        const count=grp.blocks.length;
+        control.node.classList.toggle('is-live',isLive);
+        if(isLive){
+          const liveTime=opDuration!=null&&opDuration>0?(' · '+(opDuration<10?opDuration.toFixed(1):Math.round(opDuration))+'s'):'';
+          control.label.textContent='正在执行 · '+count+' 个操作'+liveTime;
+        }else{
+          const timeText=opDuration!=null&&opDuration>=0.05?(' · '+(opDuration<10?opDuration.toFixed(1)+'s':'约 '+Math.round(opDuration)+' 秒')):'';
+          control.label.textContent='已执行 '+count+' 个操作'+timeText;
+        }
+        setInlineCollapsed(control,control.collapsed);
+      });
+    }
+    for(const [key,control] of inlineControls)if(!retainedInline.has(key)){
+      control.blocks.forEach(clearInlineBlockClasses);
+      control.trailing.forEach(r=>r.classList.remove('command-series-collapsed'));
+      control.row?.classList.remove('has-inline-command-fold');
+      control.node.remove();control.close.remove();inlineControls.delete(key);
+    }
+
+    const members=new Set([
+      ...Array.from(controls.values()).flatMap(control=>control.members),
+      ...Array.from(inlineControls.values()).map(control=>control.row).filter(Boolean),
+    ]);
     for(const row of measuredRows)if(!members.has(row)){resizeObserver.unobserve(row);measuredRows.delete(row);}
     for(const row of members)if(!measuredRows.has(row)){resizeObserver.observe(row);measuredRows.add(row);}
     position();
@@ -227,7 +432,23 @@ export function installCommandSeries(log, {conversation, currentRun, captureAnch
       if(queued)repaint();
       const control=memberships.get(row);
       if(control?.collapsed){save(control.key,false);setCollapsed(control,false);}
+      const inlines=inlineMemberships.get(row);
+      if(inlines)for(const ic of inlines)if(ic.collapsed){save(ic.key,false);setInlineCollapsed(ic,false);}
     },
-    members:row=>(memberships.get(row)?.members||[row]).filter(member=>member.parentNode===log),
-    focused:row=>memberships.get(row)?.close===document.activeElement};
+    members:row=>{
+      const m=memberships.get(row)?.members;
+      if(m)return m.filter(member=>member.parentNode===log);
+      const inlines=inlineMemberships.get(row);
+      if(inlines?.length){
+        const set=new Set([inlines[0].row,...inlines.flatMap(ic=>ic.trailing)]);
+        return Array.from(set).filter(member=>member.parentNode===log);
+      }
+      return [row].filter(member=>member.parentNode===log);
+    },
+    focused:row=>{
+      const c=memberships.get(row);
+      if(c&&(c.close===document.activeElement||c.button===document.activeElement))return true;
+      const inlines=inlineMemberships.get(row);
+      return !!(inlines&&inlines.some(ic=>ic.close===document.activeElement||ic.button===document.activeElement));
+    }};
 }
