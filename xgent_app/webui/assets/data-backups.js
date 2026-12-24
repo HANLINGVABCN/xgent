@@ -28,6 +28,7 @@ export async function dataBackupCards({page,card,state={},dirtyForm=()=>{},viewM
     wantRestore?wb('data/backups'):Promise.resolve(null),
   ]);
   const staticSpecs=(initialRules?.group_specs||initialCatalog?.group_specs||[]);
+  const staticPartSpecs=new Map((initialRules?.category_specs||initialCatalog?.category_specs||[]).map(item=>[item.id,item]));
   const staticLabels=initialRules?.category_labels||initialCatalog?.category_labels||{};
   let estimate={groups:staticSpecs,categories:[],formats:[],recommended_groups:initialRules?.recommended_groups||initialCatalog?.recommended_groups||[]};
   let estimateLoaded=false;
@@ -274,56 +275,241 @@ export async function dataBackupCards({page,card,state={},dirtyForm=()=>{},viewM
     function renderPreview(job){
       const preview=job.preview;if(!preview){previewBox.replaceChildren(message('此任务没有内容预览，请重新选择压缩包。'));return;}
       currentSource=currentSource||job.source_name;sourceText.textContent='当前压缩包：'+currentSource;
-      const availableById=new Map((preview.groups||[]).map(item=>[item.id,item]));
+      const availableGroupsById=new Map((preview.groups||[]).map(item=>[item.id,item]));
+      const availablePartById=new Map((preview.categories||[]).filter(item=>item.id!=='env'&&item.id!=='database').map(item=>[item.id,{...item,available:item.available!==false}]));
       const partNames=new Map(Object.entries(staticLabels));
-      for(const item of (estimate.categories||[]))partNames.set(item.id,item.label);
+      const estimatePartById=new Map((estimate.categories||[]).map(item=>[item.id,item]));
+      for(const [id,item] of estimatePartById)partNames.set(id,item.label);
+      for(const [id,item] of staticPartSpecs)partNames.set(id,item.label);
+      for(const [id,item] of availablePartById)partNames.set(id,item.label);
+      const getPartMeta=id=>availablePartById.get(id)||staticPartSpecs.get(id)||estimatePartById.get(id)||{id,label:partNames.get(id)||id,description:'',paths:[]};
+
       const specList=categories.length?categories:(catalog.group_specs||[]);
+      const assignedPartIds=new Set();
       const rows=specList.map(spec=>{
-        const included=availableById.get(spec.id);availableById.delete(spec.id);
-        return included?{...spec,...included,available:included.available!==false&&!!included.categories?.length,
-          all_categories:spec.categories}:{...spec,available:false,categories:[],all_categories:spec.categories,
-          files:[],file_count:0,size:0,item_count:undefined,replace_paths:[],entry_names:[]};
+        const included=availableGroupsById.get(spec.id);availableGroupsById.delete(spec.id);
+        const allCats=(spec.categories||[]).slice();
+        allCats.forEach(id=>assignedPartIds.add(id));
+        const availParts=allCats.map(id=>availablePartById.get(id)).filter(Boolean);
+        return {
+          ...spec,
+          ...(included||{}),
+          all_categories:allCats,
+          available_parts:availParts,
+          categories:availParts.map(p=>p.id),
+          available:availParts.length>0,
+          file_count:availParts.reduce((s,p)=>s+(p.file_count||0),0),
+          size:availParts.reduce((s,p)=>s+(p.size||0),0),
+        };
       });
-      rows.push(...[...availableById.values()].map(item=>({...item,available:item.available!==false&&!!item.categories?.length,all_categories:item.categories})));
-      const availableRows=rows.filter(item=>item.available),availableIds=new Set(availableRows.map(item=>item.id));
-      const selected=new Set((preview.recommended_groups||availableRows.filter(item=>item.selected).map(item=>item.id)).filter(id=>availableIds.has(id)));
-      const choiceInputs=new Map(),selectionSummary=el('strong',{class:'wb-import-selected-summary'}),warningText=el('p');
-      const warning=el('div',{class:'wb-backup-overwrite-warning',role:'note'},el('strong',{},'只覆盖勾选的组；组内被导入的旧内容会删除。其余内容保留。'),warningText,el('p',{},'每组仅恢复压缩包中已有的部分。切换前自动备份；失败会尝试回滚。'));
+      for(const extra of availableGroupsById.values()){
+        const allCats=(extra.categories||[]).filter(id=>id!=='env'&&id!=='database');
+        allCats.forEach(id=>assignedPartIds.add(id));
+        const availParts=allCats.map(id=>availablePartById.get(id)).filter(Boolean);
+        rows.push({
+          ...extra,
+          all_categories:allCats,
+          available_parts:availParts,
+          categories:availParts.map(p=>p.id),
+          available:availParts.length>0,
+          file_count:availParts.reduce((s,p)=>s+(p.file_count||0),0),
+          size:availParts.reduce((s,p)=>s+(p.size||0),0),
+        });
+      }
+      for(const [id,part] of availablePartById){
+        if(assignedPartIds.has(id))continue;
+        rows.push({
+          id,
+          label:part.label||id,
+          description:part.description||'',
+          sensitive:!!part.sensitive,
+          all_categories:[id],
+          available_parts:[part],
+          categories:[id],
+          available:true,
+          file_count:part.file_count||0,
+          size:part.size||0,
+        });
+      }
+
+      const availableRows=rows.filter(item=>item.available);
+      const allAvailableParts=availableRows.flatMap(item=>item.available_parts);
+      const availablePartIds=new Set(allAvailableParts.map(p=>p.id));
+      const initialRec=(Array.isArray(preview.recommended_categories)&&preview.recommended_categories.length)
+        ?preview.recommended_categories.filter(id=>availablePartIds.has(id))
+        :(preview.recommended_groups||[]).flatMap(gid=>{const g=availableRows.find(r=>r.id===gid);return g?g.categories:[];});
+      const defaultSelected=new Set(initialRec.length?initialRec:allAvailableParts.filter(p=>!p.advanced).map(p=>p.id));
+      const selectedParts=new Set(defaultSelected);
+
+      const groupInputs=new Map(),partInputs=new Map(),groupAvailNodes=new Map();
+      const selectionSummary=el('strong',{class:'wb-import-selected-summary'}),warningText=el('p');
+      const warning=el('div',{class:'wb-backup-overwrite-warning',role:'note'},
+        el('strong',{},'只覆盖勾选的小类；被导入分类中的旧内容会删除，未勾选的内容全部保留。'),
+        warningText,
+        el('p',{},'可按大类一键全选，也可单独勾选任意小类。切换前自动备份；失败会尝试回滚。'));
+
+      function partDetailBlock(part){
+        const hasCurrent=part.current_item_count!=null||part.current_file_count!=null||part.current_size!=null;
+        return el('details',{class:'wb-import-part-details'},
+          el('summary',{},'查看覆盖范围与文件'),
+          hasCurrent?el('p',{class:'wb-import-replacement'},
+            '当前 '+(part.current_item_count!=null?part.current_item_count+' 条记录':(part.current_file_count||0)+' 个文件')+' / '+bytes(part.current_size||0)+
+            ' → 导入 '+(part.file_count||0)+' 个文件 / '+bytes(part.size||0)+(part.item_count!=null?' ('+part.item_count+' 条记录)':'')):null,
+          (part.replace_paths?.length||part.paths?.length)?el('p',{class:'wb-file-path'},'覆盖范围：'+(part.replace_paths||part.paths||[]).join(' · ')):null,
+          part.entry_names?.length?el('p',{class:'wb-note'},'条目名称（不显示密钥值）：'+part.entry_names.join('、')):null,
+          fileDetails(part));
+      }
+
       const groups=el('div',{class:'wb-import-content-groups'});
       for(const item of rows){
-        const input=el('input',{type:'checkbox',checked:selected.has(item.id),disabled:!item.available,'data-import-category':item.id,'aria-label':'导入 '+item.label});choiceInputs.set(item.id,input);
-        input.onchange=()=>{if(item.available&&input.checked)selected.add(item.id);else selected.delete(item.id);syncImport();};
-        const members=el('div',{class:'wb-import-members'},(item.all_categories||[]).map(id=>{
-          const included=item.categories.includes(id);
-          return el('div',{class:'wb-import-member'+(included?'':' is-unavailable'),'data-import-part':id},
-            el('span',{},partNames.get(id)||id),el('span',{},included?'已包含':'未包含'));
-        }));
-        const details=el('details',{class:'wb-import-content-group'},el('summary',{},el('strong',{},item.label),
-          el('span',{class:'wb-import-availability'},item.available?item.file_count+' 个文件 · '+bytes(item.size)+(item.item_count!=null?' · '+item.item_count+' 条记录':''):'压缩包未包含')),
-          item.description?el('p',{class:'wb-note'},item.description):null,members,
-          item.available?el('p',{class:'wb-import-replacement'},'当前 '+(item.current_item_count!=null?item.current_item_count+' 条记录':item.current_file_count+' 个文件')+' / '+bytes(item.current_size)+' → 导入 '+item.file_count+' 个文件 / '+bytes(item.size)):null,
-          item.available?el('p',{class:'wb-file-path'},'覆盖范围：'+(item.replace_paths||item.paths||[]).join(' · ')):null,
-          item.entry_names?.length?el('p',{class:'wb-note'},'条目名称（不显示密钥值）：'+item.entry_names.join('、')):null,
-          item.available?fileDetails(item):el('p',{class:'wb-note'},'此压缩包没有本组内容，无法选择导入。'));
-        groups.append(el('div',{class:'wb-import-select-row'+(item.available?'':' is-unavailable'),'data-import-row':item.id,'aria-disabled':String(!item.available)},input,details));
+        const groupInput=el('input',{type:'checkbox',disabled:!item.available,'data-import-category':item.id,'aria-label':'导入 '+item.label});
+        groupInputs.set(item.id,groupInput);
+        groupInput.onchange=()=>{
+          if(!item.available)return;
+          const checkAll=groupInput.checked;
+          for(const p of item.available_parts){
+            if(checkAll)selectedParts.add(p.id);
+            else selectedParts.delete(p.id);
+          }
+          syncImport();
+        };
+
+        const availNode=el('span',{class:'wb-import-availability'},item.available?'':'压缩包未包含');
+        groupAvailNodes.set(item.id,availNode);
+        const groupHead=el('div',{class:'wb-import-group-head'},
+          el('div',{class:'wb-import-group-title'},
+            el('strong',{},item.label),
+            item.sensitive&&item.available?el('span',{class:'wb-backup-sensitive'},'含敏感信息'):null),
+          availNode);
+
+        const isSingleSamePart=item.all_categories.length===1&&(getPartMeta(item.all_categories[0]).label===item.label);
+        const cardChildren=[groupHead];
+        if(item.description)cardChildren.push(el('p',{class:'wb-note wb-import-group-desc'},item.description));
+
+        if(isSingleSamePart){
+          const pid=item.all_categories[0],part=availablePartById.get(pid);
+          if(part){
+            cardChildren.push(el('div',{class:'wb-import-single-part','data-import-part':pid},partDetailBlock(part)));
+          }else{
+            cardChildren.push(el('p',{class:'wb-note wb-import-group-desc','data-import-part':pid},'此压缩包未包含此项，无法选择导入。'));
+          }
+        }else{
+          const memberList=el('div',{class:'wb-import-members'});
+          for(const pid of item.all_categories){
+            const part=availablePartById.get(pid);
+            const included=!!part;
+            const meta=part||getPartMeta(pid);
+            const partInput=el('input',{type:'checkbox',checked:included&&selectedParts.has(pid),disabled:!included,'data-import-part-checkbox':pid,'aria-label':'导入 '+meta.label});
+            partInputs.set(pid,partInput);
+            partInput.onchange=()=>{
+              if(included&&partInput.checked)selectedParts.add(pid);
+              else selectedParts.delete(pid);
+              syncImport();
+            };
+            const metaSummary=included
+              ?((part.file_count||0)+' 个文件 · '+bytes(part.size||0)+(part.item_count!=null?' · '+part.item_count+' 条记录':''))
+              :'';
+            const memberHead=el('div',{class:'wb-import-member-head'},
+              el('label',{class:'wb-import-member-toggle'},
+                partInput,
+                el('span',{class:'wb-import-member-label'},meta.label),
+                meta.sensitive&&included?el('span',{class:'wb-backup-sensitive'},'敏感'):null),
+              el('div',{class:'wb-import-member-right'},
+                metaSummary?el('span',{class:'wb-import-member-meta'},metaSummary):null,
+                el('span',{class:'wb-import-member-state'},included?'已包含':'未包含')));
+            const memberRow=el('div',{class:'wb-import-member'+(included?'':' is-unavailable'),'data-import-part':pid,'aria-disabled':String(!included)},
+              memberHead,
+              meta.description&&included?el('p',{class:'wb-note wb-import-member-desc'},meta.description):null,
+              included?partDetailBlock(part):null);
+            memberList.append(memberRow);
+          }
+          if(item.available){
+            cardChildren.push(memberList);
+          }else{
+            cardChildren.push(el('details',{class:'wb-import-group-details'},
+              el('summary',{},'查看未包含的 '+item.all_categories.length+' 个小类'),
+              memberList));
+          }
+        }
+
+        const cardBox=el('div',{class:'wb-import-content-group'},...cardChildren);
+        groups.append(el('div',{class:'wb-import-select-row'+(item.available?'':' is-unavailable'),'data-import-row':item.id,'aria-disabled':String(!item.available)},groupInput,cardBox));
       }
+
       const activate=button('确认覆盖并导入',async()=>{
         if(activating||importId!==job.id)return;
-        if(!selected.size)return;
         const effective=effectiveSelection();
-        const labels=availableRows.filter(item=>selected.has(item.id)).map(item=>item.label).join('、');
-        if(!confirm('将停止服务，并覆盖 '+labels+'。这些类型中的旧内容会删除，不会合并。切换前会自动备份旧数据，随后重启服务。确认导入？'))return;
-        activating=true;activate.disabled=true;file.disabled=true;for(const input of choiceInputs.values())input.disabled=true;
+        if(!effective.length)return;
+        const labels=allAvailableParts.filter(p=>selectedParts.has(p.id)).map(p=>p.label).join('、');
+        if(!confirm('将停止服务，并覆盖 '+labels+'。这些分类中的旧内容会删除，不会合并。切换前会自动备份旧数据，随后重启服务。确认导入？'))return;
+        activating=true;activate.disabled=true;file.disabled=true;
+        for(const input of groupInputs.values())input.disabled=true;
+        for(const input of partInputs.values())input.disabled=true;
         try{await wb('data/activate',{data:{id:job.id,categories:effective,confirm_replace:true}});previewBox.replaceChildren();pollImport(job.id,selectionSerial);}
         catch(error){activating=false;file.disabled=false;importProgress.replaceChildren(message(error.message));syncImport();}
       },'danger');
-      function effectiveSelection(){return [...new Set(availableRows.filter(item=>selected.has(item.id)).flatMap(item=>item.categories))];}
-      function syncImport(){const effective=effectiveSelection(),included=availableRows.filter(item=>selected.has(item.id));for(const item of rows){const input=choiceInputs.get(item.id),row=groups.querySelector('[data-import-row="'+item.id+'"]');input.checked=item.available&&selected.has(item.id);input.disabled=activating||!item.available;row.classList.toggle('is-selected',input.checked);}selectionSummary.textContent='已选导入 '+included.length+' 组 / 可导入 '+availableRows.length+' 组 · '+bytes(included.reduce((sum,item)=>sum+(item.size||0),0));warningText.textContent=included.length?'将覆盖：'+included.map(item=>item.label).join('、'):'尚未选择导入部分；当前数据不会修改。';activate.disabled=activating||!effective.length;}
-      const chooseAll=()=>{if(activating)return;selected.clear();availableRows.forEach(item=>selected.add(item.id));syncImport();};
-      const chooseNone=()=>{if(activating)return;selected.clear();for(const input of choiceInputs.values())input.checked=false;syncImport();};
-      previewBox.replaceChildren(el('div',{class:'wb-import-summary'},el('strong',{},'可导入 '+availableRows.length+' / '+rows.length+' 组 · 压缩包 '+bytes(preview.size)),el('span',{class:'wb-tag'},(preview.archive_format||'ZIP').toUpperCase())),warning,
-        el('div',{class:'wb-backup-section-head'},el('h4',{},'选择需要导入的内容'),el('div',{class:'wb-actions'},button('全选可导入部分',chooseAll),button('全不选导入部分',chooseNone))),
-        el('p',{class:'wb-note'},'显示全部内容分组；压缩包未包含的组置灰且不能勾选，展开可逐项核对。'),groups,selectionSummary,activate);syncImport();
+
+      function effectiveSelection(){return allAvailableParts.filter(p=>selectedParts.has(p.id)).map(p=>p.id);}
+      function syncImport(){
+        const selectedList=allAvailableParts.filter(p=>selectedParts.has(p.id));
+        let touchedGroups=0;
+        for(const item of rows){
+          const gInput=groupInputs.get(item.id);
+          const row=groups.querySelector('[data-import-row="'+item.id+'"]');
+          const availNode=groupAvailNodes.get(item.id);
+          const total=item.available_parts.length;
+          const checkedCount=item.available_parts.filter(p=>selectedParts.has(p.id)).length;
+          if(checkedCount>0)touchedGroups++;
+          const allChecked=total>0&&checkedCount===total;
+          const partial=checkedCount>0&&checkedCount<total;
+          gInput.checked=allChecked;
+          gInput.indeterminate=partial;
+          gInput.disabled=activating||!item.available;
+          row.classList.toggle('is-selected',checkedCount>0);
+          row.classList.toggle('is-partial',partial);
+          if(item.available){
+            const sizeText=item.file_count+' 个文件 · '+bytes(item.size);
+            availNode.textContent=item.all_categories.length>1
+              ?('已选 '+checkedCount+'/'+total+' 项 · '+sizeText)
+              :sizeText;
+          }else{
+            availNode.textContent='压缩包未包含';
+          }
+          for(const pid of item.all_categories){
+            const pInput=partInputs.get(pid);
+            if(!pInput)continue;
+            const included=availablePartById.has(pid);
+            pInput.checked=included&&selectedParts.has(pid);
+            pInput.disabled=activating||!included;
+            const mRow=row.querySelector('[data-import-part="'+pid+'"]');
+            if(mRow)mRow.classList.toggle('is-selected',pInput.checked);
+          }
+        }
+        selectionSummary.textContent='已选导入 '+selectedList.length+' 项（'+touchedGroups+' 组） / 可导入 '+allAvailableParts.length+' 项 · '+bytes(selectedList.reduce((sum,p)=>sum+(p.size||0),0));
+        warningText.textContent=selectedList.length?'将覆盖：'+selectedList.map(p=>p.label).join('、'):'尚未选择导入部分；当前数据不会修改。';
+        activate.disabled=activating||!selectedList.length;
+      }
+
+      const chooseAll=()=>{if(activating)return;selectedParts.clear();allAvailableParts.forEach(p=>selectedParts.add(p.id));syncImport();};
+      const chooseNone=()=>{if(activating)return;selectedParts.clear();syncImport();};
+      const chooseDefault=()=>{if(activating)return;selectedParts.clear();defaultSelected.forEach(id=>selectedParts.add(id));syncImport();};
+
+      previewBox.replaceChildren(
+        el('div',{class:'wb-import-summary'},
+          el('strong',{},'可导入 '+allAvailableParts.length+' 项（'+availableRows.length+' / '+rows.length+' 组） · 压缩包 '+bytes(preview.size)),
+          el('span',{class:'wb-tag'},(preview.archive_format||'ZIP').toUpperCase())),
+        warning,
+        el('div',{class:'wb-backup-section-head'},
+          el('h4',{},'选择需要导入的内容'),
+          el('div',{class:'wb-actions'},
+            button('全选可导入部分',chooseAll),
+            button('全不选导入部分',chooseNone),
+            button('默认选择',chooseDefault))),
+        el('p',{class:'wb-note'},'大类可一键全选/取消，也可逐个勾选下方小类；压缩包未包含的项置灰且不可选。'),
+        groups,
+        selectionSummary,
+        activate);
+      syncImport();
     }
     pollImport=async(id,serial)=>{
       clearTimeout(importTimer);if(serial!==selectionSerial)return;

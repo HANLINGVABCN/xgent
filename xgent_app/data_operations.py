@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -21,7 +22,118 @@ from .backup_storage import default_backup_directory
 from .data_bundles import BundleError, DataBundles, protect, write_json
 from .data_lock import DataLease
 from .data_archives import ArchiveReader, archive_format as filename_format, normalize_format, read_archive_manifest
-from .data_contents import BACKUP_GROUPS, CATEGORY_MAP, RECOMMENDED_CATEGORIES, category_label_map, group_catalog_specs, manifest_categories, normalize_categories, selected_groups, validate_independent_selection
+from .data_contents import BACKUP_GROUPS, CATEGORY_MAP, RECOMMENDED_CATEGORIES, category_catalog_specs, category_label_map, group_catalog_specs, manifest_categories, normalize_categories, selected_groups, validate_independent_selection
+
+
+_PM2_INSTANCE_ENV_KEYS = frozenset(
+    {
+        "pm_id",
+        "unique_id",
+        "NODE_APP_INSTANCE",
+        "pm_exec_path",
+        "pm_pid_path",
+        "pm_out_log_path",
+        "pm_err_log_path",
+        "exec_mode",
+        "axm_actions",
+        "axm_monitor",
+        "axm_options",
+        "axm_dynamic",
+        "vizion_running",
+        "km_link",
+    }
+)
+
+_DETACHED_LAUNCHER = (
+    "import subprocess, sys; "
+    "subprocess.Popen("
+    "sys.argv[1:], "
+    "stdin=subprocess.DEVNULL, "
+    "stdout=subprocess.DEVNULL, "
+    "stderr=subprocess.DEVNULL, "
+    "close_fds=True, "
+    "start_new_session=True"
+    ")"
+)
+
+
+def clean_detached_env():
+    raw_env = getattr(os, "environ", None)
+    if raw_env is None or not hasattr(raw_env, "items"):
+        return None
+    env = {k: v for k, v in raw_env.items() if k not in _PM2_INSTANCE_ENV_KEYS}
+    pathsep = getattr(os, "pathsep", ":")
+    path_parts = [p for p in env.get("PATH", "").split(pathsep) if p]
+    for fallback in ("/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin", "/sbin", "/bin"):
+        if fallback not in path_parts:
+            path_parts.append(fallback)
+    env["PATH"] = pathsep.join(path_parts)
+    return env
+
+
+def spawn_detached_command(arguments, *, cwd, unit_prefix="xgent-detached"):
+    """Launch a command detached from the caller's PID tree (PM2 treekill) and systemd cgroup."""
+    env = clean_detached_env()
+    raw_env = getattr(os, "environ", None)
+    geteuid = getattr(os, "geteuid", None)
+    sub_run = getattr(subprocess, "run", None)
+    is_pm2 = raw_env is not None and any(k in raw_env for k in ("PM2_HOME", "pm_id", "PM2_USAGE"))
+    if (
+        getattr(os, "name", "") == "posix"
+        and not is_pm2
+        and raw_env is not None
+        and ("INVOCATION_ID" in raw_env or "JOURNAL_STREAM" in raw_env)
+        and callable(geteuid)
+        and geteuid() == 0
+        and callable(sub_run)
+        and shutil.which("systemd-run")
+    ):
+        unit = f"{unit_prefix}-{uuid.uuid4().hex[:8]}"
+        sd_cmd = [
+            "systemd-run",
+            "--quiet",
+            "--collect",
+            "--no-block",
+            f"--unit={unit}",
+            f"--working-directory={cwd}",
+        ]
+        if env and env.get("PATH"):
+            sd_cmd.append(f"--setenv=PATH={env['PATH']}")
+        sd_cmd.extend(["--", *arguments])
+        try:
+            result = sub_run(
+                sd_cmd,
+                cwd=str(cwd),
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=15,
+                check=False,
+            )
+            if result.returncode == 0:
+                return None
+        except OSError:
+            pass
+
+    launcher_cmd = [sys.executable, "-c", _DETACHED_LAUNCHER, *arguments]
+    options = {
+        "start_new_session": True,
+        "cwd": str(cwd),
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+        "stdin": subprocess.DEVNULL,
+        "close_fds": True,
+    }
+    if env is not None:
+        options["env"] = env
+    proc = subprocess.Popen(launcher_cmd, **options)
+    wait = getattr(proc, "wait", None)
+    if callable(wait):
+        code = wait(timeout=15)
+        if isinstance(code, int) and code != 0:
+            raise OSError(f"detached launcher exited with code {code}")
+    return proc
 
 
 @dataclass(frozen=True)
@@ -120,13 +232,13 @@ class DataOperations:
         task.add_done_callback(self.tasks.discard)
 
     @staticmethod
-    def request_categories(data):
+    def request_categories(data, *, for_restore=False):
         value = data.get("categories")
         if isinstance(value, str):
             value = value.split(",") if value else []
         if value is not None:
             try:
-                return normalize_categories(value)
+                return normalize_categories(value, for_restore=for_restore)
             except ValueError as exc:
                 raise BundleError(str(exc)) from exc
         return None
@@ -161,6 +273,7 @@ class DataOperations:
             "selected_groups": selected_groups(settings["categories"]),
             "recommended_groups": selected_groups(RECOMMENDED_CATEGORIES),
             "group_specs": group_catalog_specs(),
+            "category_specs": category_catalog_specs(),
             "category_labels": category_label_map(),
             "default_backup_directory": str(
                 default_backup_directory(self.paths.code).resolve()
@@ -270,6 +383,7 @@ class DataOperations:
             "directory": str(directory.resolve()),
             "items": items,
             "group_specs": group_catalog_specs(),
+            "category_specs": category_catalog_specs(),
             "category_labels": category_label_map(),
             "recommended_groups": selected_groups(RECOMMENDED_CATEGORIES),
         }
@@ -402,24 +516,20 @@ class DataOperations:
             raise BundleError(
                 "此启动方式无法安全自动重启；请停止服务后使用 xgent data import 完成恢复。"
             )
-        selected = self.request_categories(data)
+        selected = self.request_categories(data, for_restore=True)
         if selected is not None:
             self.bundles.select_import(saved["staging"], selected)
         with self.mutex:
             self.jobs.setdefault(saved["id"], saved)
         self.update(saved["id"], state="activating", phase="restarting",
                     preserve_environment=data.get('preserve_environment') is True)
-        options = {
-            "start_new_session": True,
-            "cwd": str(self.paths.code),
-            "stdout": subprocess.DEVNULL,
-            "stderr": subprocess.DEVNULL,
-            "stdin": subprocess.DEVNULL,
-        }
         try:
-            subprocess.Popen(
+            spawn_detached_command(
                 [sys.executable, "-m", "xgent_app.data_restore", str(self.job_path(saved["id"])),
-                 str(self.paths.code), str(self.paths.root)], **options)
+                 str(self.paths.code), str(self.paths.root)],
+                cwd=self.paths.code,
+                unit_prefix="xgent-restore",
+            )
         except OSError as exc:
             self.update(saved['id'], state='failed', phase='failed', error=str(exc))
             raise BundleError('恢复进程未能启动，原数据未被替换：' + str(exc)) from exc

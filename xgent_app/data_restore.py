@@ -12,6 +12,7 @@ from pathlib import Path
 
 from .data_bundles import DataBundles, write_json
 from .data_lock import DataLease
+from .data_operations import clean_detached_env
 from .data_paths import DataPaths
 
 
@@ -32,17 +33,28 @@ def main(job_file, code_dir, data_dir):
         write_json(job_file, saved)
 
     def service(action):
+        env = clean_detached_env()
+        run_kwargs = {
+            "cwd": code,
+            "stdin": subprocess.DEVNULL,
+            "stdout": subprocess.DEVNULL,
+            "stderr": subprocess.PIPE,
+            "text": True,
+            "timeout": 120,
+            "check": False,
+        }
+        if env is not None:
+            run_kwargs["env"] = env
         result = subprocess.run(
             ["bash", str(code / "install.sh"), action],
-            cwd=code,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=120,
-            check=False,
+            **run_kwargs,
         )
         if result.returncode:
-            raise RuntimeError("服务" + action + "失败，原数据仍保留")
+            detail = ""
+            raw_err = getattr(result, "stderr", None)
+            if isinstance(raw_err, str) and raw_err.strip():
+                detail = "：" + raw_err.strip().splitlines()[-1][:200]
+            raise RuntimeError("服务" + action + "失败，原数据仍保留" + detail)
 
     try:
         manifest = json.loads((Path(saved['staging']) / 'restore-manifest.json').read_text(encoding='utf-8'))
@@ -107,6 +119,11 @@ def main(job_file, code_dir, data_dir):
                     rollback_dir=str(rollback),
                 )
         else:
+            if saved.get("staging"):
+                try:
+                    bundles.discard_staging(saved["staging"])
+                except Exception:
+                    pass
             try:
                 service("start")
             except Exception as start_error:  # noqa: BLE001 - original directory remains intact

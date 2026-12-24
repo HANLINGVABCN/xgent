@@ -241,12 +241,11 @@ async def restart_current_process(chat_id: int, bot: Any = None):
 
     if restart_via_install:
         try:
-            subprocess.Popen(
+            from xgent_app.data_operations import spawn_detached_command
+            spawn_detached_command(
                 ['bash', install_sh, 'restart'],
                 cwd=PROJECT_ROOT,
-                start_new_session=True,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL
+                unit_prefix='xgent-restart',
             )
             await asyncio.sleep(1)
         except Exception as e:

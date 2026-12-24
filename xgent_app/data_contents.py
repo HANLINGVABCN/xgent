@@ -87,6 +87,23 @@ def group_catalog_specs():
     ]
 
 
+def category_catalog_specs():
+    """Static selectable category metadata (zero disk/DB I/O) for instant UI paint."""
+    return [
+        {
+            "id": item["id"],
+            "label": item["label"],
+            "description": item.get("description", ""),
+            "sensitive": bool(item.get("sensitive")),
+            "advanced": bool(item.get("advanced")),
+            "part": bool(item.get("part")),
+            "paths": list(item.get("paths", ())),
+        }
+        for item in CATEGORIES
+        if item["id"] not in ("env", "database")
+    ]
+
+
 def category_label_map():
     return {item["id"]: item["label"] for item in CATEGORIES}
 

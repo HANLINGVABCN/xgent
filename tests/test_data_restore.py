@@ -83,5 +83,31 @@ class DataRestoreTests(unittest.TestCase):
             self.assertIsNone(saved["result"]["rollback_dir"])
 
 
+    def test_spawn_detached_command_reparents_outside_caller_pid_tree(self):
+        import os
+        import sys
+        from xgent_app.data_operations import spawn_detached_command
+
+        if os.name != "posix":
+            return
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory) / "probe.json"
+            probe = (
+                "import json, os, sys; "
+                "open(sys.argv[1], 'w').write(json.dumps("
+                "{'pid': os.getpid(), 'ppid': os.getppid(), 'sid': os.getsid(0), 'pm_id': os.environ.get('pm_id')}))"
+            )
+            with patch.dict(os.environ, {"pm_id": "0", "PM2_HOME": "/tmp/fake-pm2"}, clear=False):
+                spawn_detached_command([sys.executable, "-c", probe, str(out)], cwd=directory)
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline and not (out.is_file() and out.stat().st_size > 0):
+                time.sleep(0.05)
+            self.assertTrue(out.is_file(), "detached child did not execute")
+            info = json.loads(out.read_text(encoding="utf-8"))
+            self.assertNotEqual(info["ppid"], os.getpid())
+            self.assertEqual(info["sid"], info["pid"])
+            self.assertIsNone(info["pm_id"])
+
+
 if __name__ == "__main__":
     unittest.main()

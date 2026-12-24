@@ -26,9 +26,12 @@ def test_sparse_archive_lists_all_groups_and_only_restores_available_parts(brows
             assert row.locator('input').is_disabled() and not row.locator('input').is_checked()
             assert row.get_attribute('aria-disabled')=='true'
             assert row.locator('.wb-import-availability').inner_text()=='压缩包未包含'
-    configuration=page.locator('[data-import-row=configuration]');configuration.locator('summary').click()
-    assert configuration.locator('[data-import-part=secrets]').inner_text().endswith('已包含')
-    assert configuration.locator('[data-import-part=ai_config]').inner_text().endswith('未包含')
+    configuration=page.locator('[data-import-row=configuration]')
+    assert configuration.locator('[data-import-part-checkbox=secrets]').is_enabled()
+    assert configuration.locator('[data-import-part-checkbox=secrets]').is_checked()
+    assert configuration.locator('[data-import-part-checkbox=ai_config]').is_disabled()
+    assert '已包含' in configuration.locator('[data-import-part=secrets]').inner_text()
+    assert '未包含' in configuration.locator('[data-import-part=ai_config]').inner_text()
     page.get_by_role('button',name='全不选导入部分',exact=True).click()
     assert page.locator('[data-import-category]:checked').count()==0
     assert page.get_by_role('button',name='确认覆盖并导入',exact=True).is_disabled()

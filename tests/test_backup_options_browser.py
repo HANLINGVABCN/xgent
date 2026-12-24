@@ -158,7 +158,7 @@ def test_click_and_upload_scan_without_import_until_confirmation(browser_context
     page.get_by_role("button", name="全不选导入部分", exact=True).click()
     assert page.get_by_role("button", name="确认覆盖并导入", exact=True).is_disabled()
     page.get_by_label("导入 连接与应用配置", exact=True).check()
-    assert "已选导入 1 组" in page.locator(".wb-import-selected-summary").inner_text()
+    assert "1 组" in page.locator(".wb-import-selected-summary").inner_text()
     assert not page.get_by_label("导入 对话与记忆", exact=True).is_checked()
     page.get_by_label("上传压缩包以扫描内容", exact=True).set_input_files(
         {"name": "uploaded.zip", "mimeType": "application/zip", "buffer": b"isolated mock archive"})
@@ -272,7 +272,7 @@ def test_import_all_checks_every_group_without_duplicate_restore(browser_context
     count = len(grouped_inventory([item for item in CATEGORIES if item['id'] in keys], keys, importing=True))
     assert page.locator('[data-import-category]:checked').count() == count
     assert page.locator('[data-import-category]:disabled').count() == len(BACKUP_GROUPS)-count
-    assert '已选导入 '+str(count)+' 组' in page.locator('.wb-import-selected-summary').inner_text()
+    assert str(count)+' 组' in page.locator('.wb-import-selected-summary').inner_text()
     assert page.get_by_label('导入 待发送队列与运行状态', exact=True).is_checked()
     page.get_by_role('button', name='确认覆盖并导入', exact=True).click()
     page.get_by_text('导入完成，所覆盖的旧内容已清理。', exact=True).wait_for()
@@ -330,9 +330,9 @@ def test_real_api_all_categories_export_scan_and_upload(browser_context, workspa
     assert page.get_by_label("导入 连接与应用配置", exact=True).is_checked()
     page.get_by_role("button", name="全不选导入部分", exact=True).click()
     page.get_by_label("导入 连接与应用配置", exact=True).check()
-    page.locator('[data-import-row="configuration"] summary').click()
+    page.locator('[data-import-part="secrets"] .wb-import-part-details summary').click()
     assert "fixture-not-a-real-key" not in page.locator(".wb-import-preview").inner_text()
-    assert "已选导入 1 组" in page.locator(".wb-import-selected-summary").inner_text()
+    assert "1 组" in page.locator(".wb-import-selected-summary").inner_text()
     page.locator(".wb-backup-import-card").scroll_into_view_if_needed()
     page.screenshot(path=str(tmp_path / "real-selective-import.png"))
     archive = browser_context.request.get(url + job["download_url"])
@@ -345,4 +345,30 @@ def test_real_api_all_categories_export_scan_and_upload(browser_context, workspa
     scan_id = page.evaluate("sessionStorage.getItem('xgent-data-import-job')")
     assert browser_context.request.post(url + "/api/workbench/data/import/cancel", data={"id": scan_id}).ok
     assert browser_context.request.post(url + "/api/workbench/data/backups/delete", data={"names": [name], "confirm": True}).ok
+    page.close()
+
+
+def test_import_allows_selecting_individual_subcategories_with_indeterminate_group(browser_context, workspace_url):
+    page = browser_context.new_page(); records = backup_api(page)
+    page.on("dialog", lambda dialog: dialog.accept())
+    open_backups(page, workspace_url["url"])
+    page.locator('[data-archive-name="manual-fixture.zip"] .wb-backup-entry-select').click()
+    page.get_by_role("button", name="确认覆盖并导入", exact=True).wait_for()
+    # Both secrets and ai_config are exposed directly inside configuration group with own checkboxes
+    secrets_cb = page.locator('[data-import-part-checkbox="secrets"]')
+    ai_cb = page.locator('[data-import-part-checkbox="ai_config"]')
+    group_cb = page.locator('[data-import-category="configuration"]')
+    assert secrets_cb.is_visible() and secrets_cb.is_checked()
+    assert ai_cb.is_visible() and ai_cb.is_checked()
+    assert group_cb.is_checked() and not group_cb.evaluate("el => el.indeterminate")
+    # Uncheck only secrets -> group becomes indeterminate (half-checked), ai_config stays checked
+    secrets_cb.uncheck()
+    assert not secrets_cb.is_checked() and ai_cb.is_checked()
+    assert not group_cb.is_checked() and group_cb.evaluate("el => el.indeterminate")
+    # Also uncheck memory via its own checkbox
+    page.locator('[data-import-part-checkbox="memory"]').uncheck()
+    page.get_by_role("button", name="确认覆盖并导入", exact=True).click()
+    page.get_by_text("导入完成，所覆盖的旧内容已清理。", exact=True).wait_for()
+    submitted = next(data["categories"] for resource, data in records if resource == "activate")
+    assert submitted == ["ai_config"]
     page.close()
