@@ -27,6 +27,30 @@ function langLabel(code) {
   return found ? found.label : code;
 }
 
+const CJK_RE_CLASS = '\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF\u3000-\u303F\uFF00-\uFFEF';
+const CJK_SPACE_BETWEEN_RE = new RegExp('([' + CJK_RE_CLASS + '])[ \t\u00A0\u3000]+(?=[' + CJK_RE_CLASS + '])', 'g');
+const CJK_ASCII_PUNCT_RE = new RegExp('([' + CJK_RE_CLASS + '])[ \t\u00A0\u3000]+([,.;:!?])', 'g');
+const CJK_AFTER_ASCII_PUNCT_RE = new RegExp('([' + CJK_RE_CLASS + '][,.;:!?])[ \t\u00A0\u3000]+(?=[' + CJK_RE_CLASS + '])', 'g');
+const CJK_END_RE = new RegExp('[' + CJK_RE_CLASS + ']$');
+const CJK_LEAD_SPACE_RE = new RegExp('^[ \t\u00A0\u3000]+(?=[' + CJK_RE_CLASS + '])');
+const CJK_TRAIL_SPACE_RE = new RegExp('([' + CJK_RE_CLASS + '])[ \t\u00A0\u3000]+$');
+
+export function normalizeVoiceTranscript(text, options) {
+  if (!text) return '';
+  let out = String(text);
+  out = out.replace(CJK_SPACE_BETWEEN_RE, '$1');
+  out = out.replace(CJK_ASCII_PUNCT_RE, '$1$2');
+  out = out.replace(CJK_AFTER_ASCII_PUNCT_RE, '$1');
+  const opts = options || {};
+  if (opts.stripLeadingBeforeCjk) {
+    out = out.replace(CJK_LEAD_SPACE_RE, '');
+  }
+  if (opts.stripTrailingAfterCjk) {
+    out = out.replace(CJK_TRAIL_SPACE_RE, '$1');
+  }
+  return out;
+}
+
 function friendlySpeechError(code) {
   switch (code) {
     case 'not-allowed':
@@ -142,10 +166,20 @@ export function createChatVoice(ctx) {
     pendingSelection = { start: start, end: end, value: val };
   }
 
-  function applyTranscriptToInput(nextCommitted, nextInterim) {
-    committed = nextCommitted;
-    interim = nextInterim;
-    const inserted = committed + interim;
+  function applyTranscriptToInput(nextCommitted, nextInterim, finalizing) {
+    const stripLead = !anchorPrefix || CJK_END_RE.test(anchorPrefix);
+    const isZh = String(currentLang || '').toLowerCase().startsWith('zh');
+    committed = normalizeVoiceTranscript(nextCommitted, {
+      stripLeadingBeforeCjk: stripLead,
+      stripTrailingAfterCjk: Boolean(finalizing && isZh && !nextInterim),
+    });
+    interim = normalizeVoiceTranscript(nextInterim, {
+      stripLeadingBeforeCjk: !committed ? stripLead : CJK_END_RE.test(committed),
+    });
+    const inserted = normalizeVoiceTranscript(committed + interim, {
+      stripLeadingBeforeCjk: stripLead,
+      stripTrailingAfterCjk: Boolean(finalizing && isZh),
+    });
     const nextValue = anchorPrefix + inserted + anchorSuffix;
     const caret = anchorPrefix.length + inserted.length;
     lastCaret = caret;
@@ -265,8 +299,8 @@ export function createChatVoice(ctx) {
       if (recognition !== rec) return;
       recognition = null;
       // 结束时将已有未定稿文本保留在输入框内，避免丢失最后半句话。
-      if (interim) {
-        applyTranscriptToInput(committed + interim, '');
+      if (interim || committed) {
+        applyTranscriptToInput(committed + interim, '', true);
       }
       recording = false;
       syncButtonUI();
@@ -295,8 +329,8 @@ export function createChatVoice(ctx) {
     restartForLang = false;
     const rec = recognition;
     // 立即冻结当前可见文本，防止点击发送时丢失未定稿尾字。
-    if (interim) {
-      applyTranscriptToInput(committed + interim, '');
+    if (interim || committed) {
+      applyTranscriptToInput(committed + interim, '', true);
     }
     recording = false;
     recognition = null;
@@ -324,7 +358,7 @@ export function createChatVoice(ctx) {
       restartForLang = true;
       manualStop = false;
       const rec = recognition;
-      if (interim) applyTranscriptToInput(committed + interim, '');
+      if (interim || committed) applyTranscriptToInput(committed + interim, '', true);
       try { rec.stop(); } catch (e) { restartForLang = false; }
     } else {
       toast('语音识别语言已切换为：' + next.label);

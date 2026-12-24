@@ -296,7 +296,7 @@ def test_katex_mermaid_and_voice_input_in_chromium(full_output_server):
         assert btn_voice.get_attribute("aria-pressed") == "true"
         assert page.locator("#voice-status").is_visible()
 
-        page.evaluate('window.__activeRec.emitResult([["帮我查一下", true], ["今天的日志", false]])')
+        page.evaluate('window.__activeRec.emitResult([["帮 我 查 一 下 ", true], ["今 天 的 日 志", false]])')
         assert inp.input_value() == "前缀：帮我查一下今天的日志"
         assert "今天的日志" in page.locator("#voice-status .voice-text").inner_text()
 
