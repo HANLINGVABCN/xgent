@@ -6,6 +6,7 @@ export function createChatQueue(ctx) {
   var getUiGeneration = ctx.getUiGeneration;
   var isLoggedOut = ctx.isLoggedOut;
   var isHistoryReady = ctx.isHistoryReady;
+  var isConversationBusy = ctx.isConversationBusy || function () { return false; };
   var getByMessageId = ctx.getByMessageId;
   var draftKey = ctx.draftKey;
   var scrollAnchor = ctx.scrollAnchor;
@@ -33,10 +34,26 @@ export function createChatQueue(ctx) {
   function queueRequestId(){return globalThis.crypto?.randomUUID?.()||('q'+Date.now().toString(36)+Math.random().toString(36).slice(2));}
   function queueReason(reason){return {waiting:'等待安全接入点',stopped:'已停止 · 手动继续',failed:'执行未完成 · 手动继续',restart:'来源进程已退出 · 手动继续',ask:'等待表单提交',ask_cancelled:'表单已取消 · 手动继续',generation:'上下文已改变 · 请取回重发',archived:'对话已归档'}[reason]||'排队中';}
 
+  function isTransientImmediateItem(item, cid) {
+    if (!item || item.status !== 'pending') return false;
+    var now = Date.now();
+    for (const pending of localMessages.values()) {
+      if (pending.entry?.durable || pending.cancelled) continue;
+      if (pending.cid && pending.cid !== cid) continue;
+      var sameItem = (pending.queueId && pending.queueId === item.id) ||
+        (pending.submission?.request_id && item.request_id && item.request_id === pending.submission.request_id);
+      if (!sameItem) continue;
+      if (pending.deferred === false && now < (pending.immediateUntil || 0)) return true;
+      if (pending.deferred === undefined && pending.expectedImmediate && pending.phase === 'sending') return true;
+    }
+    return false;
+  }
+
   function drawQueue(error){
     var panel=document.getElementById('message-queue');if(!panel)return;
     var selectedConversationId = getConversationId();
-    var items=queueState?.conversation_id===selectedConversationId?queueState.items:[];
+    var rawItems=queueState?.conversation_id===selectedConversationId?queueState.items:[];
+    var items=(rawItems||[]).filter(item=>!isTransientImmediateItem(item,selectedConversationId));
     var recovering=Array.from(queueActions.values()).filter(p=>['cancel','edit'].includes(p.action)&&p.item?.conversation_id===selectedConversationId&&!items?.some(i=>i.id===p.item.id));
     var anchor=scrollAnchor();
     panel.replaceChildren();panel.hidden=!items?.length&&!error&&!recovering.length;
@@ -81,7 +98,7 @@ export function createChatQueue(ctx) {
       var data=await response.json();if(!response.ok)throw new Error(data.error||'读取队列失败');
       if(version!==queueVersion||cid!==getConversationId()||data.conversation_id!==cid)return;
       queueEnabled=true;
-      if(!queueState||JSON.stringify(queueState)!==JSON.stringify(data)){queueState=data;drawQueue();}
+      if(force||!queueState||JSON.stringify(queueState)!==JSON.stringify(data)){queueState=data;drawQueue();}
       await reconcileQueueEdits(cid);
     }catch(e){if(e.name!=='AbortError'&&version===queueVersion)drawQueue(e.message);}
     finally{if(queueController===controller){queueController=null;if(queueRefreshPending)refreshQueue();}updateSendAvailability();}
@@ -146,7 +163,8 @@ export function createChatQueue(ctx) {
     if(retrySubmission)textSubmission=retrySubmission;
     if(!textSubmission||textSubmission.cid!==cid||textSubmission.token!==token||textSubmission.text!==text){textSubmission={cid,token,text,group_id:window.XGentConversations?.newGroup||'ungrouped',generation:getUiGeneration(),request_id:queueRequestId()};}
     var submission=textSubmission;textSubmitting=true;updateSendAvailability();
-    const pending=localMessage('send:'+submission.request_id,{cid,token,text,submission,draft});
+    var hasVisibleQueue=!!(queueState?.conversation_id===cid&&((queueState.items?.length||0)>0||queueState.paused));
+    const pending=localMessage('send:'+submission.request_id,{cid,token,text,submission,draft,expectedImmediate:!isConversationBusy()&&!hasVisibleQueue});
     setLocalMessageState(pending,'sending');
     const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),20000);
     pending.controller=controller;
@@ -166,9 +184,27 @@ export function createChatQueue(ctx) {
       const clearDraft=draft.trim()===text||!draft.trim();
       if(clearDraft&&cid===getConversationId()&&input.value===draft){input.value='';updateInputHeight();conversationDrafts[cid]='';try{sessionStorage.removeItem(draftKey(cid));}catch(e){}}
       else if(clearDraft&&cid!==getConversationId()&&conversationDrafts[cid]===draft){conversationDrafts[cid]='';try{sessionStorage.removeItem(draftKey(cid));}catch(e){}}
+      const deferred=result.deferred!==false;
+      pending.deferred=deferred;
       if(result.management)forgetLocalMessage(pending,true);
-      else if(!pending.entry?.durable)setLocalMessageState(pending,result.queued?'queued':'accepted');
-      textSubmission=null;await refreshQueue(true);triggerHaptic();
+      else if(!pending.entry?.durable){
+        if(result.queued&&!deferred){
+          pending.immediateUntil=Date.now()+600;
+          clearTimeout(pending.immediateTimer);
+          pending.immediateTimer=setTimeout(()=>{
+            if(pending.cancelled||pending.entry?.durable||!localMessages.has(pending.key))return;
+            pending.deferred=true;pending.immediateUntil=0;
+            setLocalMessageState(pending,'queued');
+            drawQueue();
+            refreshQueue(true);
+          },600);
+        }else{
+          setLocalMessageState(pending,result.queued?'queued':'accepted');
+        }
+      }
+      textSubmission=null;
+      if(!result.queued||deferred)await refreshQueue(true);
+      triggerHaptic();
     }catch(e){
       clearTimeout(slowTimer);
       if(pending.cancelled)return;

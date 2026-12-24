@@ -2528,7 +2528,7 @@ async def run_tui(screen: "PtScreen", hooks: TuiHooks) -> None:
 
     queue_window = ConditionalContainer(Window(FormattedTextControl(_queue_fragments),
         height=D(min=1, max=9), wrap_lines=False), filter=Condition(lambda: bool(
-            hooks.queue_snapshot().get('items') or hooks.queue_snapshot().get('paused'))))
+            hooks.queue_snapshot().get('items'))))
 
     # -- 顶栏 / 分隔 / 底栏 ---------------------------------------------------
     def _columns() -> int:
@@ -2574,6 +2574,10 @@ async def run_tui(screen: "PtScreen", hooks: TuiHooks) -> None:
 
     up_edge, down_edge = _edge_handler(-1), _edge_handler(1)
     panel_actions: Dict[str, Callable[[], None]] = {}
+    panel_state: Dict[str, Callable[[], bool]] = {
+        'any_active': lambda: False,
+        'busy': lambda: False,
+    }
 
     def _top_click(action_key: str):
         def _handle(ev):
@@ -2713,6 +2717,13 @@ async def run_tui(screen: "PtScreen", hooks: TuiHooks) -> None:
     has_menu = Condition(lambda: bool(
         input_buffer.complete_state and input_buffer.complete_state.completions
     ))
+    no_modal = Condition(lambda: not panel_state['any_active']())
+    not_modal_busy = Condition(lambda: not panel_state['busy']())
+    in_input_has_trailing = Condition(
+        lambda: bool(app_ref)
+        and app_ref[0].layout.has_focus(input_window)
+        and input_buffer.cursor_position < len(input_buffer.text)
+    )
 
     def _move_completion(delta: int, *, wrap: bool = True) -> None:
         cs = input_buffer.complete_state
@@ -2855,37 +2866,38 @@ async def run_tui(screen: "PtScreen", hooks: TuiHooks) -> None:
     def _conversations(event):
         screen.on_conversations()
 
-    @kb.add('c-k', filter=~viewing_archive)
+    # 弹窗打开时或主输入框光标后仍有字符时，保留 Emacs 的 Ctrl+K（删至行尾）与 Ctrl+F（右移）语义。
+    @kb.add('c-k', filter=~viewing_archive & no_modal & ~in_input_has_trailing)
     def _open_palette(event):
         fn = panel_actions.get('palette')
         if fn is not None:
             fn()
 
-    @kb.add('f7', filter=~viewing_archive)
+    @kb.add('f7', filter=~viewing_archive & not_modal_busy)
     def _open_models(event):
         fn = panel_actions.get('models')
         if fn is not None:
             fn()
 
-    @kb.add('f6', filter=~viewing_archive)
+    @kb.add('f6', filter=~viewing_archive & not_modal_busy)
     def _open_settings(event):
         fn = panel_actions.get('settings')
         if fn is not None:
             fn()
 
-    @kb.add('c-f', filter=~viewing_archive)
+    @kb.add('c-f', filter=~viewing_archive & no_modal & ~in_input_has_trailing)
     def _open_search(event):
         fn = panel_actions.get('search')
         if fn is not None:
             fn()
 
-    @kb.add('f8', filter=~viewing_archive)
+    @kb.add('f8', filter=~viewing_archive & not_modal_busy)
     def _open_usage(event):
         fn = panel_actions.get('usage')
         if fn is not None:
             fn()
 
-    @kb.add('f5', filter=~viewing_archive)
+    @kb.add('f5', filter=~viewing_archive & no_modal)
     def _older(event):
         if hooks.load_older is None:
             return
@@ -2988,7 +3000,7 @@ async def run_tui(screen: "PtScreen", hooks: TuiHooks) -> None:
         elif event.app.layout.has_focus(input_window):
             input_buffer.delete()
 
-    @kb.add("c-o", filter=~viewing_archive)
+    @kb.add("c-o", filter=~viewing_archive & no_modal)
     def _toggle_latest(event):
         targets = model.foldable_targets()
         if not targets:
@@ -3335,6 +3347,12 @@ async def run_tui(screen: "PtScreen", hooks: TuiHooks) -> None:
     palette_panel = CommandPalettePanel(host, _palette_actions, _run_slash_from_palette)
 
     screen.on_conversations = lambda: panel.close() if panel.active else panel.open()
+    panel_state.update({
+        'any_active': lambda: host.any_active,
+        'busy': lambda: bool(
+            panel.busy or (host._active is not None and getattr(host._active, 'busy', False))
+        ),
+    })
     panel_actions.update({
         'conversations': screen.on_conversations,
         'palette': lambda: host.open_panel(palette_panel),

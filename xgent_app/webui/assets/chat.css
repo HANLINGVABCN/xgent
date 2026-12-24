@@ -280,7 +280,7 @@ tg-spoiler.revealed { color:inherit; background:transparent; }
 .composer-card.resizing { user-select:none; }
 .composer-card:focus-within { border-color:color-mix(in srgb,var(--text) 20%,var(--line-2)); box-shadow:0 0 0 3px color-mix(in srgb,var(--text) 4.5%,transparent),0 12px 30px -14px rgba(15,23,42,.11); }
 .input-wrap { width:100%; min-width:0; padding:0 10px; }
-#input { display:block; width:100%; min-height:40px; max-height:min(180px,28dvh); margin:0; padding:2px 4px 4px; border:0; border-radius:8px; outline:0; box-shadow:none; background:transparent; color:var(--text); font:max(16px,var(--web-message-font-size,16px))/1.55 var(--font); resize:none; }
+#input { display:block; width:100%; min-height:40px; max-height:min(320px,36dvh); margin:0; padding:2px 4px 4px; border:0; border-radius:8px; outline:0; box-shadow:none; background:transparent; color:var(--text); font:max(16px,var(--web-message-font-size,16px))/1.55 var(--font); resize:none; overflow-y:hidden; }
 .composer-row { display:flex; align-items:center; gap:3px; min-width:0; padding:2px 8px 4px; border-top:0; background:transparent; }
 .composer-row>.icon-btn { flex-basis:26px; width:26px; height:26px; min-height:26px; padding:5px; border-radius:8px; color:var(--text-2); }
 .composer-row>.icon-btn .icon { width:14px; height:14px; }

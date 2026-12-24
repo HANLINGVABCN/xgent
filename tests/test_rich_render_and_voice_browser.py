@@ -313,6 +313,24 @@ def test_katex_mermaid_and_voice_input_in_chromium(full_output_server):
         assert page.locator("#voice-status").is_hidden()
         assert inp.input_value() == "前缀：帮我查一下今天的日志 please"
 
+        # Selecting text BEFORE clicking voice keeps focus + highlight and replaces selection on speech.
+        inp.fill("把这里替换掉再保留尾巴")
+        inp.evaluate("el => { el.focus(); el.setSelectionRange(1, 6); }")
+        btn_voice.click()
+        assert btn_voice.get_attribute("aria-pressed") == "true"
+        sel_state = page.evaluate(
+            "() => ({ active: document.activeElement?.id, start: document.getElementById('input').selectionStart, end: document.getElementById('input').selectionEnd })"
+        )
+        assert sel_state == {"active": "input", "start": 1, "end": 6}, sel_state
+        page.evaluate('window.__activeRec.emitResult([["新内容", true]])')
+        assert inp.input_value() == "把新内容再保留尾巴"
+        # Re-selecting text mid-recording replaces the newly selected range without duplicating earlier speech.
+        inp.evaluate("el => { el.focus(); el.setSelectionRange(5, 9); el.dispatchEvent(new Event('select')); }")
+        page.evaluate('window.__activeRec.emitResult([["新内容", true], ["改尾", true]])')
+        assert inp.input_value() == "把新内容再改尾"
+        page.keyboard.press("Escape")
+        assert btn_voice.get_attribute("aria-pressed") == "false"
+
         # Unsupported browser fallback shows clear Chinese toast without throwing.
         page.evaluate('delete window.SpeechRecognition; delete window.webkitSpeechRecognition;')
         btn_voice.click()

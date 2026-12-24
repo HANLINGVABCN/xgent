@@ -344,3 +344,63 @@ class MessageQueueTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(bool(result[0]), final['status'] == 'claimed')
         finally:
             await peer.close()
+
+    async def test_empty_ask_cancel_and_clearing_paused_queue_do_not_trap_next_message(self):
+        cid = self.scope.conversation_id
+        with bind_conversation(self.scope):
+            # 1. Cancelling an ask form when queue is empty must return control to ready.
+            await self.db.queue_wait_ask(self.scope, self.queue.instance)
+            await self.db.queue_resume(self.scope, self.queue.instance, ask=True, cancel_ask=True)
+            snap = await self.queue.snapshot(cid)
+            self.assertFalse(snap['paused'])
+            self.assertEqual('', snap['reason'])
+            fresh = await self.submit('normal send after cancel')
+            self.assertEqual('pending', fresh['status'])
+            self.assertFalse(fresh['deferred'])
+
+            # 2. Removing the last item from a paused queue clears the stale pause control.
+            await self.db.queue_pause_all('stopped')
+            snap = await self.queue.snapshot(cid)
+            self.assertTrue(snap['paused'])
+            item = snap['items'][0]
+            await self.db.queue_change(cid, self.scope.generation, item['id'], item['revision'], 'cancel', 'drop-last')
+            snap = await self.queue.snapshot(cid)
+            self.assertFalse(snap['paused'])
+            self.assertEqual([], snap['items'])
+            after_clear = await self.submit('send after clearing paused queue')
+            self.assertEqual('pending', after_clear['status'])
+            self.assertFalse(after_clear['deferred'])
+            await self.db.queue_change(cid, self.scope.generation, after_clear['id'], after_clear['revision'], 'cancel', 'cleanup-1')
+
+            # 3. Legacy/stale empty paused row in DB self-heals on new user send,
+            #    while state='ask' still blocks new messages.
+            conn = await self.db._get_conn()
+            await conn.execute(
+                "INSERT INTO message_queue_controls VALUES(?,?,'paused','ask_cancelled',NULL) "
+                "ON CONFLICT(conversation_id) DO UPDATE SET generation=excluded.generation,state='paused',reason='ask_cancelled',owner=NULL",
+                (cid, self.scope.generation),
+            )
+            await conn.commit()
+            healed = await self.submit('healed new message')
+            self.assertEqual('pending', healed['status'])
+            self.assertFalse(healed['deferred'])
+            await self.db.queue_change(cid, self.scope.generation, healed['id'], healed['revision'], 'cancel', 'cleanup-2')
+
+            await self.db.queue_wait_ask(self.scope, self.queue.instance)
+            during_ask = await self.submit('blocked by active form')
+            self.assertEqual('paused', during_ask['status'])
+            self.assertEqual('ask', during_ask['reason'])
+            self.assertTrue(during_ask['deferred'])
+
+    async def test_deferred_flag_distinguishes_idle_from_busy_or_paused(self):
+        with bind_conversation(self.scope):
+            first = await self.submit('idle first')
+            self.assertFalse(first['deferred'])
+            second = await self.submit('behind first')
+            self.assertTrue(second['deferred'])
+            await self.db.queue_change(self.scope.conversation_id, self.scope.generation, first['id'], first['revision'], 'cancel', 'c1')
+            await self.db.queue_change(self.scope.conversation_id, self.scope.generation, second['id'], second['revision'], 'cancel', 'c2')
+            async with self.manager.operation(self.scope, execution=True):
+                while_busy = await self.submit('while running')
+                self.assertTrue(while_busy['deferred'])
+                await self.db.queue_change(self.scope.conversation_id, self.scope.generation, while_busy['id'], while_busy['revision'], 'cancel', 'c3')

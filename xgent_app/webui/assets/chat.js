@@ -34,12 +34,36 @@ import {createChatActions} from './chat-actions.js';
   const composerResize=document.getElementById('composer-resize'),composerCard=input.closest('.composer-card');
   let editorHeight=null,editorDrag=null,lastEditorText=null;
   try{const stored=Number(localStorage.getItem('xgent-composer-height'));if(Number.isFinite(stored)&&stored>=28&&stored<=1000)editorHeight=stored;}catch{}
-  function editorLimits(){return {min:Math.ceil(parseFloat(getComputedStyle(input).fontSize)*1.5+4),max:Math.max(80,Math.min(440,(window.visualViewport?.height||innerHeight)*.45))};}
+  function editorLimits(){
+    const vh=window.visualViewport?.height||innerHeight;
+    return {
+      min:Math.ceil(parseFloat(getComputedStyle(input).fontSize)*1.5+4),
+      max:Math.max(80,Math.min(440,vh*.45)),
+      autoMax:Math.max(120,Math.min(320,Math.round(vh*.36)))
+    };
+  }
   function updateInputHeight(force=false){
     const limits=editorLimits();composerCard.classList.toggle('manual-height',editorHeight!==null);
-    if(editorHeight!==null){input.style.height=Math.max(limits.min,Math.min(limits.max,editorHeight))+'px';return;}
+    if(editorHeight!==null){
+      input.style.height=Math.max(limits.min,Math.min(limits.max,editorHeight))+'px';
+      input.style.overflowY='auto';
+      return;
+    }
     if(!force&&lastEditorText===input.value)return;lastEditorText=input.value;
-    input.style.height='auto';input.style.height=Math.min(input.scrollHeight,180)+'px';
+    input.style.height='auto';
+    const nextHeight=Math.min(input.scrollHeight,limits.autoMax);
+    input.style.height=nextHeight+'px';
+    input.style.overflowY=input.scrollHeight>limits.autoMax?'auto':'hidden';
+  }
+  if (typeof ResizeObserver === 'function' && input.parentElement) {
+    let lastWrapWidth = 0;
+    new ResizeObserver(entries => {
+      const width = Math.round(entries[0]?.contentRect?.width || 0);
+      if (width && width !== lastWrapWidth) {
+        lastWrapWidth = width;
+        updateInputHeight(true);
+      }
+    }).observe(input.parentElement);
   }
   function saveEditorHeight(){try{if(editorHeight===null)localStorage.removeItem('xgent-composer-height');else localStorage.setItem('xgent-composer-height',String(editorHeight));}catch{}}
   function resetEditorHeight(){editorHeight=null;saveEditorHeight();updateInputHeight(true);}
@@ -266,6 +290,7 @@ import {createChatActions} from './chat-actions.js';
     statusEl: voiceStatus,
     toast: toast,
     syncSendState: function () { syncSendState(); },
+    updateInputHeight: function () { updateInputHeight(true); },
     saveDraft: function (val) {
       try {
         if (val) sessionStorage.setItem(draftKey(), val);
@@ -318,6 +343,7 @@ import {createChatActions} from './chat-actions.js';
     getUiGeneration: function () { return uiGeneration; },
     isLoggedOut: function () { return loggedOut; },
     isHistoryReady: function () { return chatHistory.isReady(); },
+    isConversationBusy: function () { return !!conversationBusy; },
     getByMessageId: function () { return byMessageId; },
     draftKey: draftKey,
     scrollAnchor: scrollAnchor,
@@ -381,6 +407,7 @@ import {createChatActions} from './chat-actions.js';
     restoreQueuedDraft: restoreQueuedDraft,
     setServerDraft: setServerDraft,
     syncSendState: syncSendState,
+    updateInputHeight: updateInputHeight,
     actionNode: actionNode,
     actionButton: actionButton,
     actionMessage: actionMessage,
@@ -1070,9 +1097,12 @@ import {createChatActions} from './chat-actions.js';
   }
   function forgetLocalMessage(pending,remove=false){
     if(!pending)return;
+    clearTimeout(pending.immediateTimer);
+    pending.immediateTimer=null;
     if(!remove&&pending.entry?.durable&&pending.submission&&pending.cid===selectedConversationId&&input.value===pending.draft){
       input.value='';conversationDrafts[draftId(pending.cid)]='';
       try{sessionStorage.removeItem(draftKey(pending.cid));}catch{}
+      updateInputHeight(true);
       syncSendState();
     }
     localMessages.delete(pending.key);
@@ -1390,7 +1420,7 @@ import {createChatActions} from './chat-actions.js';
       if(frame.rejected_text) {
         conversationDrafts[rejectedCid]=frame.rejected_text;
         try{sessionStorage.setItem(draftKey(rejectedCid),frame.rejected_text);}catch(e){}
-        if(rejectedCid===selectedConversationId&&!input.value)input.value=frame.rejected_text;
+        if(rejectedCid===selectedConversationId&&!input.value){input.value=frame.rejected_text;updateInputHeight(true);}
       }
       chatUploads.onFrameRejected(rejectedCid,frame.text);
       toast(frame.text||'请求未提交',true);
@@ -1623,7 +1653,7 @@ import {createChatActions} from './chat-actions.js';
         toast(err.message,true);return;
       }
       makeBubble("sys", "⚠️ " + err.message);
-      if (!input.value) { input.value = text; if(!text.startsWith('/')){try { sessionStorage.setItem(draftKey(), text); } catch(e) {}} }
+      if (!input.value) { input.value = text; if(!text.startsWith('/')){try { sessionStorage.setItem(draftKey(), text); } catch(e) {}} updateInputHeight(true); }
       syncSendState(); setBusy(false);
     });
   }
@@ -1683,6 +1713,7 @@ import {createChatActions} from './chat-actions.js';
   Array.prototype.forEach.call(chips, function (chip) {
     chip.addEventListener("click", function () {
       input.value = chip.dataset.cmd + " ";
+      updateInputHeight(true);
       input.focus();
       syncSendState();
       triggerHaptic();
@@ -1746,6 +1777,7 @@ import {createChatActions} from './chat-actions.js';
     chatQueue.resetForConversation(true);
     input.value=conversationDrafts[draftId(next)]||'';
     try{input.value=input.value||sessionStorage.getItem(draftKey(next))||'';}catch(e){}
+    updateInputHeight(true);
     chatUploads.setPendingFiles((conversationFiles[draftId(next)]||[]).slice());renderPendingFiles();
     chatHistory.resetForConversationSwitch();
     uiGeneration=null;uiRevisions={};uiDeleted={};chatStream.clearPendingFrames();
@@ -1827,7 +1859,7 @@ import {createChatActions} from './chat-actions.js';
     render: function(text,mode,webDisplay){return renderBubbleBody('ai',text,mode,webDisplay);},
     enhance: enhanceBubbleContent
   };
-  try { input.value=sessionStorage.getItem(draftKey())||""; syncSendState(); } catch(e) {}
+  try { input.value=sessionStorage.getItem(draftKey())||""; updateInputHeight(true); syncSendState(); } catch(e) {}
   chatQueue.restoreNewChatSubmission();
   input.addEventListener("input",function(){try{sessionStorage.setItem(draftKey(),input.value);}catch(e){}});
   window.addEventListener('xgent-auth-expired',function(){
@@ -1837,7 +1869,7 @@ import {createChatActions} from './chat-actions.js';
     chatQueue.resetForLogout();
     observedRuns.clear();finishedRuns.clear();
     document.getElementById('media-preview-dialog')?.close();
-    cancelUploads('已退出登录');conversationFiles=Object.create(null);chatUploads.resetForLogout();input.value='';try { sessionStorage.removeItem(draftKey()); } catch(e) {}
+    cancelUploads('已退出登录');conversationFiles=Object.create(null);chatUploads.resetForLogout();input.value='';updateInputHeight(true);try { sessionStorage.removeItem(draftKey()); } catch(e) {}
     Array.from(new Set(Object.values(byMessageId))).forEach(removeEntry);
     log.replaceChildren();byMessageId={};uiRevisions={};uiDeleted={};uiGeneration=null;
     hideSuggest();setBusy(false);document.getElementById('terminal-iframe').src='about:blank';

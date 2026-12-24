@@ -187,11 +187,27 @@ export function createChatUploads(ctx) {
             if(body.id){pending.queueId=body.id;getByMessageId()['queue:'+body.id]=entry;}
             if(batch.new_conversation){batch.conversation_id=body.conversation_id;batch.generation=body.generation;window.XGentConversations?.materialize(body,batch.new_conversation,batch.group_id);}
             batch.next=batch.files.length;batch.awaitingTurn=false;
-            progress.textContent='已保存到待发队列';setServerDraft(batch.conversation_id,null);
+            const deferred=body.deferred!==false;
+            pending.deferred=deferred;
+            progress.textContent=deferred?'已保存到待发队列':'已接收，正在处理';setServerDraft(batch.conversation_id,null);
             progress.remove();entry.uploadProgress=null;
-            if(!entry.durable)setLocalMessageState(pending,'queued');
+            if(!entry.durable){
+              if(!deferred){
+                pending.immediateUntil=Date.now()+600;
+                clearTimeout(pending.immediateTimer);
+                pending.immediateTimer=setTimeout(()=>{
+                  if(pending.cancelled||pending.entry?.durable||pending.entry?.localMessage!==pending)return;
+                  pending.deferred=true;pending.immediateUntil=0;
+                  setLocalMessageState(pending,'queued');
+                  refreshQueue(true);
+                },600);
+              }else{
+                setLocalMessageState(pending,'queued');
+              }
+            }
             batch.files.forEach(file=>fileBatchKeys.delete(file));
-            await refreshQueue(true);return;
+            if(deferred)await refreshQueue(true);
+            return;
           }
           batch.awaitingTurn=true;
           progress.textContent='已接收，正在处理';

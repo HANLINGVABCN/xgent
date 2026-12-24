@@ -51,6 +51,7 @@ export function createChatVoice(ctx) {
   const statusEl = ctx.statusEl;
   const toast = ctx.toast || function () {};
   const syncSendState = ctx.syncSendState || function () {};
+  const updateInputHeight = ctx.updateInputHeight || function () {};
   const saveDraft = ctx.saveDraft || function () {};
   const triggerHaptic = ctx.triggerHaptic || function () {};
 
@@ -61,11 +62,15 @@ export function createChatVoice(ctx) {
   let internalWrite = false;
   let currentLang = readSavedLang();
 
-  // 光标锚点：将语音转写原样插入当前光标处，不改动光标前后用户已有内容。
+  // 光标锚点：将语音转写原样插入当前光标处，若有选中文本则直接覆盖选区。
   let anchorPrefix = '';
   let anchorSuffix = '';
   let committed = '';
   let interim = '';
+  let pendingSelection = null;
+  let resultOffset = 0;
+  let lastFinalIndex = 0;
+  let lastCaret = null;
 
   function syncButtonUI() {
     if (!btnVoice) return;
@@ -104,12 +109,21 @@ export function createChatVoice(ctx) {
       langBtn.type = 'button';
       langBtn.className = 'voice-mini-btn voice-lang-btn';
       langBtn.title = '切换语音识别语言（中文 / 英文）';
+      langBtn.addEventListener('mousedown', function (e) {
+        if (e.button === 0) {
+          rememberSelection();
+          e.preventDefault();
+        }
+      });
       langBtn.addEventListener('click', toggleLang);
 
       stopBtn = document.createElement('button');
       stopBtn.type = 'button';
       stopBtn.className = 'voice-mini-btn voice-stop-btn';
       stopBtn.textContent = '停止';
+      stopBtn.addEventListener('mousedown', function (e) {
+        if (e.button === 0) e.preventDefault();
+      });
       stopBtn.addEventListener('click', () => stop(true));
 
       controls.append(langBtn, stopBtn);
@@ -120,16 +134,26 @@ export function createChatVoice(ctx) {
     langBtn.textContent = langLabel(currentLang);
   }
 
+  function rememberSelection() {
+    if (!input) return;
+    const val = input.value || '';
+    const start = typeof input.selectionStart === 'number' ? input.selectionStart : val.length;
+    const end = typeof input.selectionEnd === 'number' ? input.selectionEnd : start;
+    pendingSelection = { start: start, end: end, value: val };
+  }
+
   function applyTranscriptToInput(nextCommitted, nextInterim) {
     committed = nextCommitted;
     interim = nextInterim;
     const inserted = committed + interim;
     const nextValue = anchorPrefix + inserted + anchorSuffix;
     const caret = anchorPrefix.length + inserted.length;
+    lastCaret = caret;
     internalWrite = true;
     try {
       input.value = nextValue;
       try { input.setSelectionRange(caret, caret); } catch (e) {}
+      updateInputHeight();
       syncSendState();
       saveDraft(nextValue);
     } finally {
@@ -138,14 +162,26 @@ export function createChatVoice(ctx) {
     renderStatusBar();
   }
 
-  function captureAnchor() {
+  function captureAnchor(usePending) {
     const val = input.value || '';
-    const start = typeof input.selectionStart === 'number' ? input.selectionStart : val.length;
-    const end = typeof input.selectionEnd === 'number' ? input.selectionEnd : start;
+    let start = typeof input.selectionStart === 'number' ? input.selectionStart : val.length;
+    let end = typeof input.selectionEnd === 'number' ? input.selectionEnd : start;
+    if (usePending && pendingSelection && pendingSelection.value === val) {
+      start = Math.max(0, Math.min(val.length, pendingSelection.start));
+      end = Math.max(start, Math.min(val.length, pendingSelection.end));
+    }
     anchorPrefix = val.slice(0, start);
     anchorSuffix = val.slice(end);
     committed = '';
     interim = '';
+    lastCaret = start === end ? start : null;
+    return { start: start, end: end };
+  }
+
+  function reanchorDuringRecording() {
+    if (!recording || internalWrite) return;
+    resultOffset = lastFinalIndex;
+    captureAnchor(false);
   }
 
   function start() {
@@ -160,9 +196,23 @@ export function createChatVoice(ctx) {
       return;
     }
 
-    captureAnchor();
+    const range = captureAnchor(true);
+    pendingSelection = null;
+    resultOffset = 0;
+    lastFinalIndex = 0;
     manualStop = false;
     restartForLang = false;
+
+    if (input) {
+      internalWrite = true;
+      try {
+        input.focus({ preventScroll: true });
+        input.setSelectionRange(range.start, range.end);
+      } catch (e) {
+      } finally {
+        internalWrite = false;
+      }
+    }
 
     const rec = new Ctor();
     rec.continuous = true;
@@ -182,13 +232,18 @@ export function createChatVoice(ctx) {
       if (recognition !== rec) return;
       let finalChunk = '';
       let interimChunk = '';
-      for (let i = 0; i < event.results.length; i++) {
+      for (let i = resultOffset; i < event.results.length; i++) {
         const res = event.results[i];
         const transcript = res && res[0] && typeof res[0].transcript === 'string' ? res[0].transcript : '';
         if (!transcript) continue;
-        if (res.isFinal) finalChunk += transcript;
-        else interimChunk += transcript;
+        if (res.isFinal) {
+          finalChunk += transcript;
+          lastFinalIndex = i + 1;
+        } else {
+          interimChunk += transcript;
+        }
       }
+      if (!finalChunk && !interimChunk) return;
       applyTranscriptToInput(finalChunk, interimChunk);
     };
 
@@ -265,6 +320,7 @@ export function createChatVoice(ctx) {
     saveLang(currentLang);
     syncButtonUI();
     if (recording && recognition) {
+      rememberSelection();
       restartForLang = true;
       manualStop = false;
       const rec = recognition;
@@ -278,16 +334,35 @@ export function createChatVoice(ctx) {
   function installListeners() {
     if (!btnVoice) return;
     syncButtonUI();
+    // 阻止点击麦克风抢走输入框焦点，保留用户当前选中文本与高亮，方便语音直接覆盖。
+    btnVoice.addEventListener('mousedown', function (e) {
+      if (e.button === 0) {
+        rememberSelection();
+        e.preventDefault();
+      }
+    });
+    btnVoice.addEventListener('pointerdown', rememberSelection);
+    btnVoice.addEventListener('touchstart', rememberSelection, { passive: true });
     btnVoice.addEventListener('click', toggle);
     // 右键麦克风也可快速切换中/英文识别，不占额外工具栏宽度。
     btnVoice.addEventListener('contextmenu', function (e) {
       e.preventDefault();
       toggleLang();
     });
-    // 如果用户在听写过程中手动敲键盘改动了输入框，同步刷新锚点防止覆写手动修改。
-    input.addEventListener('input', function () {
+    // 听写过程中若用户手动改字或重新框选文本，同步刷新锚点防止覆写或错位。
+    input.addEventListener('input', reanchorDuringRecording);
+    input.addEventListener('select', reanchorDuringRecording);
+    input.addEventListener('mouseup', function () {
       if (!recording || internalWrite) return;
-      captureAnchor();
+      if (input.selectionStart !== input.selectionEnd || (lastCaret !== null && input.selectionStart !== lastCaret)) {
+        reanchorDuringRecording();
+      }
+    });
+    input.addEventListener('keyup', function () {
+      if (!recording || internalWrite) return;
+      if (input.selectionStart !== input.selectionEnd || (lastCaret !== null && input.selectionStart !== lastCaret)) {
+        reanchorDuringRecording();
+      }
     });
     window.addEventListener('xgent-conversation-changed', function () {
       if (recording || recognition) stop(false);

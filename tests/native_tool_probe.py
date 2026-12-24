@@ -183,11 +183,15 @@ async def form_sequence(bot, root, fmt, cancel=False):
         pending = next(iter(bot.PENDING_ASKS._store.values()))
         pending.ensure_entry('0')['custom'] = 'MY_ANSWER'
         # Switching global mode during the form must not change its continuation.
-        await bot.UserDataManager.save_config('agent_call_mode', 'fence')
         if cancel:
             await bot.cancel_ask(pending.ask_id)
             assert h.executed == ['before']
+            # Cancelling a form records context without auto-triggering an AI reply.
+            assert len(h.requests) == 1
+            await h.turn('follow up after cancel')
+            assert h.executed == ['before']
         else:
+            await bot.UserDataManager.save_config('agent_call_mode', 'fence')
             await bot.resume_from_ask(pending.ask_id)
             assert h.executed == ['before', 'after']
         assert len(h.requests) == 2
@@ -197,10 +201,11 @@ async def form_sequence(bot, root, fmt, cancel=False):
         rows = await h.db.get_display_history(100)
         assert not any(r['msg_type'] == 'runtime_error' for r in rows), rows
         assert any(r['content'] == 'AFTER_FORM' for r in rows)
-        from xgent_app.presentation import metadata_dict
-        reply_groups = {metadata_dict(row.get('metadata')).get('reply_group_id')
-                        for row in rows if row['msg_type'] == 'ai_reply'}
-        assert len(reply_groups) == 1 and None not in reply_groups, reply_groups
+        if not cancel:
+            from xgent_app.presentation import metadata_dict
+            reply_groups = {metadata_dict(row.get('metadata')).get('reply_group_id')
+                            for row in rows if row['msg_type'] == 'ai_reply'}
+            assert len(reply_groups) == 1 and None not in reply_groups, reply_groups
         return {'ordered': True, 'pinned': True, 'cancel': cancel}
 
 

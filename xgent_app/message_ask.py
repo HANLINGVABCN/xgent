@@ -109,7 +109,7 @@ async def resume_from_ask_impl(ns: Dict[str, Any], ask_id: str) -> str:
 
 
 async def cancel_ask_impl(ns: Dict[str, Any], ask_id: str) -> str:
-    """用户取消 ask 表单：丢弃挂起表单，把“用户取消”回灌给模型让它自行收尾。"""
+    """用户取消 ask 表单：丢弃挂起表单并记录取消上下文，不自动触发 AI 回复。"""
     current_scope = ns['current_scope']
     pending = PENDING_ASKS.get(ask_id)
     if pending is not None and pending.conversation_id != current_scope().conversation_id:
@@ -121,6 +121,14 @@ async def cancel_ask_impl(ns: Dict[str, Any], ask_id: str) -> str:
     if pending is None:
         return "这个表单已经处理过或已失效。"
 
+    user_data_manager = ns.get('UserDataManager')
+    bot_state = ns.get('BotState')
+    if user_data_manager is not None and bot_state is not None:
+        target = user_data_manager.get('ask_input_target') or {}
+        if target.get('ask_id') == ask_id:
+            user_data_manager.set('state', bot_state.IDLE)
+            user_data_manager.set('ask_input_target', None)
+
     db = await ns['BotMemoryDB'].get_instance()
     if pending.generation != await db.get_attachment_generation():
         return "上下文已清空，这个表单已失效。"
@@ -130,11 +138,11 @@ async def cancel_ask_impl(ns: Dict[str, Any], ask_id: str) -> str:
 
     from xgent_app.conversations import restore_reply_route
     restore_reply_route(pending.conversation_context)
-    notice = "[用户已取消表单] 用户没有作答，请不要再等待表单结果，自行决定如何收尾或改用其它方式。"
+    notice = "[用户已取消表单] 用户没有作答，本次提问已取消。"
     queue = ns['get_text_queue']()
     await queue.start()
     await db.queue_resume(current_scope(), queue.instance, ask=True, cancel_ask=True)
-    answer_message = await ns['persist_ask_answer'](
+    await ns['persist_ask_answer'](
         notice, pending.chat_id, pending.generation, pending.native_session, cancelled=True,
     )
     if pending.native_session is not None and pending.native_session.mode == 'toolcall':
@@ -164,24 +172,10 @@ async def cancel_ask_impl(ns: Dict[str, Any], ask_id: str) -> str:
                 },
             )
         pending.native_session.remaining = []
-    bot = ns['build_trigger_delivery_bot'](int(pending.chat_id))
-    update = ns['_SelfTriggerUpdate'](bot, int(pending.chat_id))
-    context = ns['_SelfTriggerContext'](bot)
-    resume_state = {
-        'turn_history_snapshot': pending.turn_history_snapshot,
-        'answer_message': answer_message,
-        'native_session': pending.native_session,
-        'reply_group_id': pending.reply_group_id,
-    }
-    await ns['process_conversation'](
-        update,
-        context,
-        notice,
-        force_agent_mode=True,
-        reset_agent_iterations=False,
-        agent_origin=pending.origin or AgentTurnOrigin.ask(),
-        resume_state=resume_state,
-    )
+    try:
+        await queue.poll()
+    except Exception:
+        pass
     return "已取消。"
 
 

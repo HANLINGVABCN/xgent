@@ -65,3 +65,41 @@ def test_input_height_survives_typing_clearing_reload_and_small_viewport(full_ou
         thinking=page.locator('#composer-thinking .composer-choice-label').bounding_box()
         assert abs(tool['y']+tool['height']/2-thinking['y']-thinking['height']/2)<1.5
         browser.close()
+
+
+def test_input_auto_grows_with_content_caps_at_comfortable_max_and_shrinks_back(full_output_server):
+    server = full_output_server[0]
+    playwright = pytest.importorskip('playwright.sync_api')
+    with playwright.sync_playwright() as p:
+        browser, context, base = browser_session(server, p)
+        page = context.new_page()
+        page.set_viewport_size({'width': 1280, 'height': 900})
+        page.goto(base + '/#/chat?conversation=global_memory')
+        page.wait_for_function('!document.getElementById("btn-send").disabled')
+        inp = page.locator('#input')
+        single_h = inp.bounding_box()['height']
+        assert 36 <= single_h <= 48
+
+        # Multi-line text grows automatically above single-line height without showing a scrollbar.
+        inp.fill('\n'.join(f'第 {i} 行内容' for i in range(1, 7)))
+        mid_h = inp.bounding_box()['height']
+        assert mid_h > single_h + 40
+        assert inp.evaluate('el => getComputedStyle(el).overflowY') == 'hidden'
+
+        # Very long text caps at the comfortable max (~320px on 900px viewport) and enables scroll.
+        inp.fill('\n'.join(f'超长多行内容 {i}' for i in range(1, 35)))
+        max_h = inp.bounding_box()['height']
+        assert mid_h < max_h <= 322
+        assert inp.evaluate('el => getComputedStyle(el).overflowY') == 'auto'
+
+        # Reload preserves draft AND immediately restores expanded height.
+        page.reload()
+        page.wait_for_function('!document.getElementById("btn-send").disabled')
+        assert abs(inp.bounding_box()['height'] - max_h) <= 2
+
+        # Clearing text shrinks smoothly back to single-line height.
+        inp.fill('')
+        shrunk_h = inp.bounding_box()['height']
+        assert abs(shrunk_h - single_h) <= 2
+        assert inp.evaluate('el => getComputedStyle(el).overflowY') == 'hidden'
+        browser.close()

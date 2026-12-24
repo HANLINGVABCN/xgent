@@ -103,8 +103,8 @@ async def actual_tui(cli, scenario='routing'):
                         await keys('\x1bOS', .4)  # F4
                         assert app.current_buffer is not buf
                         await keys('\x1b', .7)
-                        assert app.current_buffer is buf
-                        await keys('\x01\x0b/new 执行中新建\r', .5)
+                        assert app.current_buffer is buf and buf.text == ''
+                        await keys('/new 执行中新建\r', .5)
                         assert work.selected not in {a,b}
                         assert buf.text == '' and len(calls) == 2
                         assert (await db.get_conversation_state())['current_chat_id'] == b

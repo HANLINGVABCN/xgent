@@ -321,15 +321,36 @@ async def ask_queue(bot, root):
                 else:
                     await bot.resume_from_ask(pending.ask_id)
                 await settled(bot)
-            assert len(h.requests) == 2
-            text = '\n'.join(unpack_request(h.requests[-1])[0])
             if cancel:
-                assert 'message while form generating' not in text
-                assert (await bot.get_text_queue().snapshot(current_scope().conversation_id))['reason'] == 'ask_cancelled'
+                # Cancelling a form must not auto-trigger an AI turn, and keeps waiting items paused.
+                assert len(h.requests) == 1
+                after = await bot.get_text_queue().snapshot(current_scope().conversation_id)
+                assert after['paused'] and after['reason'] == 'ask_cancelled'
             else:
+                assert len(h.requests) == 2
+                text = '\n'.join(unpack_request(h.requests[-1])[0])
                 assert text.count('message while form generating') == 1
                 assert text.index('actual form answer') < text.index('message while form generating')
             results[str(cancel)] = True
+    # Empty queue: cancelling a form must not leave the conversation paused for subsequent messages.
+    async with Harness(bot, Path(root) / 'empty_cancel') as h:
+        bot.UserDataManager.set('agent_mode', True)
+        h.replies = ['```ask-x\n<<BEGIN_QUEUEASK5678\nQ1|text|补充说明\n<<END_QUEUEASK5678\n```', 'after fresh msg']
+        with patch.object(bot, 'get_web_outbox', return_value=h.outbox):
+            await h.turn('ask empty queue')
+            await settled(bot)
+            pending = list(bot.PENDING_ASKS._store.values())[-1]
+            await bot.cancel_ask(pending.ask_id)
+            await settled(bot)
+            assert len(h.requests) == 1
+            after_cancel = await bot.get_text_queue().snapshot(current_scope().conversation_id)
+            assert not after_cancel['paused'] and not after_cancel['items']
+            sent = await bot._web_accept_text('next user message', conversation_id=current_scope().conversation_id, request_id='after-empty-cancel')
+            assert sent['deferred'] is False
+            await settled(bot)
+        assert len(h.requests) == 2
+        assert 'next user message' in '\n'.join(unpack_request(h.requests[-1])[0])
+        results['empty_cancel'] = True
     return results
 
 

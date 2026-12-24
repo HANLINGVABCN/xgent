@@ -13,7 +13,10 @@ from .queue_store import REASONS,item_metadata
 
 def public_item(item):
     result={key: item[key] for key in ('id', 'seq', 'conversation_id', 'generation', 'text', 'origin',
-            'status', 'reason', 'revision', 'created_at', 'record_id', 'conversation_revision') if key in item}
+            'status', 'reason', 'revision', 'created_at', 'record_id', 'conversation_revision', 'deferred') if key in item}
+    request_key = str(item.get('request_key') or '')
+    if item.get('origin') == 'web' and request_key.startswith('web:'):
+        result['request_id'] = request_key[4:]
     metadata=item_metadata(item)
     refs=[*metadata.get('attachments',[]),*metadata.get('server_uploads',[])]
     if refs:

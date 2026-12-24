@@ -356,6 +356,88 @@ class TuiPanelsBehaviorTests(unittest.IsolatedAsyncioTestCase):
                 pipe.send_text('\x04')
                 await asyncio.wait_for(task, timeout=5)
 
+    async def test_ctrl_k_and_ctrl_f_preserve_emacs_editing_in_modals_and_mid_line(self):
+        screen = cli_tui.PtScreen(Palette(False))
+        captured_app = []
+
+        async def _dispatch(_text):
+            return False
+
+        async def _manage(_action, _cid=None, _name=None):
+            return {'ok': True}
+
+        async def _search(_params):
+            return {'items': []}
+
+        hooks = cli_tui.TuiHooks(
+            dispatch=_dispatch,
+            manage_conversation=_manage,
+            search_history=_search,
+            conversation=lambda: {'conversation_id': 'c1', 'name': '主对话'},
+            conversation_items=lambda: [{'id': 'c1', 'name': '主对话', 'archived': 0}],
+            command_names=lambda: ['start', 'status'],
+            describe_command=lambda name: f'说明 {name}',
+        )
+
+        with create_pipe_input() as pipe:
+            from prompt_toolkit.application import Application
+            orig_init = Application.__init__
+
+            def patched_init(self_app, *args, **kwargs):
+                kwargs['input'] = pipe
+                kwargs['output'] = DummyOutput()
+                captured_app.append(self_app)
+                return orig_init(self_app, *args, **kwargs)
+
+            with patch.object(Application, '__init__', patched_init):
+                task = asyncio.create_task(cli_tui.run_tui(screen, hooks))
+                await asyncio.sleep(0.15)
+                app = captured_app[0]
+                main_buf = app.current_buffer
+
+                async def _wait(pred, timeout=4.0):
+                    for _ in range(int(timeout / 0.05)):
+                        if pred():
+                            return
+                        await asyncio.sleep(0.05)
+                    self.fail('Timed out waiting for expected TUI focus/buffer state')
+
+                # Main input: Ctrl+A then Ctrl+F moves cursor forward; Ctrl+K kills to EOL (does not open palette)
+                pipe.send_text('abcd\x01\x06\x0b')
+                await _wait(lambda: main_buf.text == 'a')
+                self.assertIs(app.current_buffer, main_buf)
+
+                # Cursor at EOL: Ctrl+K opens Command Palette, Esc closes it back to main_buf
+                pipe.send_text('\x0b')
+                await _wait(lambda: app.current_buffer is not main_buf)
+                self.assertEqual('palette-search', app.current_buffer.name)
+                pipe.send_text('\x1b')
+                await _wait(lambda: app.current_buffer is main_buf)
+
+                # Cursor at EOL: Ctrl+F opens Global Search, Esc closes it back to main_buf
+                pipe.send_text('\x06')
+                await _wait(lambda: app.current_buffer is not main_buf)
+                pipe.send_text('\x1b')
+                await _wait(lambda: app.current_buffer is main_buf)
+
+                # Inside F4 ConversationPanel search input: Ctrl+A Ctrl+F Ctrl+K preserves Emacs editing
+                await asyncio.sleep(0.1)
+                pipe.send_text('\x1bOS')  # F4
+                await _wait(lambda: app.current_buffer is not main_buf)
+                await asyncio.sleep(0.1)
+                pipe.send_text('\x1b[Z')  # Shift+Tab -> conversation-search
+                await _wait(lambda: app.current_buffer.name == 'conversation-search')
+                pipe.send_text('abc\x01\x06\x0b')
+                await _wait(lambda: app.current_buffer.text == 'a')
+                self.assertEqual('conversation-search', app.current_buffer.name)
+
+                # Close modal and exit cleanly
+                pipe.send_text('\x1b')
+                await _wait(lambda: app.current_buffer is main_buf)
+                main_buf.reset()
+                pipe.send_text('\x04')
+                await asyncio.wait_for(task, timeout=5)
+
     async def test_mermaid_streaming_never_leaks_raw_source_in_tui(self):
         from xgent_app.telegram_markdown import markdown_to_telegram_html
         from xgent_app.visual_pages import collapse_mermaid_plain

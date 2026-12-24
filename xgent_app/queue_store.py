@@ -162,18 +162,29 @@ class QueueStore:
         await self._queue_sync(conn)
         control = await one(conn, 'SELECT * FROM message_queue_controls WHERE conversation_id=? AND generation=?',
                             (scope.conversation_id, scope.generation))
-        paused = control and control['state'] != 'ready'
+        earlier = await one(conn, "SELECT id FROM message_queue WHERE conversation_id=? AND status IN ('pending','paused') LIMIT 1", (scope.conversation_id,))
+        # 空队列下不应被旧的暂停控制位（如取消表单或清空排队后残留的 paused）卡住新消息；
+        # 等待表单(state='ask')与删除中(reason='archived')仍保持阻塞。
+        if control and control['state'] == 'paused' and control['reason'] != 'archived' and earlier is None:
+            await conn.execute(
+                "UPDATE message_queue_controls SET state='ready',reason='',owner=NULL "
+                "WHERE conversation_id=? AND generation=?",
+                (scope.conversation_id, scope.generation),
+            )
+            control = None
+        paused = bool(control and control['state'] != 'ready')
         run = await one(conn, "SELECT value FROM config WHERE key='conversation_runs'")
         running = json.loads(run['value']).get(scope.conversation_id) if run else None
-        earlier = await one(conn, "SELECT id FROM message_queue WHERE conversation_id=? AND status IN ('pending','paused') LIMIT 1", (scope.conversation_id,))
-        receipt = bool(scope.origin == 'telegram' and (paused or earlier or running))
+        deferred = bool(paused or earlier or running)
+        receipt = bool(scope.origin == 'telegram' and deferred)
         now, identifier = time.time(), uuid.uuid4().hex
         await conn.execute('INSERT INTO message_queue(id,request_key,conversation_id,generation,text,origin,'
             'source_instance,dispatch_instance,chat_id,status,reason,created_at,updated_at,receipt_requested,metadata) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
             (identifier, request_key, scope.conversation_id, scope.generation, text, scope.origin, instance, instance,
              chat_id, 'paused' if paused else 'pending', control['reason'] if paused else 'waiting', now, now, bool(receipt),encoded))
         await bump(conn)
-        return await one(conn, 'SELECT * FROM message_queue WHERE id=?', (identifier,))
+        created = await one(conn, 'SELECT * FROM message_queue WHERE id=?', (identifier,))
+        return {**created, 'deferred': deferred}
 
     async def queue_snapshot(self, cid):
         async with self._transaction() as conn:
@@ -236,6 +247,17 @@ class QueueStore:
                     (cid,item.get('record_id') or 0,text,json.dumps(restored,ensure_ascii=False),time.time()))
             await conn.execute('UPDATE message_queue SET status=?,reason=?,revision=revision+1,updated_at=?,edit_request_id=? WHERE id=?',
                                ('edited' if action == 'edit' else 'cancelled', '', time.time(), request_id, identifier))
+            remaining = await one(
+                conn,
+                "SELECT id FROM message_queue WHERE conversation_id=? AND generation=? AND status IN ('pending','paused') LIMIT 1",
+                (cid, generation),
+            )
+            if remaining is None:
+                await conn.execute(
+                    "UPDATE message_queue_controls SET state='ready',reason='',owner=NULL "
+                    "WHERE conversation_id=? AND generation=? AND state='paused' AND reason<>'archived'",
+                    (cid, generation),
+                )
             await bump(conn)
             return await one(conn, 'SELECT * FROM message_queue WHERE id=?', (identifier,))
 
@@ -293,13 +315,19 @@ class QueueStore:
             # Submitting a form never resumes a queue explicitly paused by Stop.
             if ask and control and control['state'] != 'ask':
                 return
-            reason = 'ask_cancelled' if cancel_ask else ''
+            has_waiting = bool(await one(
+                conn,
+                "SELECT id FROM message_queue WHERE conversation_id=? AND generation=? AND status IN ('pending','paused') LIMIT 1",
+                (cid, scope.generation),
+            )) if cancel_ask else False
+            pause_after_cancel = bool(cancel_ask and has_waiting)
+            reason = 'ask_cancelled' if pause_after_cancel else ''
             await conn.execute('INSERT INTO message_queue_controls VALUES(?,?,?,?,NULL) ON CONFLICT(conversation_id) '
                 'DO UPDATE SET generation=excluded.generation,state=excluded.state,reason=excluded.reason,owner=NULL',
-                (cid, scope.generation, 'paused' if cancel_ask else 'ready', reason))
+                (cid, scope.generation, 'paused' if pause_after_cancel else 'ready', reason))
             await conn.execute('UPDATE message_queue SET status=?,reason=?,dispatch_instance=?,revision=revision+1,updated_at=? '
                 "WHERE conversation_id=? AND generation=? AND status IN ('pending','paused')",
-                ('paused' if cancel_ask else 'pending', reason or 'waiting', owner, time.time(), cid, scope.generation))
+                ('paused' if pause_after_cancel else 'pending', reason or 'waiting', owner, time.time(), cid, scope.generation))
             if request_key:
                 await conn.execute('INSERT INTO message_queue_requests VALUES(?,?,?,?)', (request_key, cid, scope.generation, 'resume'))
             await bump(conn)

@@ -372,3 +372,45 @@ def test_lost_recovery_response_remains_recoverable_after_refresh_without_duplic
     page.reload()
     page.wait_for_function('!document.querySelector("#btn-send").disabled')
     assert page.locator('#input').input_value() == 'must recover exact text\n\nkeep draft'
+
+
+def test_idle_immediate_send_does_not_flash_queued_label_or_panel(queue_browser):
+    server, page, _, base, state = queue_browser
+    original_accept = server.config.accept_text
+    async def idle_accept(text, request_id=None, generation=None, **kwargs):
+        result = await original_accept(text, request_id=request_id, generation=generation, **kwargs)
+        result = {**result, 'deferred': False, 'request_id': request_id}
+        state['items'][kwargs.get('conversation_id', 'A')][-1]['request_id'] = request_id
+        # Simulate SSE queue_state arriving before record_snapshot.
+        server.outbox.put({'type': 'queue_state', 'revision': state['revision']})
+        return result
+    server.config.accept_text = idle_accept
+    server.config.is_busy = lambda: False
+    page.route('**/api/workbench/history?*', lambda route: route.fulfill(json={
+        'conversation_id': 'A', 'ui_generation': 7, 'busy': False,
+        'messages': [{'id': 1, 'role': 'assistant', 'msg_type': 'ai_reply', 'content': '历史 A-1', 'timestamp': 1}],
+        'live': server.outbox.snapshot(), 'next_cursor': None,
+    }))
+    ready(page, base)
+    # 1. Idle send hands off cleanly without flashing "排队中" or #message-queue.
+    enqueue(page, '空闲直发消息')
+    page.wait_for_timeout(120)
+    assert page.locator('#message-queue').is_hidden()
+    assert page.locator('.message-send-state').filter(has_text='排队中').count() == 0
+    assert page.locator('.msg-row.user').filter(has_text='空闲直发消息').is_visible()
+    item = state['items']['A'].pop()
+    state['revision'] += 1
+    server.outbox.put({'type': 'record_snapshot', 'conversation_id': 'A', 'record_id': 5001, 'role': 'user',
+                       'msg_type': 'user_text', 'text': '空闲直发消息', 'queue_id': item['id'], 'ui_generation': 7, 'timestamp': 2})
+    server.outbox.put({'type': 'queue_state', 'revision': state['revision']})
+    page.wait_for_function('document.querySelectorAll(".message-send-state").length===0')
+    page.wait_for_timeout(650)
+    assert page.locator('#message-queue').is_hidden()
+    assert page.locator('.msg-row.user[data-record-id="5001"]').is_visible()
+
+    # 2. If claim is unexpectedly delayed beyond the grace window, fallback reveals the queue panel.
+    enqueue(page, '延迟领取兜底')
+    page.wait_for_timeout(100)
+    assert page.locator('#message-queue').is_hidden()
+    page.get_by_text('待发消息 · 1 条', exact=True).wait_for(timeout=2000)
+    assert page.locator('.queue-preview p').inner_text() == '延迟领取兜底'

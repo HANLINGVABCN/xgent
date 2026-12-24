@@ -18,6 +18,7 @@ export function createChatBranching(ctx) {
   var restoreQueuedDraft = ctx.restoreQueuedDraft;
   var setServerDraft = ctx.setServerDraft;
   var syncSendState = ctx.syncSendState;
+  var updateInputHeight = ctx.updateInputHeight || function () {};
   var actionNode = ctx.actionNode;
   var actionButton = ctx.actionButton;
   var actionMessage = ctx.actionMessage;
@@ -185,6 +186,7 @@ export function createChatBranching(ctx) {
           await window.XGentConversations?.select(result.conversation_id);
           if (result.draft?.text && !input.value) {
             input.value = result.draft.text;
+            updateInputHeight(true);
             syncSendState();
             input.focus();
           }
@@ -365,7 +367,7 @@ export function createChatBranching(ctx) {
         bar.append(head, acts);
       }
       if (data.draft) {
-        if (!input.value) { input.value = data.draft.text || ''; syncSendState(); }
+        if (!input.value) { input.value = data.draft.text || ''; updateInputHeight(true); syncSendState(); }
         setServerDraft(cid, data.draft);
         var refs = [...(data.draft.metadata?.attachments || []), ...(data.draft.metadata?.server_uploads || [])];
         if (refs.length) {
