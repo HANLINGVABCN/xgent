@@ -238,7 +238,7 @@ class BackupOptionsOperationsTests(unittest.IsolatedAsyncioTestCase):
         assert not done["result"]["includes_secrets"]
         catalog = self.operations.list_backups()
         assert catalog["items"][0]["archive_format"] == "tar.xz"
-        assert catalog["items"][0]["categories"][0]["id"] == "command_outputs"
+        assert catalog["items"][0]["categories"][0]["id"] == "files"
 
     async def test_scheduler_uses_selected_format_and_prunes_across_formats(self):
         settings = configure(self.paths.code, enabled=True, frequency="1m", max_backups=1,

@@ -43,7 +43,7 @@ def test_instance_secret_survives_database_reopen_and_concurrent_load(tmp_path):
             assert (await (await store.connection.execute('SELECT value FROM config')).fetchone())[0]=='"corrupt"'
         finally:await store.connection.close()
     asyncio.run(exercise())
-    assert config_part(web_auth.SESSION_SECRET_CONFIG_KEY)=='secrets'
+    assert config_part(web_auth.SESSION_SECRET_CONFIG_KEY)=='web_access'
 
 
 @pytest.fixture

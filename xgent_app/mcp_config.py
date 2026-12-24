@@ -1,8 +1,8 @@
 """MCP server configuration, validation, schema normalization, and secret separation.
 
 Non-secret server definitions live under the ``mcp_servers`` config key (backed up
-with ``app_settings``) while environment variables and HTTP headers live under
-``mcp_server_secret`` (classified under ``secrets`` by ``data_parts.config_part``).
+with ``mcp_and_agent``) while environment variables and HTTP headers live under
+``mcp_server_secret`` (classified under ``integration_keys`` by ``data_parts.config_part``).
 Plaintext secret values are never returned on ordinary read APIs or redacted exports.
 """
 from __future__ import annotations

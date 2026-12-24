@@ -24,11 +24,12 @@ from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
 from .data_archives import ArchiveReader, ArchiveWriter, CompressionSamples, FORMATS, estimate_formats, normalize_format
-from .data_contents import (ARCHIVE_CATEGORY_MAP, CATEGORY_MAP, CATEGORIES, category_for, inventory,
+from .data_contents import (ARCHIVE_CATEGORY_MAP, CATEGORY_MAP, CATEGORIES, ENV_PART_CATEGORIES,
+                            LEGACY_CATEGORY_EXPANSION, LEGACY_PART_CATEGORIES, PART_CATEGORIES,
+                            RECOMMENDED_CATEGORIES, category_for, grouped_inventory, inventory,
                             manifest_categories, normalize_categories, replacement_paths,
-                            PART_CATEGORIES, RECOMMENDED_CATEGORIES, validate_independent_selection,
-                            grouped_inventory, selected_groups)
-from .data_parts import DataParts, apply_database, part_summary, read_part, replace_env
+                            selected_groups, validate_independent_selection)
+from .data_parts import DataParts, apply_database, materialize_legacy_parts, part_summary, read_part, replace_env
 from .data_lock import DataLease
 from .data_paths import DataPaths
 
@@ -184,7 +185,7 @@ def safe_name(name):
     ):
         raise BundleError("备份包含不安全路径")
     allowed = name in {".env", "xgent_memory.db", "path-map.json", "backup-schedule.json"} or name in {
-        "backup_parts/" + category + ".jsonl" for category in PART_CATEGORIES
+        "backup_parts/" + category + ".jsonl" for category in (*PART_CATEGORIES, *LEGACY_PART_CATEGORIES)
     } or any(
         name.startswith(root + "/")
         for root in (*TREES, "server_assets", "xgent_storage/command_outputs")
@@ -482,7 +483,7 @@ class DataBundles:
                 selected = manifest_categories(manifest)
                 if manifest["version"] == 2:
                     for key in selected:
-                        if key in PART_CATEGORIES and "backup_parts/" + key + ".jsonl" not in files:
+                        if key in (*PART_CATEGORIES, *LEGACY_PART_CATEGORIES) and "backup_parts/" + key + ".jsonl" not in files:
                             raise BundleError("分类备份缺少对应记录文件：" + key)
                 if (type(manifest.get("include_command_outputs")) is not bool
                         or manifest["include_command_outputs"] != ("command_outputs" in selected)):
@@ -551,7 +552,7 @@ class DataBundles:
             manifest = self.verify(bundle, staging, progress=progress)
             if "xgent_memory.db" in manifest["files"]:
                 check_database(staging / "xgent_memory.db")
-            for key in PART_CATEGORIES:
+            for key in (*PART_CATEGORIES, *LEGACY_PART_CATEGORIES):
                 part = staging / "backup_parts" / (key + ".jsonl")
                 if part.is_file():
                     part_summary(part, key)
@@ -676,11 +677,12 @@ class DataBundles:
         staging = Path(staging)
         # Derive independent choices only for the Web/selection flow. Offline
         # full-archive migration can verify and restore with Python stdlib alone.
+        materialize_legacy_parts(staging / "backup_parts")
         derived = []
         if (staging / "xgent_memory.db").is_file():
             derived = list(PART_CATEGORIES)
         elif (staging / ".env").is_file():
-            derived = ["secrets", "ai_config", "app_settings"]
+            derived = list(ENV_PART_CATEGORIES)
         missing = [key for key in derived if not (staging / "backup_parts" / (key + ".jsonl")).exists()]
         if missing:
             DataParts(staging).capture(staging / "backup_parts", missing)
@@ -690,6 +692,8 @@ class DataBundles:
         rows = []
         for spec in ARCHIVE_CATEGORY_MAP.values():
             key = spec["id"]
+            if key in LEGACY_PART_CATEGORIES:
+                continue
             part = staging / "backup_parts" / (key + ".jsonl")
             files = [{"name": name, "size": info["size"]} for name, info in manifest["files"].items()
                      if category_for(name) == key]
@@ -787,6 +791,17 @@ class DataBundles:
         manifest_file = staging / 'restore-manifest.json'
         if manifest_file.is_file() and json.loads(manifest_file.read_text(encoding='utf-8')).get('include_environment') is False:
             preserve_environment = True
+        if selected and any(key in LEGACY_PART_CATEGORIES for key in selected):
+            materialize_legacy_parts(staging / "backup_parts")
+            expanded = []
+            for key in selected:
+                if key in LEGACY_PART_CATEGORIES:
+                    for target_key in LEGACY_CATEGORY_EXPANSION[key]:
+                        if (staging / "backup_parts" / (target_key + ".jsonl")).is_file() and target_key not in expanded:
+                            expanded.append(target_key)
+                elif key not in expanded:
+                    expanded.append(key)
+            selected = expanded
         partial_files = {key: staging / "backup_parts" / (key + ".jsonl")
                          for key in (selected or []) if key in PART_CATEGORIES}
         if partial_files:

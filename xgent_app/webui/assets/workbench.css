@@ -744,6 +744,8 @@ fieldset.wb-backup-config-fields { margin:0; padding:0; border:0; min-width:0; }
 .wb-import-summary { display:flex; align-items:center; justify-content:space-between; gap:8px; padding:8px 10px; border:1px solid var(--line); border-radius:8px; background:var(--surface-2); font-size:var(--font-xs); line-height:1.45; }
 .wb-import-selected-summary { display:block; padding:8px 10px; margin:9px 0; border:1px solid var(--line); border-radius:8px; background:var(--surface-2); font-size:var(--font-xs); line-height:1.45; }
 .wb-import-content-groups { display:grid; gap:8px; margin:9px 0; }
+.wb-export-content-groups { max-height:540px; overflow-y:auto; padding-right:2px; }
+.wb-export-select-row .wb-backup-size-meter { margin:5px 0 3px; }
 .wb-import-content-group { flex:1; min-width:0; padding:8px 10px; border:1px solid var(--line); border-radius:8px; background:var(--surface); transition:border-color 140ms ease; }
 .wb-import-select-row.is-selected .wb-import-content-group { border-color:color-mix(in srgb,var(--accent) 42%,var(--line)); }
 .wb-import-select-row.is-partial .wb-import-content-group { border-style:solid; border-color:color-mix(in srgb,var(--accent) 32%,var(--line)); }

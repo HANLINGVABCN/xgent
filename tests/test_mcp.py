@@ -231,8 +231,8 @@ def _write_fake_stdio_server(tmp_path: Path) -> Path:
 # ---------------------------------------------------------------------------
 
 def test_backup_partition_separates_mcp_secrets():
-    assert config_part(MCP_CONFIG_KEY) == "app_settings"
-    assert config_part(MCP_SECRET_KEY) == "secrets"
+    assert config_part(MCP_CONFIG_KEY) == "mcp_and_agent"
+    assert config_part(MCP_SECRET_KEY) == "integration_keys"
 
 
 def test_config_normalization_and_write_only_secrets():

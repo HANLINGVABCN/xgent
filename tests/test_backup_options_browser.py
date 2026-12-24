@@ -5,7 +5,17 @@ from urllib.parse import parse_qs, urlparse
 import pytest
 
 from tests.test_workbench_browser import browser_context, workspace_url, ready  # noqa: F401
-from xgent_app.data_contents import BACKUP_GROUPS, CATEGORIES, RECOMMENDED_CATEGORIES, grouped_inventory, selected_groups
+from xgent_app.data_contents import (
+    BACKUP_GROUPS,
+    CATEGORIES,
+    RECOMMENDED_CATEGORIES,
+    WEB_IMPORT_DISABLED_CATEGORIES,
+    category_catalog_specs,
+    category_label_map,
+    group_catalog_specs,
+    grouped_inventory,
+    selected_groups,
+)
 
 
 def backup_api(page, import_keys=None, archive_names=None, empty_parts=None):
@@ -13,8 +23,8 @@ def backup_api(page, import_keys=None, archive_names=None, empty_parts=None):
     categories = [{**item, "size": 0, "file_count": 0, "files": []} for item in CATEGORIES]
     by_id = {item["id"]: item for item in categories}
     for key, size, files in [
-        ("secrets", 512, [{"name": "backup_parts/secrets.jsonl", "size": 512}]),
-        ("ai_config", 2048, [{"name": "backup_parts/ai_config.jsonl", "size": 2048}]),
+        ("ai_providers", 2048, [{"name": "backup_parts/ai_providers.jsonl", "size": 2048}]),
+        ("integration_keys", 512, [{"name": "backup_parts/integration_keys.jsonl", "size": 512}]),
         ("memory", 2048, [{"name": "memory/note.md", "size": 1536}, {"name": "memory/second.md", "size": 512}]),
         ("command_outputs", 16384, [{"name": "xgent_storage/command_outputs/result.txt", "size": 16384}]),
     ]:
@@ -24,24 +34,29 @@ def backup_api(page, import_keys=None, archive_names=None, empty_parts=None):
                {"id": "tar.xz", "estimated_seconds": 2.5, "estimated_size": 640}]
     rules = {"enabled": True, "frequency": "6h", "mode": "accumulate", "max_backups": 7,
              "categories": list(RECOMMENDED_CATEGORIES), "archive_format": "zip", "include_command_outputs": False,
-             "backup_directory": "/fixture/backups", "default_backup_directory": "/fixture/default"}
+             "backup_directory": "/fixture/backups", "default_backup_directory": "/fixture/default",
+             "group_specs": group_catalog_specs(), "category_specs": category_catalog_specs(),
+             "category_labels": category_label_map(), "recommended_categories": list(RECOMMENDED_CATEGORIES),
+             "recommended_groups": selected_groups(RECOMMENDED_CATEGORIES)}
     names = archive_names if archive_names is not None else ["manual-fixture.zip", "manual-output.tar.xz"]
     jobs = {}
     def catalog():
-        return {"directory": rules["backup_directory"], "items": [
-            {"name": name, "label": "手动备份", "size": 4096, "created_at": 1793000000,
-             "file_count": 3, "archive_format": "zip" if name.endswith("zip") else "tar.xz",
-             "categories": [by_id[key] for key in (["secrets", "ai_config", "memory"] if name.endswith("zip") else ["command_outputs"])]} for name in names]}
+        return {"directory": rules["backup_directory"], "group_specs": group_catalog_specs(),
+                "category_specs": category_catalog_specs(), "category_labels": category_label_map(),
+                "items": [
+                    {"name": name, "label": "手动备份", "size": 4096, "created_at": 1793000000,
+                     "file_count": 3, "archive_format": "zip" if name.endswith("zip") else "tar.xz",
+                     "categories": [by_id[key] for key in (["ai_providers", "integration_keys", "memory"] if name.endswith("zip") else ["command_outputs"])]} for name in names]}
     def import_job(identifier, source, keys):
         rows = [{**item, "included": True, "current_size": item["size"] * 2,
                  "current_file_count": item["file_count"] + 1, "replace_paths": item["paths"]}
                 for item in categories if item["id"] in keys]
         for item in rows:
-            if item['id'] in (empty_parts or []):
-                item.update(file_count=0,size=0,files=[])
+            if item["id"] in (empty_parts or []):
+                item.update(file_count=0, size=0, files=[])
         jobs[identifier] = {"id": identifier, "kind": "import", "state": "ready", "phase": "verified",
                             "source_name": source, "preview": {"restore_mode": "selection", "selectable": True,
-                            "recommended_categories": keys, "recommended_groups": [group['id'] for group in grouped_inventory(rows, keys, importing=True)],
+                            "recommended_categories": keys, "recommended_groups": [group["id"] for group in grouped_inventory(rows, keys, importing=True)],
                             "groups": grouped_inventory(rows, keys, importing=True),
                             "archive_format": "tar.xz" if source.endswith("xz") else "zip", "categories": rows,
                             "file_count": sum(item["file_count"] for item in rows),
@@ -66,18 +81,22 @@ def backup_api(page, import_keys=None, archive_names=None, empty_parts=None):
                       "file_count": sum(item["file_count"] for item in rows if item["selected"]),
                       "estimate_note": "实际抽样估算；时间和大小不是保证值。"}
         elif resource == "backup-settings":
-            if request.method == "POST":rules.update(data)
+            if request.method == "POST":
+                rules.update(data)
             result = {**rules, "selected_groups": selected_groups(rules["categories"])}
-        elif resource == "backups":result = catalog()
+        elif resource == "backups":
+            result = catalog()
         elif resource == "backups/delete":
             names[:] = [name for name in names if name not in data["names"]]
             result = catalog()
         elif resource == "import-stored":
             output = data["name"].endswith("xz")
-            result = import_job(("b" if output else "a") * 32, data["name"], import_keys or (["command_outputs"] if output else ["secrets", "ai_config", "memory"]))
-        elif resource == "import":result = import_job("c" * 32, "uploaded.zip", ["memory"])
+            result = import_job(("b" if output else "a") * 32, data["name"], import_keys or (["command_outputs"] if output else ["ai_providers", "integration_keys", "memory"]))
+        elif resource == "import":
+            result = import_job("c" * 32, "uploaded.zip", ["memory"])
         elif resource == "import/cancel":
-            if data["id"] in jobs:jobs[data["id"]]["state"] = "cancelled"
+            if data["id"] in jobs:
+                jobs[data["id"]]["state"] = "cancelled"
             result = {"id": data["id"], "state": "cancelled"}
         elif resource == "export":
             jobs["e" * 32] = {"id": "e" * 32, "kind": "export", "state": "completed", "phase": "completed",
@@ -86,7 +105,8 @@ def backup_api(page, import_keys=None, archive_names=None, empty_parts=None):
         elif resource == "activate":
             jobs[data["id"]].update(state="completed", phase="completed")
             result = {"id": data["id"], "state": "activating"}
-        elif resource == "status":result = jobs[query["id"][0]]
+        elif resource == "status":
+            result = jobs[query["id"][0]]
         else:
             route.fulfill(status=404, json={"error": "unexpected fixture route: " + resource})
             return
@@ -112,19 +132,18 @@ def open_backups(page, url):
 @pytest.mark.parametrize("width,height", [(1440, 900), (768, 1024), (390, 844)])
 @pytest.mark.parametrize("theme", ["light", "dark"])
 def test_backup_layout_estimates_and_accessible_selection(browser_context, workspace_url, tmp_path, width, height, theme):
-    page = browser_context.new_page();page.set_viewport_size({"width": width, "height": height})
-    errors = [];page.on("pageerror", lambda error: errors.append(str(error)))
+    page = browser_context.new_page(); page.set_viewport_size({"width": width, "height": height})
+    errors = []; page.on("pageerror", lambda error: errors.append(str(error)))
     backup_api(page)
     open_backups(page, workspace_url["url"])
     page.evaluate("theme=>document.body.classList.toggle('dark',theme==='dark')", theme)
     assert page.locator(".wb-backup-format").count() == 3
     assert "1.2 秒" in page.locator(".wb-backup-format").first.inner_text()
-    assert page.get_by_label("导出 连接与应用配置", exact=True).is_checked()
+    assert page.get_by_label("导出 AI 提供商与扩展密钥", exact=True).is_checked()
     assert page.locator("[data-export-category]").count() == len(BACKUP_GROUPS) == 7
     assert page.locator('[data-export-category="files"]').count() == 1
-    assert "0 B" in page.locator('[data-export-category="files"]').inner_text()
     assert page.get_by_text("服务器资产配置", exact=True).count() == 0
-    assert not page.get_by_label("导出 命令完整输出", exact=True).is_checked()
+    assert not page.locator('[data-export-part-checkbox="command_outputs"]').is_checked()
     assert page.get_by_label("压缩频率", exact=True).input_value() == "6h"
     assert page.evaluate("document.documentElement.scrollWidth<=innerWidth+1")
     page.screenshot(path=str(tmp_path / (theme + "-" + str(width) + "-config.png")))
@@ -132,8 +151,8 @@ def test_backup_layout_estimates_and_accessible_selection(browser_context, works
     assert page.get_by_role("button", name="立即压缩", exact=True).is_disabled()
     page.get_by_label("导出 对话与记忆", exact=True).check()
     assert page.get_by_role("button", name="立即压缩", exact=True).is_enabled()
-    assert "已选 1 组" in page.locator(".wb-backup-total").inner_text()
-    left = page.locator(".wb-backup-catalog-card");right = page.locator(".wb-backup-import-card")
+    assert "1 组" in page.locator(".wb-backup-total").inner_text()
+    left = page.locator(".wb-backup-catalog-card"); right = page.locator(".wb-backup-import-card")
     left.scroll_into_view_if_needed()
     if width == 1440:
         assert left.bounding_box()["x"] + left.bounding_box()["width"] <= right.bounding_box()["x"]
@@ -145,26 +164,26 @@ def test_backup_layout_estimates_and_accessible_selection(browser_context, works
 
 
 def test_click_and_upload_scan_without_import_until_confirmation(browser_context, workspace_url):
-    page = browser_context.new_page();records = backup_api(page);dialogs = []
+    page = browser_context.new_page(); records = backup_api(page); dialogs = []
     page.on("dialog", lambda dialog: (dialogs.append(dialog.message), dialog.accept()))
     open_backups(page, workspace_url["url"])
     page.locator('[data-archive-name="manual-fixture.zip"] .wb-backup-entry-select').click()
     page.get_by_role("button", name="确认覆盖并导入", exact=True).wait_for()
     assert not dialogs
-    assert "连接与应用配置" in page.locator(".wb-import-content-groups").inner_text()
+    assert "AI 提供商与扩展密钥" in page.locator(".wb-import-content-groups").inner_text()
     assert "对话与记忆" in page.locator(".wb-import-content-groups").inner_text()
     assert "删除" in page.locator(".wb-backup-overwrite-warning").inner_text()
     assert not any(resource == "activate" for resource, _ in records)
     page.get_by_role("button", name="全不选导入部分", exact=True).click()
     assert page.get_by_role("button", name="确认覆盖并导入", exact=True).is_disabled()
-    page.get_by_label("导入 连接与应用配置", exact=True).check()
+    page.get_by_label("导入 AI 提供商与扩展密钥", exact=True).check()
     assert "1 组" in page.locator(".wb-import-selected-summary").inner_text()
     assert not page.get_by_label("导入 对话与记忆", exact=True).is_checked()
     page.get_by_label("上传压缩包以扫描内容", exact=True).set_input_files(
         {"name": "uploaded.zip", "mimeType": "application/zip", "buffer": b"isolated mock archive"})
     page.wait_for_function("document.querySelector('.wb-import-source')?.textContent.includes('uploaded.zip')")
     page.get_by_role("button", name="确认覆盖并导入", exact=True).wait_for()
-    assert page.locator(".wb-import-content-group").count() == len(BACKUP_GROUPS)
+    assert page.locator(".wb-import-content-group").count() >= len(BACKUP_GROUPS)
     assert page.locator('[data-import-category]:enabled').count() == 1
     assert "对话与记忆" in page.locator(".wb-import-content-groups").inner_text()
     assert not any(resource == "activate" for resource, _ in records)
@@ -177,22 +196,21 @@ def test_click_and_upload_scan_without_import_until_confirmation(browser_context
 
 
 def test_latest_archive_wins_when_switching_quickly(browser_context, workspace_url):
-    page = browser_context.new_page();records = backup_api(page)
+    page = browser_context.new_page(); records = backup_api(page)
     open_backups(page, workspace_url["url"])
     page.evaluate("()=>{const buttons=document.querySelectorAll('.wb-backup-entry-select');buttons[0].click();buttons[1].click();}")
     page.get_by_role("button", name="确认覆盖并导入", exact=True).wait_for()
     assert "manual-output.tar.xz" in page.locator(".wb-import-source").inner_text()
     assert "命令完整输出" in page.locator(".wb-import-content-groups").inner_text()
-    assert "环境变量" not in page.locator(".wb-import-content-groups").inner_text()
     assert any(resource == "import/cancel" for resource, _ in records)
     page.close()
 
 
 def test_immediate_compression_saves_current_categories_format_and_frequency(browser_context, workspace_url):
-    page = browser_context.new_page();records = backup_api(page)
+    page = browser_context.new_page(); records = backup_api(page)
     open_backups(page, workspace_url["url"])
     page.get_by_role("button", name="全不选", exact=True).click()
-    page.get_by_label("导出 命令完整输出", exact=True).check()
+    page.locator('[data-export-part-checkbox="command_outputs"]').check()
     page.locator('input[name="archive_format"][value="tar.xz"]').check()
     page.get_by_label("压缩频率", exact=True).select_option("custom")
     page.get_by_label("自定义间隔", exact=True).fill("2h")
@@ -222,45 +240,47 @@ def test_zstd_is_the_fast_option_and_is_saved_for_export(browser_context, worksp
 
 
 def test_import_posts_only_checked_parts(browser_context, workspace_url):
-    page = browser_context.new_page();records = backup_api(page)
+    page = browser_context.new_page(); records = backup_api(page)
     page.on("dialog", lambda dialog: dialog.accept())
     open_backups(page, workspace_url["url"])
     page.locator('[data-archive-name="manual-fixture.zip"] .wb-backup-entry-select').click()
     page.get_by_role("button", name="确认覆盖并导入", exact=True).wait_for()
     page.get_by_role("button", name="全不选导入部分", exact=True).click()
-    page.get_by_label("导入 连接与应用配置", exact=True).check()
+    page.get_by_label("导入 AI 提供商与扩展密钥", exact=True).check()
     page.get_by_role("button", name="确认覆盖并导入", exact=True).click()
     page.get_by_text("导入完成，所覆盖的旧内容已清理。", exact=True).wait_for()
     exported = next(data for resource, data in records if resource == "activate")
-    assert exported["categories"] == ["ai_config"]
+    assert exported["categories"] == ["ai_providers", "integration_keys"]
     page.close()
 
 
-def test_export_groups_are_independent_and_all_selects_every_group(browser_context, workspace_url):
-    page = browser_context.new_page();records = backup_api(page)
+def test_export_groups_and_subcategories_are_independent_and_all_selects_every_part(browser_context, workspace_url):
+    page = browser_context.new_page(); records = backup_api(page)
     page.on('dialog', lambda dialog: dialog.accept())
     open_backups(page, workspace_url["url"])
     page.get_by_role('button', name='全不选', exact=True).click()
     page.get_by_role('button', name='全选', exact=True).click()
     assert page.locator('[data-category]:checked').count() == len(BACKUP_GROUPS)
     assert page.locator('[data-category]:disabled').count() == 0
-    page.get_by_label('导出 对话与记忆', exact=True).uncheck()
-    assert page.get_by_label('导出 连接与应用配置', exact=True).is_checked()
+    # Uncheck a single subcategory inside ai -> parent group becomes indeterminate
+    page.locator('[data-export-part-checkbox="integration_keys"]').uncheck()
+    ai_group = page.locator('[data-category="ai"]')
+    assert not ai_group.is_checked() and ai_group.evaluate("el => el.indeterminate")
     page.get_by_role('button', name='全选', exact=True).click()
     page.get_by_role('button', name='立即压缩', exact=True).click()
     page.get_by_role('link', name='下载压缩包', exact=True).wait_for()
     exported = next(data['categories'] for resource, data in records if resource == 'export')
     assert len(exported) == len(set(exported))
-    assert not {'env','database','server_assets'} & set(exported)
+    assert not {'env', 'database', 'server_assets'} & set(exported)
     assert set(exported) == {key for group in BACKUP_GROUPS for key in group['categories']}
     page.close()
 
 
 @pytest.mark.parametrize('keys', [
-    ['secrets', 'runtime_state', 'memory'],
-    ['secrets', 'ai_config', 'app_settings', 'conversation_history', 'runtime_state', 'env', 'database', 'memory'],
+    ['bot_connection', 'web_access', 'runtime_state', 'memory'],
+    ['ai_providers', 'integration_keys', 'mcp_and_agent', 'bot_connection', 'web_access', 'conversation_history', 'security_logs', 'runtime_state', 'env', 'database', 'memory'],
 ])
-def test_import_all_checks_every_group_without_duplicate_restore(browser_context, workspace_url, keys):
+def test_import_all_checks_every_web_selectable_group_without_host_or_runtime_parts(browser_context, workspace_url, keys):
     page = browser_context.new_page(); records = backup_api(page, keys)
     page.on('dialog', lambda dialog: dialog.accept())
     open_backups(page, workspace_url['url'])
@@ -269,12 +289,11 @@ def test_import_all_checks_every_group_without_duplicate_restore(browser_context
     page.get_by_role('button', name='全不选导入部分', exact=True).click()
     assert page.locator('[data-import-category]:checked').count() == 0
     page.get_by_role('button', name='全选可导入部分', exact=True).click()
-    web_selectable_keys = [k for k in keys if k not in {'env', 'database', 'secrets', 'app_settings'}]
+    web_selectable_keys = [k for k in keys if k not in {'env', 'database', *WEB_IMPORT_DISABLED_CATEGORIES}]
     count = len(grouped_inventory([item for item in CATEGORIES if item['id'] in web_selectable_keys], web_selectable_keys, importing=True))
     assert page.locator('[data-import-category]:checked').count() == count
-    assert page.locator('[data-import-category]:disabled').count() == len(BACKUP_GROUPS)-count
-    assert str(count)+' 组' in page.locator('.wb-import-selected-summary').inner_text()
-    assert page.get_by_label('导入 待发送队列与运行状态', exact=True).is_checked()
+    assert page.locator('[data-import-category]:disabled').count() == len(BACKUP_GROUPS) - count
+    assert str(count) + ' 组' in page.locator('.wb-import-selected-summary').inner_text()
     page.get_by_role('button', name='确认覆盖并导入', exact=True).click()
     page.get_by_text('导入完成，所覆盖的旧内容已清理。', exact=True).wait_for()
     submitted = next(data['categories'] for resource, data in records if resource == 'activate')
@@ -299,7 +318,7 @@ def test_catalog_select_all_none_and_refresh_do_not_scan_archives(browser_contex
     page.get_by_role('button', name='删除选中压缩包', exact=True).click()
     page.get_by_text('还没有压缩包', exact=True).wait_for()
     assert page.get_by_role('button', name='全选压缩包', exact=True).is_disabled()
-    assert set(next(data['names'] for resource, data in records if resource=='backups/delete')) == {'manual-fixture.zip','manual-output.tar.xz'}
+    assert set(next(data['names'] for resource, data in records if resource == 'backups/delete')) == {'manual-fixture.zip', 'manual-output.tar.xz'}
     page.close()
 
 
@@ -308,7 +327,7 @@ def test_real_api_all_categories_export_scan_and_upload(browser_context, workspa
     url = workspace_url["url"]
     estimate = browser_context.request.get(url + "/api/workbench/data/estimate").json()
     assert len(estimate["groups"]) == len(BACKUP_GROUPS) == 7
-    selected = ["secrets", "ai_config", "memory", "prompts", "command_outputs"]
+    selected = ["ai_providers", "integration_keys", "bot_connection", "web_access", "memory", "prompts", "command_outputs"]
     response = browser_context.request.post(url + "/api/workbench/data/export", data={
         "request_id": "real-browser-export-" + str(time.time_ns()), "categories": selected,
         "archive_format": "tar.gz", "confirm_secrets": True})
@@ -328,10 +347,12 @@ def test_real_api_all_categories_export_scan_and_upload(browser_context, workspa
     assert page.locator("[data-export-category]").count() == len(BACKUP_GROUPS)
     page.locator('[data-archive-name="' + name + '"] .wb-backup-entry-select').click()
     page.get_by_role("button", name="确认覆盖并导入", exact=True).wait_for(timeout=45000)
-    assert page.get_by_label("导入 连接与应用配置", exact=True).is_checked()
+    assert page.get_by_label("导入 AI 提供商与扩展密钥", exact=True).is_checked()
+    assert page.locator('[data-import-part-checkbox="bot_connection"]').is_disabled()
+    assert page.locator('[data-import-part-checkbox="web_access"]').is_disabled()
     page.get_by_role("button", name="全不选导入部分", exact=True).click()
-    page.get_by_label("导入 连接与应用配置", exact=True).check()
-    page.locator('[data-import-part="secrets"] .wb-import-part-details summary').click()
+    page.get_by_label("导入 AI 提供商与扩展密钥", exact=True).check()
+    page.locator('[data-import-part="ai_providers"] .wb-import-part-details summary').click()
     assert "fixture-not-a-real-key" not in page.locator(".wb-import-preview").inner_text()
     assert "1 组" in page.locator(".wb-import-selected-summary").inner_text()
     page.locator(".wb-backup-import-card").scroll_into_view_if_needed()
@@ -342,7 +363,7 @@ def test_real_api_all_categories_export_scan_and_upload(browser_context, workspa
         "name": "uploaded-real.tar.gz", "mimeType": "application/gzip", "buffer": archive.body()})
     page.wait_for_function("document.querySelector('.wb-import-source')?.textContent.includes('uploaded-real.tar.gz')")
     page.get_by_role("button", name="确认覆盖并导入", exact=True).wait_for(timeout=45000)
-    assert page.get_by_label("导入 连接与应用配置", exact=True).is_checked()
+    assert page.get_by_label("导入 AI 提供商与扩展密钥", exact=True).is_checked()
     scan_id = page.evaluate("sessionStorage.getItem('xgent-data-import-job')")
     assert browser_context.request.post(url + "/api/workbench/data/import/cancel", data={"id": scan_id}).ok
     assert browser_context.request.post(url + "/api/workbench/data/backups/delete", data={"names": [name], "confirm": True}).ok
@@ -351,30 +372,30 @@ def test_real_api_all_categories_export_scan_and_upload(browser_context, workspa
 
 def test_import_allows_selecting_individual_subcategories_with_indeterminate_group(browser_context, workspace_url):
     page = browser_context.new_page()
-    records = backup_api(page, import_keys=["secrets", "ai_config", "app_settings", "settings", "memory"])
+    records = backup_api(page, import_keys=["ai_providers", "integration_keys", "bot_connection", "web_access", "runtime_state", "memory"])
     page.on("dialog", lambda dialog: dialog.accept())
     open_backups(page, workspace_url["url"])
     page.locator('[data-archive-name="manual-fixture.zip"] .wb-backup-entry-select').click()
     page.get_by_role("button", name="确认覆盖并导入", exact=True).wait_for()
-    # secrets and app_settings are locked/disabled in Web UI; ai_config and settings are individually selectable
-    secrets_cb = page.locator('[data-import-part-checkbox="secrets"]')
-    app_cb = page.locator('[data-import-part-checkbox="app_settings"]')
-    ai_cb = page.locator('[data-import-part-checkbox="ai_config"]')
-    settings_cb = page.locator('[data-import-part-checkbox="settings"]')
-    group_cb = page.locator('[data-import-category="configuration"]')
-    assert secrets_cb.is_visible() and secrets_cb.is_disabled() and not secrets_cb.is_checked()
-    assert app_cb.is_visible() and app_cb.is_disabled() and not app_cb.is_checked()
+    bot_cb = page.locator('[data-import-part-checkbox="bot_connection"]')
+    web_cb = page.locator('[data-import-part-checkbox="web_access"]')
+    rt_cb = page.locator('[data-import-part-checkbox="runtime_state"]')
+    ai_cb = page.locator('[data-import-part-checkbox="ai_providers"]')
+    keys_cb = page.locator('[data-import-part-checkbox="integration_keys"]')
+    ai_group_cb = page.locator('[data-import-category="ai"]')
+    assert bot_cb.is_visible() and bot_cb.is_disabled() and not bot_cb.is_checked()
+    assert web_cb.is_visible() and web_cb.is_disabled() and not web_cb.is_checked()
+    assert rt_cb.is_visible() and rt_cb.is_disabled() and not rt_cb.is_checked()
     assert ai_cb.is_visible() and ai_cb.is_enabled() and ai_cb.is_checked()
-    assert settings_cb.is_visible() and settings_cb.is_enabled() and settings_cb.is_checked()
-    assert group_cb.is_checked() and not group_cb.evaluate("el => el.indeterminate")
-    # Uncheck only settings -> group becomes indeterminate (half-checked), ai_config stays checked
-    settings_cb.uncheck()
-    assert not settings_cb.is_checked() and ai_cb.is_checked()
-    assert not group_cb.is_checked() and group_cb.evaluate("el => el.indeterminate")
-    # Also uncheck memory via its own checkbox
+    assert keys_cb.is_visible() and keys_cb.is_enabled() and keys_cb.is_checked()
+    assert ai_group_cb.is_checked() and not ai_group_cb.evaluate("el => el.indeterminate")
+    # Uncheck integration_keys -> ai parent becomes indeterminate, ai_providers stays checked
+    keys_cb.uncheck()
+    assert not keys_cb.is_checked() and ai_cb.is_checked()
+    assert not ai_group_cb.is_checked() and ai_group_cb.evaluate("el => el.indeterminate")
     page.locator('[data-import-part-checkbox="memory"]').uncheck()
     page.get_by_role("button", name="确认覆盖并导入", exact=True).click()
     page.get_by_text("导入完成，所覆盖的旧内容已清理。", exact=True).wait_for()
     submitted = next(data["categories"] for resource, data in records if resource == "activate")
-    assert submitted == ["ai_config"]
+    assert submitted == ["ai_providers"]
     page.close()

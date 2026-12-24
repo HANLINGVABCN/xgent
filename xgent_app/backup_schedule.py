@@ -14,7 +14,7 @@ from pathlib import Path
 from .backup_storage import default_backup_directory, validate_backup_directory
 from .data_bundles import DataBundles, protect, write_json
 from .data_archives import FORMATS, archive_format as filename_format, normalize_format
-from .data_contents import RECOMMENDED_CATEGORIES, normalize_categories
+from .data_contents import RECOMMENDED_CATEGORIES, expand_legacy_categories, normalize_categories
 from .data_lock import DataLease
 
 
@@ -69,11 +69,13 @@ def read_settings(code):
     ):
         raise ValueError("定时备份配置无效，请在安装脚本重新设置")
     categories = value.get("categories")
-    if isinstance(categories, list) and "server_assets" in categories:
-        categories = [key for key in categories if key != "server_assets"]
-        if not categories:
-            value["enabled"] = False
-            categories = list(RECOMMENDED_CATEGORIES)
+    if isinstance(categories, list):
+        if "server_assets" in categories:
+            categories = [key for key in categories if key != "server_assets"]
+            if not categories:
+                value["enabled"] = False
+                categories = list(RECOMMENDED_CATEGORIES)
+        categories = expand_legacy_categories(categories)
     value["categories"] = normalize_categories(categories, value.get("include_command_outputs", False))
     value["archive_format"] = normalize_format(value.get("archive_format", "zip"))
     if value.get("include_command_outputs", False) != ("command_outputs" in value["categories"]):

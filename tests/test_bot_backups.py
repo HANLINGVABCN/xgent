@@ -133,7 +133,7 @@ def test_restoring_a_bot_backup_preserves_exact_local_environment(tmp_path, incl
 def test_environment_is_omitted_from_independent_parts_as_well_as_the_file(tmp_path):
     paths, service = instance(tmp_path)
     paths.env.write_text('BOT_TOKEN=secret\nAUTHORIZED_USER_ID=999\n')
-    exported = service.export(categories=['secrets', 'ai_config', 'app_settings'], include_environment=False)
+    exported = service.export(categories=['ai_providers', 'integration_keys', 'mcp_and_agent', 'bot_connection', 'web_access'], include_environment=False)
     with ArchiveReader(exported['path']) as archive:
         for member in archive.members:
             if member.name.startswith('backup_parts/'):

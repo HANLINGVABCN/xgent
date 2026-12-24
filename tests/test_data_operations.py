@@ -149,7 +149,7 @@ class DataOperationsTests(unittest.IsolatedAsyncioTestCase):
         self.ops.jobs.clear()
         self.assertEqual("failed", self.ops.status(saved["id"])["state"])
 
-    async def test_workbench_data_activate_blocks_secrets_and_app_settings(self):
+    async def test_workbench_data_activate_blocks_host_bound_and_runtime_categories(self):
         from xgent_app.workbench import Workbench, WorkbenchError
         wb = Workbench({
             "DATA_PATHS": self.paths,
@@ -160,9 +160,10 @@ class DataOperationsTests(unittest.IsolatedAsyncioTestCase):
         wb._data_operations = self.ops
         for payload in (
             {"id": "a" * 32, "confirm_replace": True},
-            {"id": "a" * 32, "confirm_replace": True, "categories": ["secrets"]},
-            {"id": "a" * 32, "confirm_replace": True, "categories": ["app_settings"]},
-            {"id": "a" * 32, "confirm_replace": True, "categories": ["ai_config", "secrets"]},
+            {"id": "a" * 32, "confirm_replace": True, "categories": ["bot_connection"]},
+            {"id": "a" * 32, "confirm_replace": True, "categories": ["web_access"]},
+            {"id": "a" * 32, "confirm_replace": True, "categories": ["runtime_state"]},
+            {"id": "a" * 32, "confirm_replace": True, "categories": ["ai_providers", "web_access"]},
             {"id": "a" * 32, "confirm_replace": True, "categories": ["env"]},
             {"id": "a" * 32, "confirm_replace": True, "categories": ["database"]},
         ):

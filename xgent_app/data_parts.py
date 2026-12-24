@@ -11,7 +11,7 @@ import uuid
 from contextlib import closing, nullcontext
 from pathlib import Path
 
-from .data_contents import PART_CATEGORIES
+from .data_contents import ENV_PART_CATEGORIES, LEGACY_PART_CATEGORIES, PART_CATEGORIES
 
 MAX_RECORD = 64 * 1024 * 1024
 SAMPLE_LIMIT = 64 * 1024
@@ -24,6 +24,9 @@ TABLES = {
     "usage_statistics": ("token_usage_stats",),
     "security_logs": ("unauthorized_access_logs", "channel_deadletter", "web_access_clients", "web_access_incidents"),
     "runtime_state": ("cli_relay_ops", "channel_outbox", "web_login_sessions", "web_session_migrations"),
+    "web_access": ("web_ip_rules",),
+}
+_LEGACY_TABLES = {
     "app_settings": ("web_ip_rules",),
 }
 AI_KEYS = {"active_provider", "default_model", "default_media_provider", "default_media_model",
@@ -31,12 +34,69 @@ AI_KEYS = {"active_provider", "default_model", "default_media_provider", "defaul
            "ai_request_timeout", "smart_match_threshold", "global_depth", "stream_timeout"}
 HISTORY_KEYS = {"current_chat_id", "telegram_conversation_id", "attachment_generation"}
 INTERNAL_KEYS = {"conversation_schema_version", "message_policy_migration", "message_policy_import_pending"}
+WEB_ACCESS_CONFIG_KEYS = {
+    "web_port", "web_enabled", "web_public_url", "web_access_policy",
+    "web_password_hash", "web_session_secret", "web_two_factor_secret",
+}
+WEB_ACCESS_CONFIG_PREFIXES = (
+    "web_auth_", "web_password_", "web_session_", "web_two_factor_", "web_ip_",
+)
+BOT_CONNECTION_ENV_KEYS = {
+    "BOT_TOKEN", "AUTHORIZED_USER_ID", "API_BASE_URL",
+    "XGENT_IP_MODE", "XGENT_SOCKS5_PROXY", "XGENT_HTTP_PROXY",
+    "XGENT_APP_ENTRY", "XGENT_DATA_DIR",
+    "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+}
+BOT_CONNECTION_ENV_PREFIXES = (
+    "TELEGRAM_", "LOCAL_API_", "XGENT_PROXY", "XGENT_BOT_",
+)
+WEB_ACCESS_ENV_KEYS = {
+    "WEB_PORT", "WEB_HOST", "WEB_ENABLED", "WEB_PUBLIC_URL", "WEB_ACCESS_POLICY",
+}
+WEB_ACCESS_ENV_PREFIXES = (
+    "WEB_PASSWORD", "WEB_SESSION", "WEB_AUTH_", "WEB_TWO_FACTOR", "WEB_IP_",
+)
+AI_ENV_PREFIXES = ("OPENAI_", "ANTHROPIC_", "GEMINI_", "MODEL_", "AI_")
 SECRET_KEY = re.compile(r"(?:^|_)(?:api_?key|key|secret|password|passwd|token|credential)(?:$|_)", re.I)
 IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,127}")
 ENV_KEY = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+PROVIDER_COLUMNS = ("name", "base_url", "api_key", "models", "api_format")
 
 
 def config_part(key):
+    if key in INTERNAL_KEYS:
+        return None
+    if key.startswith(("token_usage_", "usage_stats_")):
+        return "usage_statistics"
+    if key in WEB_ACCESS_CONFIG_KEYS or key.startswith(WEB_ACCESS_CONFIG_PREFIXES):
+        return "web_access"
+    if SECRET_KEY.search(key):
+        return "integration_keys"
+    if key.endswith(("_prompt", "_prompt_addon")) or key in {"global_prompt_addon", "unauthorized_reply_messages"}:
+        return "prompts"
+    if key in AI_KEYS or key.startswith(("model_", "discovered_model_", "ai_")):
+        return "ai_providers"
+    if key in {"conversation_running", "conversation_runs"} or key.startswith(("restart_", "last_idle_", "last_startup_", "runtime_")):
+        return "runtime_state"
+    if key in HISTORY_KEYS or key.startswith("conversation_"):
+        return "conversation_history"
+    return "mcp_and_agent"
+
+
+def env_part(key):
+    upper = key.upper()
+    if upper in BOT_CONNECTION_ENV_KEYS or upper.startswith(BOT_CONNECTION_ENV_PREFIXES):
+        return "bot_connection"
+    if upper in WEB_ACCESS_ENV_KEYS or upper.startswith(WEB_ACCESS_ENV_PREFIXES):
+        return "web_access"
+    if upper.startswith(AI_ENV_PREFIXES):
+        return "ai_providers"
+    if SECRET_KEY.search(key):
+        return "integration_keys"
+    return "mcp_and_agent"
+
+
+def _legacy_config_part(key):
     if key in INTERNAL_KEYS:
         return None
     if key.startswith(("token_usage_", "usage_stats_")):
@@ -54,10 +114,10 @@ def config_part(key):
     return "app_settings"
 
 
-def env_part(key):
+def _legacy_env_part(key):
     if SECRET_KEY.search(key):
         return "secrets"
-    if key.startswith(("OPENAI_", "ANTHROPIC_", "GEMINI_", "MODEL_", "AI_")):
+    if key.startswith(AI_ENV_PREFIXES):
         return "ai_config"
     return "app_settings"
 
@@ -146,8 +206,8 @@ class DataParts:
             env_path = self.root / ".env"
             env_exists = self._env_snapshot[0] if self._env_snapshot is not None else env_path.is_file()
             header = {"format": "xgent-part", "version": 1, "category": category, "tables": columns,
-                      "config": "config" in tables, "env": env_exists and category in ("secrets", "ai_config", "app_settings"),
-                      "providers": "providers" in tables and category in ("secrets", "ai_config"),
+                      "config": "config" in tables, "env": env_exists and category in ENV_PART_CATEGORIES,
+                      "providers": "providers" in tables and category == "ai_providers",
                       "schema_version": int(json.loads(version[0])) if version else 0}
             yield header
             if header["env"]:
@@ -161,12 +221,11 @@ class DataParts:
                         yield {"type": "config", "key": key, "value": value}
             if header["providers"]:
                 available = {row[1] for row in conn.execute("PRAGMA table_info(providers)")}
-                wanted = [name for name in ("name", "api_key") if name in available] if category == "secrets" else [
-                    name for name in ("name", "base_url", "models", "api_format") if name in available]
+                wanted = [name for name in PROVIDER_COLUMNS if name in available]
                 if "name" not in wanted:
                     raise ValueError("提供商表结构无效")
                 for row in conn.execute("SELECT " + ",".join(quote(name) for name in wanted) + " FROM providers ORDER BY name"):
-                    yield {"type": "provider", "values": dict(zip(wanted, row))}
+                    yield {"type": "provider", "values": {k: ("" if v is None else str(v)) for k, v in zip(wanted, row)}}
             for table, names in columns.items():
                 query = "SELECT " + ",".join(quote(name) for name in names) + " FROM " + quote(table)
                 if sample:
@@ -184,7 +243,7 @@ class DataParts:
         env_path = self.root / ".env"
         if env_path.is_symlink():
             raise ValueError("分类环境文件不能是符号链接")
-        # Use one environment snapshot across credential/AI/application parts.
+        # Use one environment snapshot across all environment-bearing parts.
         previous_snapshot = self._env_snapshot
         self._env_snapshot = ((env_path.is_file(), env_path.read_text(encoding="utf-8-sig") if env_path.is_file() else "")
                               if include_environment else (False, ""))
@@ -192,7 +251,7 @@ class DataParts:
             for category in categories:
                 target = directory / (category + ".jsonl")
                 with target.open("xb") as output:
-                    # Generated parts contain credentials. Protect before first write,
+                    # Generated parts may contain credentials. Protect before first write,
                     # including on Windows where chmod is not an ACL restriction.
                     from .data_bundles import protect
                     protect(target)
@@ -271,28 +330,18 @@ class DataParts:
                         config_by_cat[cat].append((key, value))
 
             # Pre-read providers once if needed.
-            provider_cols = (
-                {row[1] for row in conn.execute("PRAGMA table_info(providers)")}
-                if has_providers else set()
-            )
-            provider_rows_cache = {}
-            if has_providers and any(c in ("secrets", "ai_config") for c in categories):
-                for cat in ("secrets", "ai_config"):
-                    if cat not in categories:
-                        continue
-                    wanted = (
-                        [n for n in ("name", "api_key") if n in provider_cols]
-                        if cat == "secrets"
-                        else [n for n in ("name", "base_url", "models", "api_format") if n in provider_cols]
+            provider_rows_cache = []
+            if has_providers and "ai_providers" in categories:
+                provider_cols = {row[1] for row in conn.execute("PRAGMA table_info(providers)")}
+                wanted = [n for n in PROVIDER_COLUMNS if n in provider_cols]
+                if "name" not in wanted:
+                    raise ValueError("提供商表结构无效")
+                provider_rows_cache = [
+                    {k: ("" if v is None else str(v)) for k, v in zip(wanted, row)}
+                    for row in conn.execute(
+                        "SELECT " + ",".join(quote(n) for n in wanted) + " FROM providers ORDER BY name"
                     )
-                    if "name" not in wanted:
-                        raise ValueError("提供商表结构无效")
-                    provider_rows_cache[cat] = [
-                        dict(zip(wanted, row))
-                        for row in conn.execute(
-                            "SELECT " + ",".join(quote(n) for n in wanted) + " FROM providers ORDER BY name"
-                        )
-                    ]
+                ]
 
             # Single dbstat GROUP BY scan across the entire database instead of one full scan per table.
             dbstat_sizes = None
@@ -314,8 +363,8 @@ class DataParts:
                 header = {
                     "format": "xgent-part", "version": 1, "category": category, "tables": columns,
                     "config": has_config,
-                    "env": env_exists and category in ("secrets", "ai_config", "app_settings"),
-                    "providers": has_providers and category in ("secrets", "ai_config"),
+                    "env": env_exists and category in ENV_PART_CATEGORIES,
+                    "providers": has_providers and category == "ai_providers",
                     "schema_version": schema_version,
                 }
                 count, size, samples = 0, 0, bytearray()
@@ -337,7 +386,7 @@ class DataParts:
                 for key, value in config_by_cat.get(category, ()):
                     _feed({"type": "config", "key": key, "value": value})
                 if header["providers"]:
-                    for values in provider_rows_cache.get(category, ()):
+                    for values in provider_rows_cache:
                         _feed({"type": "provider", "values": values})
                 if conn is not None:
                     for table, names in columns.items():
@@ -360,7 +409,35 @@ class DataParts:
         return results
 
 
+def _validate_header(record, category, *, legacy=False):
+    if (record.get("format") != "xgent-part" or record.get("version") != 1
+            or record.get("category") != category or not isinstance(record.get("tables"), dict)):
+        raise ValueError("分类备份头信息无效")
+    from .conversations import SCHEMA_VERSION
+    if type(record.get("schema_version")) is not int or not 0 <= record["schema_version"] <= SCHEMA_VERSION:
+        raise ValueError("分类数据库版本较新，请先升级 XGent")
+    allowed_tables = _LEGACY_TABLES.get(category, ()) if legacy else TABLES.get(category, ())
+    for name, columns in record["tables"].items():
+        if name not in allowed_tables or not isinstance(columns, list) or not columns:
+            raise ValueError("分类备份包含范围外数据表")
+        if len(columns) > 128 or len(columns) != len(set(columns)):
+            raise ValueError("分类备份列信息无效")
+        for column in columns:
+            quote(column)
+    for flag in ("env", "config", "providers"):
+        if type(record.get(flag)) is not bool:
+            raise ValueError("分类备份标记无效")
+    allowed_env = set(LEGACY_PART_CATEGORIES) if legacy else set(ENV_PART_CATEGORIES)
+    if record["env"] and category not in allowed_env:
+        raise ValueError("分类环境配置范围无效")
+    allowed_providers = {"secrets", "ai_config"} if legacy else {"ai_providers"}
+    if record["providers"] and category not in allowed_providers:
+        raise ValueError("分类提供商范围无效")
+
+
 def read_part(filename, category):
+    if category not in PART_CATEGORIES:
+        raise ValueError("未知的分类备份部分：" + str(category))
     with Path(filename).open("rb") as source:
         header = None
         for raw in iter(lambda: source.readline(MAX_RECORD + 1), b""):
@@ -371,26 +448,7 @@ def read_part(filename, category):
                 raise ValueError("分类记录格式无效")
             if header is None:
                 header = record
-                if (record.get("format") != "xgent-part" or record.get("version") != 1
-                        or record.get("category") != category or not isinstance(record.get("tables"), dict)):
-                    raise ValueError("分类备份头信息无效")
-                from .conversations import SCHEMA_VERSION
-                if type(record.get("schema_version")) is not int or not 0 <= record["schema_version"] <= SCHEMA_VERSION:
-                    raise ValueError("分类数据库版本较新，请先升级 XGent")
-                for name, columns in record["tables"].items():
-                    if name not in TABLES.get(category, ()) or not isinstance(columns, list) or not columns:
-                        raise ValueError("分类备份包含范围外数据表")
-                    if len(columns) > 128 or len(columns) != len(set(columns)):
-                        raise ValueError("分类备份列信息无效")
-                    for column in columns:
-                        quote(column)
-                for flag in ("env", "config", "providers"):
-                    if type(record.get(flag)) is not bool:
-                        raise ValueError("分类备份标记无效")
-                if record["env"] and category not in {"secrets", "ai_config", "app_settings"}:
-                    raise ValueError("分类环境配置范围无效")
-                if record["providers"] and category not in {"secrets", "ai_config"}:
-                    raise ValueError("分类提供商范围无效")
+                _validate_header(record, category, legacy=False)
             else:
                 kind = record.get("type")
                 if kind in {"config", "env"}:
@@ -401,6 +459,54 @@ def read_part(filename, category):
                         if not header["env"] or not ENV_KEY.fullmatch(key) or env_part(key) != category or (value is not None and not isinstance(value, str)):
                             raise ValueError("环境配置超出所选分类")
                     elif not header["config"] or config_part(key) != category or not isinstance(value, str):
+                        raise ValueError("数据库配置超出所选分类")
+                elif kind == "provider":
+                    values = record.get("values")
+                    allowed = set(PROVIDER_COLUMNS)
+                    if (not header["providers"] or not isinstance(values, dict) or not isinstance(values.get("name"), str) or not values["name"]
+                            or len(values["name"]) > 1024
+                            or set(values) - allowed or any(not isinstance(value, str) for value in values.values())):
+                        raise ValueError("提供商记录超出所选分类")
+                    if "base_url" not in values and "api_key" not in values:
+                        raise ValueError("提供商记录不完整")
+                elif kind == "row":
+                    table, values = record.get("table"), record.get("values")
+                    if table not in header["tables"] or not isinstance(values, list) or len(values) != len(header["tables"][table]):
+                        raise ValueError("数据表记录与分类清单不一致")
+                    for value in values:
+                        decode(value)
+                else:
+                    raise ValueError("分类备份包含未知记录")
+            yield record
+        if header is None:
+            raise ValueError("分类备份为空")
+
+
+def read_legacy_part(filename, category):
+    """Validate and stream a legacy v2 part file (secrets / ai_config / app_settings)."""
+    if category not in LEGACY_PART_CATEGORIES:
+        raise ValueError("未知的旧版分类部分：" + str(category))
+    with Path(filename).open("rb") as source:
+        header = None
+        for raw in iter(lambda: source.readline(MAX_RECORD + 1), b""):
+            if len(raw) > MAX_RECORD:
+                raise ValueError("分类记录过大")
+            record = json.loads(raw)
+            if not isinstance(record, dict):
+                raise ValueError("分类记录格式无效")
+            if header is None:
+                header = record
+                _validate_header(record, category, legacy=True)
+            else:
+                kind = record.get("type")
+                if kind in {"config", "env"}:
+                    key, value = record.get("key"), record.get("value")
+                    if not isinstance(key, str) or len(key) > 256:
+                        raise ValueError("配置项名称无效")
+                    if kind == "env":
+                        if not header["env"] or not ENV_KEY.fullmatch(key) or _legacy_env_part(key) != category or (value is not None and not isinstance(value, str)):
+                            raise ValueError("环境配置超出所选分类")
+                    elif not header["config"] or _legacy_config_part(key) != category or not isinstance(value, str):
                         raise ValueError("数据库配置超出所选分类")
                 elif kind == "provider":
                     values = record.get("values")
@@ -426,9 +532,122 @@ def read_part(filename, category):
             raise ValueError("分类备份为空")
 
 
+def materialize_legacy_parts(parts_dir):
+    """Transparently re-partition legacy v2 part files (secrets/ai_config/app_settings) into v3 parts.
+
+    Returns the list of newly materialized v3 category IDs. Safe and idempotent.
+    """
+    parts_dir = Path(parts_dir)
+    if not parts_dir.is_dir():
+        return []
+    present = {cat: parts_dir / (cat + ".jsonl") for cat in LEGACY_PART_CATEGORIES
+               if (parts_dir / (cat + ".jsonl")).is_file()}
+    if not present:
+        return []
+
+    target_cats = ("ai_providers", "integration_keys", "mcp_and_agent", "bot_connection", "web_access")
+    buckets = {
+        cat: {"env": False, "config": False, "providers": False, "tables": {}, "schema_version": 0,
+              "env_records": [], "config_records": [], "rows": []}
+        for cat in target_cats
+    }
+    providers_by_name = {}
+    has_ai_config = "ai_config" in present
+    has_secrets = "secrets" in present
+    has_app_settings = "app_settings" in present
+    max_schema = 0
+
+    for legacy_cat in ("ai_config", "app_settings", "secrets"):
+        if legacy_cat not in present:
+            continue
+        stream = read_legacy_part(present[legacy_cat], legacy_cat)
+        header = next(stream)
+        max_schema = max(max_schema, header.get("schema_version", 0))
+        if legacy_cat == "ai_config":
+            buckets["ai_providers"]["env"] = buckets["ai_providers"]["env"] or header["env"]
+            buckets["ai_providers"]["config"] = buckets["ai_providers"]["config"] or header["config"]
+            buckets["ai_providers"]["providers"] = buckets["ai_providers"]["providers"] or header["providers"]
+        elif legacy_cat == "secrets":
+            for tcat in ("integration_keys", "bot_connection", "web_access"):
+                buckets[tcat]["env"] = buckets[tcat]["env"] or header["env"]
+            for tcat in ("integration_keys", "web_access"):
+                buckets[tcat]["config"] = buckets[tcat]["config"] or header["config"]
+            if header["providers"]:
+                buckets["ai_providers"]["providers"] = True
+        elif legacy_cat == "app_settings":
+            for tcat in ("mcp_and_agent", "bot_connection", "web_access"):
+                buckets[tcat]["env"] = buckets[tcat]["env"] or header["env"]
+            for tcat in ("mcp_and_agent", "web_access"):
+                buckets[tcat]["config"] = buckets[tcat]["config"] or header["config"]
+            for tname, cols in header.get("tables", {}).items():
+                if tname in TABLES.get("web_access", ()):
+                    buckets["web_access"]["tables"][tname] = cols
+
+        for record in stream:
+            kind = record.get("type")
+            if kind == "env":
+                tcat = env_part(record["key"])
+                if tcat in buckets:
+                    buckets[tcat]["env"] = True
+                    buckets[tcat]["env_records"].append(record)
+            elif kind == "config":
+                tcat = config_part(record["key"])
+                if tcat in buckets:
+                    buckets[tcat]["config"] = True
+                    buckets[tcat]["config_records"].append(record)
+            elif kind == "provider":
+                vals = record["values"]
+                name = vals["name"]
+                merged = providers_by_name.setdefault(name, {"name": name})
+                merged.update(vals)
+                buckets["ai_providers"]["providers"] = True
+            elif kind == "row":
+                if record["table"] in TABLES.get("web_access", ()):
+                    buckets["web_access"]["rows"].append(record)
+
+    from .data_bundles import protect
+    created = []
+    for cat in target_cats:
+        target = parts_dir / (cat + ".jsonl")
+        if target.exists():
+            continue
+        b = buckets[cat]
+        has_records = bool(b["env_records"] or b["config_records"] or b["rows"] or (cat == "ai_providers" and providers_by_name))
+        covered = (
+            (cat == "ai_providers" and (has_ai_config or bool(providers_by_name) or bool(b["env_records"])))
+            or (cat == "integration_keys" and has_secrets and (has_records or b["config"] or b["env"]))
+            or (cat == "mcp_and_agent" and has_app_settings)
+            or (cat == "bot_connection" and (has_records or (has_secrets and b["env"]) or (has_app_settings and b["env"])))
+            or (cat == "web_access" and (has_records or bool(b["tables"]) or (has_secrets and b["config"]) or (has_app_settings and b["config"])))
+        )
+        if not covered:
+            continue
+        header = {
+            "format": "xgent-part", "version": 1, "category": cat,
+            "tables": b["tables"], "config": b["config"], "env": b["env"],
+            "providers": b["providers"] if cat == "ai_providers" else False,
+            "schema_version": max_schema,
+        }
+        with target.open("xb") as output:
+            protect(target)
+            output.write(line(header))
+            for rec in b["env_records"]:
+                output.write(line(rec))
+            for rec in b["config_records"]:
+                output.write(line(rec))
+            if cat == "ai_providers" and header["providers"]:
+                for name in sorted(providers_by_name):
+                    output.write(line({"type": "provider", "values": providers_by_name[name]}))
+            for rec in b["rows"]:
+                output.write(line(rec))
+        created.append(cat)
+    return created
+
+
 def part_summary(filename, category):
+    stream = read_legacy_part(filename, category) if category in LEGACY_PART_CATEGORIES else read_part(filename, category)
     count, names, header = 0, [], None
-    for record in read_part(filename, category):
+    for record in stream:
         if header is None:
             header = record
         else:
@@ -460,44 +679,61 @@ def apply_database(conn, files):
                     conn.execute("DELETE FROM config WHERE key=?", (key,))
         if header["providers"] and "providers" not in existing:
             raise ValueError("当前实例尚未初始化提供商数据库")
-        if header["providers"] and category == "secrets":
-            conn.execute("UPDATE providers SET api_key='' ")
-        if header["providers"] and category == "ai_config":
-            names = {record["values"]["name"] for record in read_part(files[category], category)
-                     if record.get("type") == "provider"}
-            for name, api_key in list(conn.execute("SELECT name,api_key FROM providers")):
-                if name not in names:
-                    if api_key and "secrets" not in files:
-                        # Credentials belong to an unselected category. Keep only
-                        # their identity, but remove obsolete AI connection data.
-                        conn.execute("UPDATE providers SET base_url='',models='[]',api_format='openai' WHERE name=?", (name,))
-                    else:
-                        conn.execute("DELETE FROM providers WHERE name=?", (name,))
-    # Configuration precedes credentials so matching providers exist when both are selected.
-    order = sorted(files, key=lambda category: category == "secrets")
-    for category in order:
+
+    for category in files:
+        provider_records = []
         for record in read_part(files[category], category):
             kind = record.get("type")
             if kind == "config":
                 conn.execute("DELETE FROM config WHERE key=?", (record["key"],))
                 conn.execute("INSERT INTO config(key,value) VALUES(?,?)", (record["key"], record["value"]))
             elif kind == "provider":
-                values = record["values"]
-                name = values["name"]
-                current = conn.execute("SELECT api_key FROM providers WHERE name=?", (name,)).fetchone()
-                if category == "secrets":
-                    if current is None:
-                        raise ValueError("密钥对应的提供商不存在：" + name + "；请同时勾选 AI 与模型配置")
-                    conn.execute("UPDATE providers SET api_key=? WHERE name=?", (values.get("api_key", ""), name))
-                else:
-                    api_key = current[0] if current else ""
-                    conn.execute("INSERT OR REPLACE INTO providers(name,base_url,api_key,models,api_format) VALUES(?,?,?,?,?)",
-                        (name, values.get("base_url", ""), api_key, values.get("models", "[]"), values.get("api_format", "openai")))
+                provider_records.append(record["values"])
             elif kind == "row":
                 table = record["table"]
                 columns = headers[category]["tables"][table]
                 sql = "INSERT INTO " + quote(table) + "(" + ",".join(quote(column) for column in columns) + ") VALUES(" + ",".join("?" for _ in columns) + ")"
                 conn.execute(sql, [decode(value) for value in record["values"]])
+
+        if category == "ai_providers" and headers[category]["providers"]:
+            has_base_url = any("base_url" in values for values in provider_records)
+            has_api_key = any("api_key" in values for values in provider_records)
+            if has_api_key and not has_base_url:
+                # Legacy secrets-only archive: update api_key for existing providers.
+                conn.execute("UPDATE providers SET api_key=''")
+                for values in provider_records:
+                    name = values["name"]
+                    current = conn.execute("SELECT api_key FROM providers WHERE name=?", (name,)).fetchone()
+                    if current is None:
+                        raise ValueError("密钥对应的提供商不存在：" + name + "；请同时勾选 AI 提供商配置")
+                    conn.execute("UPDATE providers SET api_key=? WHERE name=?", (values.get("api_key", ""), name))
+            elif has_base_url and not has_api_key:
+                # Legacy ai_config-only archive: preserve existing api_key where possible.
+                names = {values["name"] for values in provider_records}
+                for name, api_key in list(conn.execute("SELECT name,api_key FROM providers")):
+                    if name not in names:
+                        if api_key:
+                            conn.execute("UPDATE providers SET base_url='',models='[]',api_format='openai' WHERE name=?", (name,))
+                        else:
+                            conn.execute("DELETE FROM providers WHERE name=?", (name,))
+                for values in provider_records:
+                    name = values["name"]
+                    current = conn.execute("SELECT api_key FROM providers WHERE name=?", (name,)).fetchone()
+                    api_key = current[0] if current else ""
+                    conn.execute(
+                        "INSERT OR REPLACE INTO providers(name,base_url,api_key,models,api_format) VALUES(?,?,?,?,?)",
+                        (name, values.get("base_url", ""), api_key, values.get("models", "[]"), values.get("api_format", "openai")),
+                    )
+            else:
+                # Normal v3 full provider export (or merged v2 archive): replace providers with full URL, models, and api_key.
+                conn.execute("DELETE FROM providers")
+                for values in provider_records:
+                    conn.execute(
+                        "INSERT OR REPLACE INTO providers(name,base_url,api_key,models,api_format) VALUES(?,?,?,?,?)",
+                        (values["name"], values.get("base_url", ""), values.get("api_key", ""),
+                         values.get("models", "[]"), values.get("api_format", "openai")),
+                    )
+
     if "config" in existing and any(table in {"global_messages", "ui_messages", "cli_relay_ops", "channel_outbox", "channel_deadletter"}
                                     for header in headers.values() for table in header["tables"]):
         # Imported partitions may predate the message contract while the target
@@ -506,5 +742,5 @@ def apply_database(conn, files):
         conn.execute("DELETE FROM config WHERE key='message_policy_import_pending'")
         conn.execute("INSERT INTO config(key,value) VALUES(?,?)",
                      ('message_policy_import_pending', json.dumps(uuid.uuid4().hex)))
-    if 'app_settings' in headers and headers['app_settings']['config']:
+    if 'mcp_and_agent' in headers and headers['mcp_and_agent']['config']:
         conn.execute('INSERT OR IGNORE INTO config(key,value) VALUES(?,?)', ('agent_call_mode', json.dumps('fence')))

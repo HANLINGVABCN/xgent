@@ -271,6 +271,7 @@ class DataOperations:
             "ok": True,
             **settings,
             "selected_groups": selected_groups(settings["categories"]),
+            "recommended_categories": list(RECOMMENDED_CATEGORIES),
             "recommended_groups": selected_groups(RECOMMENDED_CATEGORIES),
             "group_specs": group_catalog_specs(),
             "category_specs": category_catalog_specs(),
@@ -385,6 +386,7 @@ class DataOperations:
             "group_specs": group_catalog_specs(),
             "category_specs": category_catalog_specs(),
             "category_labels": category_label_map(),
+            "recommended_categories": list(RECOMMENDED_CATEGORIES),
             "recommended_groups": selected_groups(RECOMMENDED_CATEGORIES),
         }
 

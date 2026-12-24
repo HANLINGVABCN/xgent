@@ -2,41 +2,78 @@
 from __future__ import annotations
 
 CATEGORIES = (
-    {"id": "secrets", "label": "密钥与登录凭据", "paths": (), "part": True, "sensitive": True,
-     "description": "Bot / 搜索 / Provider API 密钥、Web 密码；不包含模型配置或对话。"},
-    {"id": "ai_config", "label": "AI 与模型配置", "paths": (), "part": True,
-     "description": "提供商地址、模型列表、默认模型及推理参数；不包含 API 密钥。"},
-    {"id": "app_settings", "label": "应用与环境配置", "paths": (), "part": True,
-     "description": "非密钥环境变量、Web、Agent、外观等设置；不包含对话数据。"},
+    {"id": "ai_providers", "label": "AI 提供商与模型（含 API Key）", "paths": (), "part": True, "sensitive": True,
+     "description": "提供商地址、API 密钥、模型列表、默认模型及推理参数；跨机可安全完整导入。"},
+    {"id": "integration_keys", "label": "工具与扩展密钥", "paths": (), "part": True, "sensitive": True,
+     "description": "搜索 API Key（如 Tavily）、GitHub 更新 Token、MCP 凭据等扩展密钥；不含 Bot Token 与网页登录密码。"},
     {"id": "conversation_history", "label": "对话历史与上下文记忆", "paths": (), "part": True,
-     "description": "对话、分组、消息、上下文摘要及分支记录；不覆盖密钥和 AI 配置。"},
-    {"id": "memory", "label": "记忆文件", "paths": ("memory",)},
-    {"id": "prompts", "label": "提示词与命令黑名单", "paths": ("prompts",), "part": True},
-    {"id": "tasks", "label": "定时任务与执行记录", "paths": (), "part": True},
-    {"id": "usage_statistics", "label": "Token 用量统计", "paths": (), "part": True},
-    {"id": "security_logs", "label": "访问记录与通道死信", "paths": (), "part": True, "sensitive": True},
-    {"id": "private_skills", "label": "私有技能", "paths": ("skill-private",)},
-    {"id": "workspace", "label": "工作区文件", "paths": ("workspace",)},
-    {"id": "conversation_state", "label": "对话对象与独立工作区", "paths": ("xgent_storage/conversation_objects", "xgent_storage/conversation_workspaces")},
-    {"id": "uploads", "label": "上传附件", "paths": ("xgent_storage/uploads",)},
-    {"id": "generated_media", "label": "生成的媒体", "paths": ("xgent_storage/generated_media",)},
-    {"id": "exports", "label": "历史导出文件", "paths": ("xgent_storage/exports",)},
-    {"id": "attachment_versions", "label": "附件历史版本", "paths": ("xgent_storage/attachment_versions",)},
-    {"id": "command_outputs", "label": "命令完整输出", "paths": ("xgent_storage/command_outputs",)},
-    {"id": "settings", "label": "备份规则与路径映射", "paths": ("backup-schedule.json", "path-map.json")},
-    {"id": "runtime_state", "label": "待发送队列与运行状态", "paths": (), "part": True,
-     "advanced": True, "sensitive": True, "description": "高级恢复：旧队列可能再次发送消息，默认不选。"},
+     "description": "对话、分组、消息、上下文摘要及分支记录。"},
+    {"id": "memory", "label": "记忆文件", "paths": ("memory",),
+     "description": "长期记忆目录 memory/ 中的 Markdown 记忆文件。"},
+    {"id": "conversation_state", "label": "对话对象与独立工作区", "paths": ("xgent_storage/conversation_objects", "xgent_storage/conversation_workspaces"),
+     "description": "会话独立工作区与对话对象文件。"},
+    {"id": "prompts", "label": "提示词与命令黑名单", "paths": ("prompts",), "part": True,
+     "description": "prompts/ 目录文件、系统提示词附加项与未授权回复文案。"},
+    {"id": "private_skills", "label": "私有技能", "paths": ("skill-private",),
+     "description": "skill-private/ 下的自定义私有技能与脚本。"},
+    {"id": "mcp_and_agent", "label": "MCP 与 Agent / 外观偏好", "paths": (), "part": True,
+     "description": "MCP 服务列表、Agent 运行参数、技能开关、流式与界面外观偏好；不含 Web 端口与登录配置。"},
+    {"id": "tasks", "label": "定时任务与执行记录", "paths": (), "part": True,
+     "description": "定时触发任务、执行历史及会话任务记录。"},
+    {"id": "usage_statistics", "label": "Token 用量统计", "paths": (), "part": True,
+     "description": "历史 Token 消耗统计与重置记录。"},
+    {"id": "settings", "label": "备份规则与路径映射", "paths": ("backup-schedule.json", "path-map.json"),
+     "description": "定时备份计划与迁移路径映射文件。"},
+    {"id": "workspace", "label": "工作区文件", "paths": ("workspace",),
+     "description": "全局工作区 workspace/ 目录下的文件。"},
+    {"id": "uploads", "label": "上传附件", "paths": ("xgent_storage/uploads",),
+     "description": "用户上传的图片与文件附件。"},
+    {"id": "generated_media", "label": "生成的媒体", "paths": ("xgent_storage/generated_media",),
+     "description": "AI 生成的图片、音频、视频等媒体文件。"},
+    {"id": "exports", "label": "历史导出文件", "paths": ("xgent_storage/exports",),
+     "description": "历史导出产生的归档文件。"},
+    {"id": "attachment_versions", "label": "附件历史版本", "paths": ("xgent_storage/attachment_versions",),
+     "description": "附件修改产生的历史版本文件。"},
+    {"id": "command_outputs", "label": "命令完整输出", "paths": ("xgent_storage/command_outputs",),
+     "description": "终端命令的完整输出存档，可能占用较多空间，默认不选。"},
+    {"id": "bot_connection", "label": "Bot 连接与网络环境", "paths": (), "part": True, "sensitive": True,
+     "description": "BOT_TOKEN、授权用户 ID、IP 出站/代理模式与本地 Bot API 等本机接入配置。"},
+    {"id": "web_access", "label": "Web 端口、登录密码与访问控制", "paths": (), "part": True, "sensitive": True,
+     "description": "Web 监听端口、开关、公网地址、登录密码、会话密钥、2FA 与 IP 访问规则。"},
+    {"id": "security_logs", "label": "访问记录与通道死信", "paths": (), "part": True, "sensitive": True,
+     "description": "未授权访问记录、客户端历史、安全事件与通道死信。"},
+    {"id": "runtime_state", "label": "运行队列与登录会话", "paths": (), "part": True,
+     "advanced": True, "sensitive": True,
+     "description": "待发送队列、CLI 同步队列与当前 Web 登录会话；恢复会清掉当前登录态并可能重发旧消息，默认不选。"},
     {"id": "env", "label": "完整环境文件 .env（高级）", "paths": (".env",), "sensitive": True,
-     "advanced": True, "conflicts": ("secrets", "ai_config", "app_settings"),
-     "description": "整份替换 .env；与独立密钥、环境配置选项互斥。"},
+     "advanced": True,
+     "conflicts": ("ai_providers", "integration_keys", "mcp_and_agent", "bot_connection", "web_access",
+                   "secrets", "ai_config", "app_settings"),
+     "description": "整份替换 .env；与独立环境配置选项互斥。"},
     {"id": "database", "label": "完整数据库（高级）", "paths": ("xgent_memory.db",), "sensitive": True,
-     "advanced": True, "conflicts": ("secrets", "ai_config", "app_settings", "conversation_history", "prompts", "tasks", "usage_statistics", "security_logs", "runtime_state"),
-     "description": "整库替换，包含密钥、AI 配置、对话、任务和统计；与独立数据库分类互斥。"},
+     "advanced": True,
+     "conflicts": ("ai_providers", "integration_keys", "mcp_and_agent", "bot_connection", "web_access",
+                   "conversation_history", "prompts", "tasks", "usage_statistics", "security_logs", "runtime_state",
+                   "secrets", "ai_config", "app_settings"),
+     "description": "整库替换，包含所有配置、密钥、对话、任务和统计；与独立数据库分类互斥。"},
 )
 CATEGORY_MAP = {item["id"]: item for item in CATEGORIES}
-# Only old archives may contain this category. New exports never accept it.
-ARCHIVE_CATEGORY_MAP = {**CATEGORY_MAP, "server_assets": {
-    "id": "server_assets", "label": "服务器资产配置", "paths": ("server_assets",), "sensitive": True}}
+
+# Legacy v2/v1 categories retained ONLY for verifying and transparently upgrading old archives.
+LEGACY_PART_CATEGORIES = ("secrets", "ai_config", "app_settings")
+LEGACY_CATEGORY_EXPANSION = {
+    "secrets": ("ai_providers", "integration_keys", "bot_connection", "web_access"),
+    "ai_config": ("ai_providers",),
+    "app_settings": ("mcp_and_agent", "bot_connection", "web_access"),
+}
+ARCHIVE_CATEGORY_MAP = {
+    **CATEGORY_MAP,
+    "server_assets": {"id": "server_assets", "label": "服务器资产配置", "paths": ("server_assets",), "sensitive": True},
+    "secrets": {"id": "secrets", "label": "密钥与登录凭据（旧版分类）", "paths": (), "part": True, "sensitive": True},
+    "ai_config": {"id": "ai_config", "label": "AI 与模型配置（旧版分类）", "paths": (), "part": True},
+    "app_settings": {"id": "app_settings", "label": "应用与环境配置（旧版分类）", "paths": (), "part": True},
+}
+
 # Keep old CLI/full-archive semantics stable. Web defaults use independent parts.
 DEFAULT_CATEGORIES = ("env", "database", "memory", "private_skills", "workspace",
                       "conversation_state", "uploads", "generated_media", "exports",
@@ -44,38 +81,57 @@ DEFAULT_CATEGORIES = ("env", "database", "memory", "private_skills", "workspace"
 RECOMMENDED_CATEGORIES = tuple(item["id"] for item in CATEGORIES
                                if not item.get("advanced") and item["id"] != "command_outputs")
 PART_CATEGORIES = tuple(item["id"] for item in CATEGORIES if item.get("part"))
-WEB_IMPORT_DISABLED_CATEGORIES = ("secrets", "app_settings")
+ENV_PART_CATEGORIES = ("ai_providers", "integration_keys", "mcp_and_agent", "bot_connection", "web_access")
+WEB_IMPORT_DISABLED_CATEGORIES = ("bot_connection", "web_access", "runtime_state")
 WEB_IMPORT_DISABLED_REASONS = {
-    "secrets": "会覆盖 Web 登录密码、会话密钥与 Bot Token，可能导致网页掉线或冲突；仅限服务器终端导入。",
-    "app_settings": "会覆盖 Web 监听端口、开关与访问策略，可能导致当前网页失联；仅限服务器终端导入。",
+    "bot_connection": "会覆盖本机 BOT_TOKEN、授权用户 ID 与网络代理模式，可能导致 Bot 冲突或出站异常；仅限服务器终端导入。",
+    "web_access": "会覆盖 Web 监听端口、开关、登录密码、2FA 与 IP 规则，可能导致当前网页失联；仅限服务器终端导入。",
+    "runtime_state": "会覆盖当前 Web 登录会话与待发送队列，导致当前网页掉线并可能重发旧消息；仅限服务器终端导入。",
 }
 PREVIEW_FILES = 200
 
-# The UI selects whole, disjoint groups. Archive parts remain independent so an
-# old or partial archive can restore only the members it actually contains.
+# 7 disjoint top-level groups covering all 21 selectable categories.
+# Both export and import expose groups AND individual sub-category toggles.
 BACKUP_GROUPS = (
-    {"id": "configuration", "label": "连接与应用配置", "categories": ("secrets", "ai_config", "app_settings", "settings"),
-     "description": "密钥、登录凭据、提供商与模型、应用设置及备份规则。"},
+    {"id": "ai", "label": "AI 提供商与扩展密钥", "categories": ("ai_providers", "integration_keys"),
+     "description": "AI 提供商地址、模型列表、API Key 及搜索/GitHub/MCP 扩展密钥；跨机可安全完整导入。"},
     {"id": "conversations", "label": "对话与记忆", "categories": ("conversation_history", "memory", "conversation_state"),
      "description": "对话消息、上下文记忆、分支、记忆文件和对话独立工作区。"},
-    {"id": "skills", "label": "提示词与私有技能", "categories": ("prompts", "private_skills"),
-     "description": "提示词、命令黑名单及私有技能文件。"},
-    {"id": "records", "label": "任务与统计记录", "categories": ("tasks", "usage_statistics", "security_logs"),
-     "description": "定时任务、执行记录、Token 统计、访问记录及通道死信。"},
-    {"id": "files", "label": "工作区与附件", "categories": ("workspace", "uploads", "generated_media", "exports", "attachment_versions"),
-     "description": "工作区、上传附件、生成媒体、历史导出文件和附件版本。"},
-    {"id": "command_outputs", "label": "命令完整输出", "categories": ("command_outputs",),
-     "description": "命令的完整输出存档，可能占用较多空间，默认不选。"},
-    {"id": "runtime_state", "label": "待发送队列与运行状态", "categories": ("runtime_state",), "advanced": True,
-     "description": "旧队列恢复后可能再次发送消息，默认不选。"},
+    {"id": "capabilities", "label": "提示词、技能与偏好", "categories": ("prompts", "private_skills", "mcp_and_agent"),
+     "description": "提示词、命令黑名单、私有技能、MCP 服务列表及 Agent / 外观偏好。"},
+    {"id": "records", "label": "任务、用量与备份规则", "categories": ("tasks", "usage_statistics", "settings"),
+     "description": "定时任务、执行记录、Token 统计及备份规则与路径映射。"},
+    {"id": "files", "label": "工作区与附件",
+     "categories": ("workspace", "uploads", "generated_media", "exports", "attachment_versions", "command_outputs"),
+     "description": "工作区、上传附件、生成媒体、历史导出、附件版本及命令完整输出（命令输出默认不选）。"},
+    {"id": "instance_access", "label": "本机部署与接入凭据", "categories": ("bot_connection", "web_access"),
+     "description": "绑定当前服务器的 Bot 连接、代理模式、Web 端口与登录鉴权；支持备份导出，网页导入锁定不可选。"},
+    {"id": "runtime_audit", "label": "安全日志与运行状态", "categories": ("security_logs", "runtime_state"),
+     "description": "安全访问记录、通道死信及运行队列/登录会话（运行状态默认不选且仅限终端导入）。"},
 )
 
 
+def expand_legacy_categories(categories):
+    """Expand retired v2 part IDs into their new v3 equivalents, preserving order."""
+    expanded = []
+    seen = set()
+    for item in categories:
+        targets = LEGACY_CATEGORY_EXPANSION.get(item, (item,))
+        for key in targets:
+            if key not in seen:
+                seen.add(key)
+                expanded.append(key)
+    return expanded
+
+
 def selected_groups(categories):
-    selected = set(categories)
+    selected = set(expand_legacy_categories(categories))
     for key in ("env", "database"):
         if key in selected:
-            selected.update(item for item in CATEGORY_MAP[key]["conflicts"] if item != "runtime_state")
+            selected.update(
+                item for item in CATEGORY_MAP[key]["conflicts"]
+                if item in CATEGORY_MAP and item != "runtime_state"
+            )
     return [group["id"] for group in BACKUP_GROUPS if selected.intersection(group["categories"])]
 
 
@@ -86,6 +142,7 @@ def group_catalog_specs():
             **spec,
             "categories": list(spec["categories"]),
             "sensitive": any(CATEGORY_MAP[k].get("sensitive") for k in spec["categories"]),
+            "web_import_disabled": all(k in WEB_IMPORT_DISABLED_CATEGORIES for k in spec["categories"]),
             "paths": list(dict.fromkeys(p for k in spec["categories"] for p in CATEGORY_MAP[k].get("paths", ()))),
         }
         for spec in BACKUP_GROUPS
@@ -93,7 +150,7 @@ def group_catalog_specs():
 
 
 def category_catalog_specs():
-    """Static selectable category metadata (zero disk/DB I/O) for instant UI paint."""
+    """Static selectable category metadata (zero disk/DB I/O) for instant initial UI paint."""
     return [
         {
             "id": item["id"],
@@ -117,6 +174,13 @@ def category_label_map():
 
 def grouped_inventory(rows, selected=(), *, importing=False):
     by_id = {row["id"]: row for row in rows}
+    expanded_selected = set(expand_legacy_categories(selected))
+    for key in ("env", "database"):
+        if key in expanded_selected:
+            expanded_selected.update(
+                item for item in CATEGORY_MAP[key]["conflicts"]
+                if item in CATEGORY_MAP and item != "runtime_state"
+            )
     choices = set(selected_groups(selected))
     result = []
     for spec in BACKUP_GROUPS:
@@ -124,12 +188,23 @@ def grouped_inventory(rows, selected=(), *, importing=False):
                    and (not importing or by_id[key].get("available", True))]
         if importing and not members:
             continue
+        selected_members = [row for row in members if row["id"] in expanded_selected]
         files = [file for row in members for file in row.get("files", ())]
-        group = {**spec, "categories": [row["id"] for row in members], "selected": spec["id"] in choices,
-                 "sensitive": any(row.get("sensitive") for row in members),
-                 "files": files[:PREVIEW_FILES],
-                 "files_truncated": len(files) > PREVIEW_FILES or any(row.get("files_truncated") for row in members),
-                 "size_is_estimate": any(row.get("size_is_estimate") for row in members)}
+        group = {
+            **spec,
+            "categories": [row["id"] for row in members],
+            "selected_categories": [row["id"] for row in selected_members],
+            "selected": spec["id"] in choices,
+            "all_selected": bool(members) and len(selected_members) == len(members),
+            "partial": 0 < len(selected_members) < len(members),
+            "sensitive": any(row.get("sensitive") for row in members),
+            "web_import_disabled": bool(members) and all(row["id"] in WEB_IMPORT_DISABLED_CATEGORIES for row in members),
+            "files": files[:PREVIEW_FILES],
+            "files_truncated": len(files) > PREVIEW_FILES or any(row.get("files_truncated") for row in members),
+            "size_is_estimate": any(row.get("size_is_estimate") for row in members),
+            "selected_size": sum(row.get("size", 0) for row in selected_members),
+            "selected_file_count": sum(row.get("file_count", 0) for row in selected_members),
+        }
         for key in ("size", "file_count", "current_size", "current_file_count"):
             group[key] = sum(row.get(key, 0) for row in members)
         for key in ("item_count", "current_item_count"):
@@ -157,7 +232,7 @@ def normalize_categories(value=None, outputs=False, *, for_restore=False):
 def category_for(name):
     if name.startswith("backup_parts/") and name.endswith(".jsonl"):
         category = name[len("backup_parts/"):-len(".jsonl")]
-        if category in PART_CATEGORIES:
+        if category in PART_CATEGORIES or category in LEGACY_PART_CATEGORIES:
             return category
     for item in ARCHIVE_CATEGORY_MAP.values():
         if any(name == prefix or name.startswith(prefix + "/") for prefix in item["paths"]):
@@ -186,8 +261,8 @@ def manifest_categories(manifest):
     selected = normalize_categories(outputs=manifest.get("include_command_outputs", False))
     if manifest.get("include_prompts") is True:
         selected.append("prompts")
-    if manifest.get('include_environment') is False and 'env' in selected:
-        selected.remove('env')
+    if manifest.get("include_environment") is False and "env" in selected:
+        selected.remove("env")
     if any(name == "server_assets" or name.startswith("server_assets/") for name in manifest.get("files", ())):
         selected.append("server_assets")
     return selected

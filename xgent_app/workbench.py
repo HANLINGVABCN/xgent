@@ -216,7 +216,7 @@ class Workbench(
                     selected = operations.request_categories(data, for_restore=True)
                     if not selected:
                         raise WorkbenchError(
-                            '网页导入请明确选择可导入分类（密钥与登录凭据、应用与环境配置仅限终端导入）',
+                            '网页导入请明确选择可导入分类（本机部署凭据与运行队列仅限终端导入）',
                             409,
                         )
                     blocked_ids = set(WEB_IMPORT_DISABLED_CATEGORIES) | {'env', 'database'}
@@ -224,7 +224,7 @@ class Workbench(
                     if blocked:
                         labels = '、'.join(CATEGORY_MAP[k]['label'] for k in blocked if k in CATEGORY_MAP)
                         raise WorkbenchError(
-                            f'{labels} 会覆盖当前实例的 Web 端口、访问策略或登录密钥，网页端不可导入；请登录服务器终端执行 ./install.sh（菜单 12 数据迁移）恢复。',
+                            f'{labels} 属于本机部署接入或运行会话数据，网页端不可导入；请登录服务器终端执行 ./install.sh（菜单 12 数据迁移）恢复。',
                             409,
                         )
                     self._estimate_cache.clear()

@@ -290,4 +290,4 @@ class FactorHttpTests(unittest.TestCase):
 class SecurityPartitionTests(unittest.TestCase):
     def test_factor_configuration_belongs_only_to_private_credentials(self):
         from xgent_app.data_parts import config_part
-        self.assertEqual('secrets', config_part(CONFIG_KEY))
+        self.assertEqual('web_access', config_part(CONFIG_KEY))
