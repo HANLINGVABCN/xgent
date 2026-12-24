@@ -9,7 +9,7 @@ from xgent_app.data_contents import BACKUP_GROUPS
 @pytest.mark.parametrize('theme',['light','dark'])
 def test_sparse_archive_lists_all_groups_and_only_restores_available_parts(browser_context,workspace_url,width,theme,tmp_path):
     page=browser_context.new_page();page.set_viewport_size({'width':width,'height':1000});page.emulate_media(reduced_motion='reduce')
-    records=backup_api(page,import_keys=['secrets','memory'])
+    records=backup_api(page,import_keys=['secrets','ai_config','memory'])
     page.on('dialog',lambda dialog:dialog.accept())
     open_backups(page,workspace_url['url']);page.evaluate('theme=>document.body.classList.toggle("dark",theme==="dark")',theme)
     page.locator('[data-archive-name="manual-fixture.zip"] .wb-backup-entry-select').click()
@@ -20,31 +20,36 @@ def test_sparse_archive_lists_all_groups_and_only_restores_available_parts(brows
     assert page.locator('[data-import-category]:disabled').count()==5
     for group in BACKUP_GROUPS:
         row=page.locator('[data-import-row="'+group['id']+'"]')
+        g_input=row.locator('[data-import-category]')
         if group['id'] in ('configuration','conversations'):
-            assert row.locator('input').is_enabled()
+            assert g_input.is_enabled()
         else:
-            assert row.locator('input').is_disabled() and not row.locator('input').is_checked()
+            assert g_input.is_disabled() and not g_input.is_checked()
             assert row.get_attribute('aria-disabled')=='true'
             assert row.locator('.wb-import-availability').inner_text()=='压缩包未包含'
     configuration=page.locator('[data-import-row=configuration]')
-    assert configuration.locator('[data-import-part-checkbox=secrets]').is_enabled()
-    assert configuration.locator('[data-import-part-checkbox=secrets]').is_checked()
-    assert configuration.locator('[data-import-part-checkbox=ai_config]').is_disabled()
-    assert '已包含' in configuration.locator('[data-import-part=secrets]').inner_text()
-    assert '未包含' in configuration.locator('[data-import-part=ai_config]').inner_text()
+    assert configuration.locator('[data-import-part-checkbox=secrets]').is_disabled()
+    assert not configuration.locator('[data-import-part-checkbox=secrets]').is_checked()
+    assert configuration.locator('[data-import-part-checkbox=app_settings]').is_disabled()
+    assert not configuration.locator('[data-import-part-checkbox=app_settings]').is_checked()
+    assert configuration.locator('[data-import-part-checkbox=ai_config]').is_enabled()
+    assert configuration.locator('[data-import-part-checkbox=ai_config]').is_checked()
+    assert '网页不可选' in configuration.locator('[data-import-part=secrets]').inner_text()
+    assert '已包含' in configuration.locator('[data-import-part=ai_config]').inner_text()
     page.get_by_role('button',name='全不选导入部分',exact=True).click()
     assert page.locator('[data-import-category]:checked').count()==0
     assert page.get_by_role('button',name='确认覆盖并导入',exact=True).is_disabled()
     page.get_by_role('button',name='全选可导入部分',exact=True).click()
     assert page.locator('[data-import-category]:checked').count()==2
     assert page.locator('[data-import-category]:disabled').count()==5
+    assert not configuration.locator('[data-import-part-checkbox=secrets]').is_checked()
     page.locator('.wb-backup-import-card').scroll_into_view_if_needed()
     assert page.locator('.wb-import-content-groups').evaluate('node=>node.scrollWidth<=node.clientWidth+1')
     page.screenshot(path=str(tmp_path/f'import-inventory-{width}-{theme}.png'))
     page.get_by_role('button',name='确认覆盖并导入',exact=True).click()
     page.get_by_text('导入完成，所覆盖的旧内容已清理。',exact=True).wait_for()
     data=next(data for resource,data in records if resource=='activate')
-    assert set(data['categories'])=={'secrets','memory'}
+    assert set(data['categories'])=={'ai_config','memory'}
     page.close()
 
 

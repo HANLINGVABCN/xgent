@@ -18,6 +18,7 @@ from .web_history import build_history_message
 from .ui_history import ui_record, hide_audit_record, is_hidden_telegram_shell_ui
 from .workbench_sources import owners as resource_owners, source_info, output_sources
 from .data_bundles import BundleError
+from .data_contents import CATEGORY_MAP, WEB_IMPORT_DISABLED_CATEGORIES
 from .data_operations import DataOperations
 from .workbench_common import (
     WorkbenchError,
@@ -212,6 +213,20 @@ class Workbench(
                 if resource == 'data/import/cancel' and method == 'POST':
                     return await operations.cancel_import(data)
                 if resource == 'data/activate' and method == 'POST':
+                    selected = operations.request_categories(data, for_restore=True)
+                    if not selected:
+                        raise WorkbenchError(
+                            '网页导入请明确选择可导入分类（密钥与登录凭据、应用与环境配置仅限终端导入）',
+                            409,
+                        )
+                    blocked_ids = set(WEB_IMPORT_DISABLED_CATEGORIES) | {'env', 'database'}
+                    blocked = [item for item in selected if item in blocked_ids]
+                    if blocked:
+                        labels = '、'.join(CATEGORY_MAP[k]['label'] for k in blocked if k in CATEGORY_MAP)
+                        raise WorkbenchError(
+                            f'{labels} 会覆盖当前实例的 Web 端口、访问策略或登录密钥，网页端不可导入；请登录服务器终端执行 ./install.sh（菜单 12 数据迁移）恢复。',
+                            409,
+                        )
                     self._estimate_cache.clear()
                     return await asyncio.to_thread(operations.activate, data)
                 if resource == 'data/status' and method == 'GET':

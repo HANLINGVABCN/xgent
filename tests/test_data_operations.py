@@ -148,3 +148,24 @@ class DataOperationsTests(unittest.IsolatedAsyncioTestCase):
         path.write_text(json.dumps(value))
         self.ops.jobs.clear()
         self.assertEqual("failed", self.ops.status(saved["id"])["state"])
+
+    async def test_workbench_data_activate_blocks_secrets_and_app_settings(self):
+        from xgent_app.workbench import Workbench, WorkbenchError
+        wb = Workbench({
+            "DATA_PATHS": self.paths,
+            "get_conversations": lambda: self.manager,
+            "BotMemoryDB": self.ops.ns["BotMemoryDB"],
+        })
+        wb._ready = True
+        wb._data_operations = self.ops
+        for payload in (
+            {"id": "a" * 32, "confirm_replace": True},
+            {"id": "a" * 32, "confirm_replace": True, "categories": ["secrets"]},
+            {"id": "a" * 32, "confirm_replace": True, "categories": ["app_settings"]},
+            {"id": "a" * 32, "confirm_replace": True, "categories": ["ai_config", "secrets"]},
+            {"id": "a" * 32, "confirm_replace": True, "categories": ["env"]},
+            {"id": "a" * 32, "confirm_replace": True, "categories": ["database"]},
+        ):
+            with self.assertRaises(WorkbenchError) as ctx:
+                await wb._handle_scoped("POST", "data/activate", payload)
+            self.assertEqual(409, ctx.exception.status)

@@ -44,6 +44,11 @@ DEFAULT_CATEGORIES = ("env", "database", "memory", "private_skills", "workspace"
 RECOMMENDED_CATEGORIES = tuple(item["id"] for item in CATEGORIES
                                if not item.get("advanced") and item["id"] != "command_outputs")
 PART_CATEGORIES = tuple(item["id"] for item in CATEGORIES if item.get("part"))
+WEB_IMPORT_DISABLED_CATEGORIES = ("secrets", "app_settings")
+WEB_IMPORT_DISABLED_REASONS = {
+    "secrets": "会覆盖 Web 登录密码、会话密钥与 Bot Token，可能导致网页掉线或冲突；仅限服务器终端导入。",
+    "app_settings": "会覆盖 Web 监听端口、开关与访问策略，可能导致当前网页失联；仅限服务器终端导入。",
+}
 PREVIEW_FILES = 200
 
 # The UI selects whole, disjoint groups. Archive parts remain independent so an
@@ -98,6 +103,8 @@ def category_catalog_specs():
             "advanced": bool(item.get("advanced")),
             "part": bool(item.get("part")),
             "paths": list(item.get("paths", ())),
+            "web_import_disabled": item["id"] in WEB_IMPORT_DISABLED_CATEGORIES,
+            "web_import_disabled_reason": WEB_IMPORT_DISABLED_REASONS.get(item["id"], ""),
         }
         for item in CATEGORIES
         if item["id"] not in ("env", "database")

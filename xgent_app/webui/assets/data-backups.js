@@ -5,6 +5,11 @@ const FORMAT_DEFAULTS=[
   {id:'tar.zst',label:'Zstd · 快速',description:'快速流式压缩，优先速度'},
   {id:'tar.xz',label:'XZ · 高压缩',description:'高压缩级别，优先体积，耗时更长'}
 ];
+const WEB_IMPORT_DISABLED_PARTS=new Set(['secrets','app_settings']);
+const WEB_IMPORT_DISABLED_REASONS={
+  secrets:'会覆盖 Web 登录密码、会话密钥与 Bot Token，可能导致网页掉线或冲突；仅限服务器终端导入。',
+  app_settings:'会覆盖 Web 监听端口、开关与访问策略，可能导致当前网页失联；仅限服务器终端导入。'
+};
 const PHASES={pending:'等待开始',snapshotting:'正在创建数据库快照',packing:'正在压缩',retrying:'文件发生变化，正在重试',verifying:'正在扫描并校验内容',verified:'扫描与校验通过',backing_up:'正在保存导入前自动备份',activating:'正在替换数据并清除旧内容',restarting:'正在切换并重启',starting:'正在启动服务',completed:'已完成',cancelled:'已取消扫描'};
 const store=(key,value)=>{try{if(value)sessionStorage.setItem(key,value);else sessionStorage.removeItem(key);}catch{}};
 const stored=key=>{try{return sessionStorage.getItem(key);}catch{return null;}};
@@ -283,62 +288,51 @@ export async function dataBackupCards({page,card,state={},dirtyForm=()=>{},viewM
       for(const [id,item] of staticPartSpecs)partNames.set(id,item.label);
       for(const [id,item] of availablePartById)partNames.set(id,item.label);
       const getPartMeta=id=>availablePartById.get(id)||staticPartSpecs.get(id)||estimatePartById.get(id)||{id,label:partNames.get(id)||id,description:'',paths:[]};
+      const isWebBlocked=id=>WEB_IMPORT_DISABLED_PARTS.has(id)||!!staticPartSpecs.get(id)?.web_import_disabled;
+      const webBlockedReason=id=>staticPartSpecs.get(id)?.web_import_disabled_reason||WEB_IMPORT_DISABLED_REASONS[id]||'会影响当前网页访问，仅限服务器终端导入。';
 
       const specList=categories.length?categories:(catalog.group_specs||[]);
       const assignedPartIds=new Set();
-      const rows=specList.map(spec=>{
-        const included=availableGroupsById.get(spec.id);availableGroupsById.delete(spec.id);
-        const allCats=(spec.categories||[]).slice();
+      const buildRow=(base,allCats)=>{
         allCats.forEach(id=>assignedPartIds.add(id));
         const availParts=allCats.map(id=>availablePartById.get(id)).filter(Boolean);
+        const selectableParts=availParts.filter(p=>!isWebBlocked(p.id));
+        const blockedParts=availParts.filter(p=>isWebBlocked(p.id));
         return {
-          ...spec,
-          ...(included||{}),
+          ...base,
           all_categories:allCats,
           available_parts:availParts,
-          categories:availParts.map(p=>p.id),
+          selectable_parts:selectableParts,
+          blocked_parts:blockedParts,
+          categories:selectableParts.map(p=>p.id),
           available:availParts.length>0,
+          selectable:selectableParts.length>0,
           file_count:availParts.reduce((s,p)=>s+(p.file_count||0),0),
           size:availParts.reduce((s,p)=>s+(p.size||0),0),
         };
+      };
+      const rows=specList.map(spec=>{
+        const included=availableGroupsById.get(spec.id);availableGroupsById.delete(spec.id);
+        return buildRow({...spec,...(included||{})},(spec.categories||[]).slice());
       });
       for(const extra of availableGroupsById.values()){
         const allCats=(extra.categories||[]).filter(id=>id!=='env'&&id!=='database');
-        allCats.forEach(id=>assignedPartIds.add(id));
-        const availParts=allCats.map(id=>availablePartById.get(id)).filter(Boolean);
-        rows.push({
-          ...extra,
-          all_categories:allCats,
-          available_parts:availParts,
-          categories:availParts.map(p=>p.id),
-          available:availParts.length>0,
-          file_count:availParts.reduce((s,p)=>s+(p.file_count||0),0),
-          size:availParts.reduce((s,p)=>s+(p.size||0),0),
-        });
+        rows.push(buildRow(extra,allCats));
       }
       for(const [id,part] of availablePartById){
         if(assignedPartIds.has(id))continue;
-        rows.push({
-          id,
-          label:part.label||id,
-          description:part.description||'',
-          sensitive:!!part.sensitive,
-          all_categories:[id],
-          available_parts:[part],
-          categories:[id],
-          available:true,
-          file_count:part.file_count||0,
-          size:part.size||0,
-        });
+        rows.push(buildRow({id,label:part.label||id,description:part.description||'',sensitive:!!part.sensitive},[id]));
       }
 
       const availableRows=rows.filter(item=>item.available);
-      const allAvailableParts=availableRows.flatMap(item=>item.available_parts);
-      const availablePartIds=new Set(allAvailableParts.map(p=>p.id));
+      const selectableRows=rows.filter(item=>item.selectable);
+      const allSelectableParts=selectableRows.flatMap(item=>item.selectable_parts);
+      const allBlockedParts=availableRows.flatMap(item=>item.blocked_parts);
+      const selectablePartIds=new Set(allSelectableParts.map(p=>p.id));
       const initialRec=(Array.isArray(preview.recommended_categories)&&preview.recommended_categories.length)
-        ?preview.recommended_categories.filter(id=>availablePartIds.has(id))
-        :(preview.recommended_groups||[]).flatMap(gid=>{const g=availableRows.find(r=>r.id===gid);return g?g.categories:[];});
-      const defaultSelected=new Set(initialRec.length?initialRec:allAvailableParts.filter(p=>!p.advanced).map(p=>p.id));
+        ?preview.recommended_categories.filter(id=>selectablePartIds.has(id))
+        :(preview.recommended_groups||[]).flatMap(gid=>{const g=selectableRows.find(r=>r.id===gid);return g?g.selectable_parts.map(p=>p.id):[];});
+      const defaultSelected=new Set(initialRec.length?initialRec:allSelectableParts.filter(p=>!p.advanced).map(p=>p.id));
       const selectedParts=new Set(defaultSelected);
 
       const groupInputs=new Map(),partInputs=new Map(),groupAvailNodes=new Map();
@@ -346,7 +340,7 @@ export async function dataBackupCards({page,card,state={},dirtyForm=()=>{},viewM
       const warning=el('div',{class:'wb-backup-overwrite-warning',role:'note'},
         el('strong',{},'只覆盖勾选的小类；被导入分类中的旧内容会删除，未勾选的内容全部保留。'),
         warningText,
-        el('p',{},'可按大类一键全选，也可单独勾选任意小类。切换前自动备份；失败会尝试回滚。'));
+        el('p',{},'可按大类一键全选，也可单独勾选任意可导入小类；标有“不可选 · 仅限终端”的项无法在网页导入。切换前自动备份；失败会尝试回滚。'));
 
       function partDetailBlock(part){
         const hasCurrent=part.current_item_count!=null||part.current_file_count!=null||part.current_size!=null;
@@ -362,24 +356,24 @@ export async function dataBackupCards({page,card,state={},dirtyForm=()=>{},viewM
 
       const groups=el('div',{class:'wb-import-content-groups'});
       for(const item of rows){
-        const groupInput=el('input',{type:'checkbox',disabled:!item.available,'data-import-category':item.id,'aria-label':'导入 '+item.label});
+        const groupInput=el('input',{type:'checkbox',disabled:!item.selectable,'data-import-category':item.id,'aria-label':'导入 '+item.label});
         groupInputs.set(item.id,groupInput);
         groupInput.onchange=()=>{
-          if(!item.available)return;
+          if(!item.selectable)return;
           const checkAll=groupInput.checked;
-          for(const p of item.available_parts){
+          for(const p of item.selectable_parts){
             if(checkAll)selectedParts.add(p.id);
             else selectedParts.delete(p.id);
           }
           syncImport();
         };
 
-        const availNode=el('span',{class:'wb-import-availability'},item.available?'':'压缩包未包含');
+        const availNode=el('span',{class:'wb-import-availability'},item.selectable?'':(item.available?'网页不可选（仅限终端导入）':'压缩包未包含'));
         groupAvailNodes.set(item.id,availNode);
         const groupHead=el('div',{class:'wb-import-group-head'},
           el('div',{class:'wb-import-group-title'},
             el('strong',{},item.label),
-            item.sensitive&&item.available?el('span',{class:'wb-backup-sensitive'},'含敏感信息'):null),
+            item.sensitive&&item.selectable?el('span',{class:'wb-backup-sensitive'},'含敏感信息'):null),
           availNode);
 
         const isSingleSamePart=item.all_categories.length===1&&(getPartMeta(item.all_categories[0]).label===item.label);
@@ -387,8 +381,12 @@ export async function dataBackupCards({page,card,state={},dirtyForm=()=>{},viewM
         if(item.description)cardChildren.push(el('p',{class:'wb-note wb-import-group-desc'},item.description));
 
         if(isSingleSamePart){
-          const pid=item.all_categories[0],part=availablePartById.get(pid);
-          if(part){
+          const pid=item.all_categories[0],part=availablePartById.get(pid),blocked=isWebBlocked(pid);
+          if(part&&blocked){
+            cardChildren.push(el('div',{class:'wb-import-single-part','data-import-part':pid,'data-web-blocked':'true'},
+              el('p',{class:'wb-note wb-import-blocked-note'},'网页端不可选：'+webBlockedReason(pid)+' 请在服务器终端运行 ./install.sh（菜单 12 数据迁移）。'),
+              partDetailBlock(part)));
+          }else if(part){
             cardChildren.push(el('div',{class:'wb-import-single-part','data-import-part':pid},partDetailBlock(part)));
           }else{
             cardChildren.push(el('p',{class:'wb-note wb-import-group-desc','data-import-part':pid},'此压缩包未包含此项，无法选择导入。'));
@@ -398,28 +396,39 @@ export async function dataBackupCards({page,card,state={},dirtyForm=()=>{},viewM
           for(const pid of item.all_categories){
             const part=availablePartById.get(pid);
             const included=!!part;
+            const blocked=isWebBlocked(pid);
+            const canSelect=included&&!blocked;
             const meta=part||getPartMeta(pid);
-            const partInput=el('input',{type:'checkbox',checked:included&&selectedParts.has(pid),disabled:!included,'data-import-part-checkbox':pid,'aria-label':'导入 '+meta.label});
+            const partInput=el('input',{type:'checkbox',checked:canSelect&&selectedParts.has(pid),disabled:!canSelect,'data-import-part-checkbox':pid,'aria-label':'导入 '+meta.label});
             partInputs.set(pid,partInput);
             partInput.onchange=()=>{
-              if(included&&partInput.checked)selectedParts.add(pid);
+              if(canSelect&&partInput.checked)selectedParts.add(pid);
               else selectedParts.delete(pid);
               syncImport();
             };
             const metaSummary=included
               ?((part.file_count||0)+' 个文件 · '+bytes(part.size||0)+(part.item_count!=null?' · '+part.item_count+' 条记录':''))
               :'';
+            const stateLabel=blocked
+              ?(included?'网页不可选':'未包含 · 仅限终端')
+              :(included?'已包含':'未包含');
             const memberHead=el('div',{class:'wb-import-member-head'},
               el('label',{class:'wb-import-member-toggle'},
                 partInput,
                 el('span',{class:'wb-import-member-label'},meta.label),
-                meta.sensitive&&included?el('span',{class:'wb-backup-sensitive'},'敏感'):null),
+                blocked?el('span',{class:'wb-import-web-blocked-badge'},'不可选 · 仅限终端')
+                  :(meta.sensitive&&included?el('span',{class:'wb-backup-sensitive'},'敏感'):null)),
               el('div',{class:'wb-import-member-right'},
                 metaSummary?el('span',{class:'wb-import-member-meta'},metaSummary):null,
-                el('span',{class:'wb-import-member-state'},included?'已包含':'未包含')));
-            const memberRow=el('div',{class:'wb-import-member'+(included?'':' is-unavailable'),'data-import-part':pid,'aria-disabled':String(!included)},
+                el('span',{class:'wb-import-member-state'+(blocked?' is-blocked':'')},stateLabel)));
+            const memberClass='wb-import-member'+(blocked?' is-web-blocked':(included?'':' is-unavailable'));
+            const descNode=blocked
+              ?el('p',{class:'wb-note wb-import-member-desc wb-import-blocked-note'},
+                  '网页端不可选：'+webBlockedReason(pid)+' 如需恢复，请在服务器终端运行 ./install.sh（菜单 12 数据迁移）。')
+              :(meta.description&&included?el('p',{class:'wb-note wb-import-member-desc'},meta.description):null);
+            const memberRow=el('div',{class:memberClass,'data-import-part':pid,'data-web-blocked':blocked?'true':'false','aria-disabled':String(!canSelect)},
               memberHead,
-              meta.description&&included?el('p',{class:'wb-note wb-import-member-desc'},meta.description):null,
+              descNode,
               included?partDetailBlock(part):null);
             memberList.append(memberRow);
           }
@@ -433,14 +442,15 @@ export async function dataBackupCards({page,card,state={},dirtyForm=()=>{},viewM
         }
 
         const cardBox=el('div',{class:'wb-import-content-group'},...cardChildren);
-        groups.append(el('div',{class:'wb-import-select-row'+(item.available?'':' is-unavailable'),'data-import-row':item.id,'aria-disabled':String(!item.available)},groupInput,cardBox));
+        const rowClass='wb-import-select-row'+(item.selectable?'':(item.available?' is-web-blocked':' is-unavailable'));
+        groups.append(el('div',{class:rowClass,'data-import-row':item.id,'aria-disabled':String(!item.selectable)},groupInput,cardBox));
       }
 
       const activate=button('确认覆盖并导入',async()=>{
         if(activating||importId!==job.id)return;
         const effective=effectiveSelection();
         if(!effective.length)return;
-        const labels=allAvailableParts.filter(p=>selectedParts.has(p.id)).map(p=>p.label).join('、');
+        const labels=allSelectableParts.filter(p=>selectedParts.has(p.id)).map(p=>p.label).join('、');
         if(!confirm('将停止服务，并覆盖 '+labels+'。这些分类中的旧内容会删除，不会合并。切换前会自动备份旧数据，随后重启服务。确认导入？'))return;
         activating=true;activate.disabled=true;file.disabled=true;
         for(const input of groupInputs.values())input.disabled=true;
@@ -449,54 +459,72 @@ export async function dataBackupCards({page,card,state={},dirtyForm=()=>{},viewM
         catch(error){activating=false;file.disabled=false;importProgress.replaceChildren(message(error.message));syncImport();}
       },'danger');
 
-      function effectiveSelection(){return allAvailableParts.filter(p=>selectedParts.has(p.id)).map(p=>p.id);}
+      function effectiveSelection(){return allSelectableParts.filter(p=>selectedParts.has(p.id)).map(p=>p.id);}
       function syncImport(){
-        const selectedList=allAvailableParts.filter(p=>selectedParts.has(p.id));
+        const selectedList=allSelectableParts.filter(p=>selectedParts.has(p.id));
         let touchedGroups=0;
         for(const item of rows){
           const gInput=groupInputs.get(item.id);
           const row=groups.querySelector('[data-import-row="'+item.id+'"]');
           const availNode=groupAvailNodes.get(item.id);
-          const total=item.available_parts.length;
-          const checkedCount=item.available_parts.filter(p=>selectedParts.has(p.id)).length;
+          const total=item.selectable_parts.length;
+          const blockedCount=item.blocked_parts.length;
+          const checkedCount=item.selectable_parts.filter(p=>selectedParts.has(p.id)).length;
           if(checkedCount>0)touchedGroups++;
           const allChecked=total>0&&checkedCount===total;
           const partial=checkedCount>0&&checkedCount<total;
           gInput.checked=allChecked;
           gInput.indeterminate=partial;
-          gInput.disabled=activating||!item.available;
+          gInput.disabled=activating||!item.selectable;
           row.classList.toggle('is-selected',checkedCount>0);
           row.classList.toggle('is-partial',partial);
-          if(item.available){
-            const sizeText=item.file_count+' 个文件 · '+bytes(item.size);
-            availNode.textContent=item.all_categories.length>1
-              ?('已选 '+checkedCount+'/'+total+' 项 · '+sizeText)
-              :sizeText;
+          if(item.selectable){
+            const selFiles=item.selectable_parts.reduce((s,p)=>s+(p.file_count||0),0);
+            const selSize=item.selectable_parts.reduce((s,p)=>s+(p.size||0),0);
+            const sizeText=selFiles+' 个文件 · '+bytes(selSize);
+            if(blockedCount>0){
+              availNode.textContent='已选 '+checkedCount+'/'+total+' 项（'+blockedCount+' 项网页不可选） · '+sizeText;
+            }else{
+              availNode.textContent=item.all_categories.length>1
+                ?('已选 '+checkedCount+'/'+total+' 项 · '+sizeText)
+                :sizeText;
+            }
+          }else if(item.available&&blockedCount>0){
+            availNode.textContent='网页不可选（仅限终端导入）';
           }else{
             availNode.textContent='压缩包未包含';
           }
           for(const pid of item.all_categories){
             const pInput=partInputs.get(pid);
             if(!pInput)continue;
-            const included=availablePartById.has(pid);
-            pInput.checked=included&&selectedParts.has(pid);
-            pInput.disabled=activating||!included;
+            const canSelect=availablePartById.has(pid)&&!isWebBlocked(pid);
+            pInput.checked=canSelect&&selectedParts.has(pid);
+            pInput.disabled=activating||!canSelect;
             const mRow=row.querySelector('[data-import-part="'+pid+'"]');
             if(mRow)mRow.classList.toggle('is-selected',pInput.checked);
           }
         }
-        selectionSummary.textContent='已选导入 '+selectedList.length+' 项（'+touchedGroups+' 组） / 可导入 '+allAvailableParts.length+' 项 · '+bytes(selectedList.reduce((sum,p)=>sum+(p.size||0),0));
-        warningText.textContent=selectedList.length?'将覆盖：'+selectedList.map(p=>p.label).join('、'):'尚未选择导入部分；当前数据不会修改。';
+        selectionSummary.textContent='已选导入 '+selectedList.length+' 项（'+touchedGroups+' 组） / 网页可导入 '+allSelectableParts.length+' 项 · '+bytes(selectedList.reduce((sum,p)=>sum+(p.size||0),0));
+        warningText.textContent=selectedList.length
+          ?('将覆盖：'+selectedList.map(p=>p.label).join('、'))
+          :(allSelectableParts.length?'尚未选择导入部分；当前数据不会修改。':'此压缩包中的可用内容均仅限终端导入，无法在网页端导入；请在服务器终端运行 ./install.sh（菜单 12）。');
         activate.disabled=activating||!selectedList.length;
       }
 
-      const chooseAll=()=>{if(activating)return;selectedParts.clear();allAvailableParts.forEach(p=>selectedParts.add(p.id));syncImport();};
+      const chooseAll=()=>{if(activating)return;selectedParts.clear();allSelectableParts.forEach(p=>selectedParts.add(p.id));syncImport();};
       const chooseNone=()=>{if(activating)return;selectedParts.clear();syncImport();};
       const chooseDefault=()=>{if(activating)return;selectedParts.clear();defaultSelected.forEach(id=>selectedParts.add(id));syncImport();};
 
+      const summaryTitle=allBlockedParts.length
+        ?('网页可导入 '+allSelectableParts.length+' 项（'+selectableRows.length+' / '+rows.length+' 组）· '+allBlockedParts.length+' 项仅限终端 · 压缩包 '+bytes(preview.size))
+        :('可导入 '+allSelectableParts.length+' 项（'+selectableRows.length+' / '+rows.length+' 组） · 压缩包 '+bytes(preview.size));
+      const helperNote=allBlockedParts.length
+        ?'大类可一键全选/取消，也可逐个勾选下方小类；未包含的项置灰不可选；“密钥与登录凭据”“应用与环境配置”在网页端锁定不可选，如需恢复请在服务器终端执行 ./install.sh（菜单 12）。'
+        :'大类可一键全选/取消，也可逐个勾选下方小类；压缩包未包含的项置灰且不可选。';
+
       previewBox.replaceChildren(
         el('div',{class:'wb-import-summary'},
-          el('strong',{},'可导入 '+allAvailableParts.length+' 项（'+availableRows.length+' / '+rows.length+' 组） · 压缩包 '+bytes(preview.size)),
+          el('strong',{},summaryTitle),
           el('span',{class:'wb-tag'},(preview.archive_format||'ZIP').toUpperCase())),
         warning,
         el('div',{class:'wb-backup-section-head'},
@@ -505,7 +533,7 @@ export async function dataBackupCards({page,card,state={},dirtyForm=()=>{},viewM
             button('全选可导入部分',chooseAll),
             button('全不选导入部分',chooseNone),
             button('默认选择',chooseDefault))),
-        el('p',{class:'wb-note'},'大类可一键全选/取消，也可逐个勾选下方小类；压缩包未包含的项置灰且不可选。'),
+        el('p',{class:'wb-note'},helperNote),
         groups,
         selectionSummary,
         activate);

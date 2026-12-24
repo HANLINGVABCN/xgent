@@ -232,7 +232,7 @@ def test_import_posts_only_checked_parts(browser_context, workspace_url):
     page.get_by_role("button", name="确认覆盖并导入", exact=True).click()
     page.get_by_text("导入完成，所覆盖的旧内容已清理。", exact=True).wait_for()
     exported = next(data for resource, data in records if resource == "activate")
-    assert exported["categories"] == ["secrets", "ai_config"]
+    assert exported["categories"] == ["ai_config"]
     page.close()
 
 
@@ -269,7 +269,8 @@ def test_import_all_checks_every_group_without_duplicate_restore(browser_context
     page.get_by_role('button', name='全不选导入部分', exact=True).click()
     assert page.locator('[data-import-category]:checked').count() == 0
     page.get_by_role('button', name='全选可导入部分', exact=True).click()
-    count = len(grouped_inventory([item for item in CATEGORIES if item['id'] in keys], keys, importing=True))
+    web_selectable_keys = [k for k in keys if k not in {'env', 'database', 'secrets', 'app_settings'}]
+    count = len(grouped_inventory([item for item in CATEGORIES if item['id'] in web_selectable_keys], web_selectable_keys, importing=True))
     assert page.locator('[data-import-category]:checked').count() == count
     assert page.locator('[data-import-category]:disabled').count() == len(BACKUP_GROUPS)-count
     assert str(count)+' 组' in page.locator('.wb-import-selected-summary').inner_text()
@@ -277,7 +278,7 @@ def test_import_all_checks_every_group_without_duplicate_restore(browser_context
     page.get_by_role('button', name='确认覆盖并导入', exact=True).click()
     page.get_by_text('导入完成，所覆盖的旧内容已清理。', exact=True).wait_for()
     submitted = next(data['categories'] for resource, data in records if resource == 'activate')
-    assert set(submitted) == set(keys) - {'env','database'}
+    assert set(submitted) == set(web_selectable_keys)
     assert len(submitted) == len(set(submitted))
     page.close()
 
@@ -349,21 +350,26 @@ def test_real_api_all_categories_export_scan_and_upload(browser_context, workspa
 
 
 def test_import_allows_selecting_individual_subcategories_with_indeterminate_group(browser_context, workspace_url):
-    page = browser_context.new_page(); records = backup_api(page)
+    page = browser_context.new_page()
+    records = backup_api(page, import_keys=["secrets", "ai_config", "app_settings", "settings", "memory"])
     page.on("dialog", lambda dialog: dialog.accept())
     open_backups(page, workspace_url["url"])
     page.locator('[data-archive-name="manual-fixture.zip"] .wb-backup-entry-select').click()
     page.get_by_role("button", name="确认覆盖并导入", exact=True).wait_for()
-    # Both secrets and ai_config are exposed directly inside configuration group with own checkboxes
+    # secrets and app_settings are locked/disabled in Web UI; ai_config and settings are individually selectable
     secrets_cb = page.locator('[data-import-part-checkbox="secrets"]')
+    app_cb = page.locator('[data-import-part-checkbox="app_settings"]')
     ai_cb = page.locator('[data-import-part-checkbox="ai_config"]')
+    settings_cb = page.locator('[data-import-part-checkbox="settings"]')
     group_cb = page.locator('[data-import-category="configuration"]')
-    assert secrets_cb.is_visible() and secrets_cb.is_checked()
-    assert ai_cb.is_visible() and ai_cb.is_checked()
+    assert secrets_cb.is_visible() and secrets_cb.is_disabled() and not secrets_cb.is_checked()
+    assert app_cb.is_visible() and app_cb.is_disabled() and not app_cb.is_checked()
+    assert ai_cb.is_visible() and ai_cb.is_enabled() and ai_cb.is_checked()
+    assert settings_cb.is_visible() and settings_cb.is_enabled() and settings_cb.is_checked()
     assert group_cb.is_checked() and not group_cb.evaluate("el => el.indeterminate")
-    # Uncheck only secrets -> group becomes indeterminate (half-checked), ai_config stays checked
-    secrets_cb.uncheck()
-    assert not secrets_cb.is_checked() and ai_cb.is_checked()
+    # Uncheck only settings -> group becomes indeterminate (half-checked), ai_config stays checked
+    settings_cb.uncheck()
+    assert not settings_cb.is_checked() and ai_cb.is_checked()
     assert not group_cb.is_checked() and group_cb.evaluate("el => el.indeterminate")
     # Also uncheck memory via its own checkbox
     page.locator('[data-import-part-checkbox="memory"]').uncheck()
