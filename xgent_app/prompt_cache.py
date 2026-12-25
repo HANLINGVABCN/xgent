@@ -16,11 +16,31 @@ conversation prefix) while strictly respecting Anthropic API constraints:
 from __future__ import annotations
 
 import copy
+import hashlib
 from typing import Any, Dict, List, Optional, Tuple
 
 
 CACHE_CONTROL_EPHEMERAL: Dict[str, str] = {"type": "ephemeral"}
 MAX_CACHE_BREAKPOINTS = 4
+_DYNAMIC_SYSTEM_MARKERS = ("\n\n【用户记忆】\n", "\n\n【动态上下文】\n")
+
+
+def split_system_prompt_for_caching(system_prompt: str) -> Tuple[str, str]:
+    """Split a system prompt into ``(stable_prefix, volatile_suffix)``.
+
+    Keeping volatile sections (e.g. frequently updated user memories) after the
+    cached static prefix prevents memory updates from invalidating the entire
+    LLM prompt cache.
+    """
+    text = str(system_prompt or "")
+    best_idx = -1
+    for marker in _DYNAMIC_SYSTEM_MARKERS:
+        pos = text.find(marker)
+        if pos > 0 and (best_idx < 0 or pos < best_idx):
+            best_idx = pos
+    if best_idx < 0:
+        return text, ""
+    return text[:best_idx], text[best_idx:]
 
 _NON_CACHEABLE_BLOCK_TYPES = frozenset({"thinking", "redacted_thinking"})
 _CACHEABLE_BLOCK_TYPES = frozenset({
@@ -112,19 +132,33 @@ def apply_claude_prompt_cache(
             remaining -= 1
             added += 1
 
-    # 2. System prompt breakpoint.
+    # 2. System prompt breakpoint (keep static prefix cached separately from volatile memory suffix).
     system = body.get("system")
     if remaining > 0 and system:
         if isinstance(system, str) and system.strip():
             state["converted_system"] = True
             state["original_system"] = system
-            body["system"] = [
-                {
-                    "type": "text",
-                    "text": system,
-                    "cache_control": dict(CACHE_CONTROL_EPHEMERAL),
-                }
-            ]
+            stable_prefix, volatile_suffix = split_system_prompt_for_caching(system)
+            if volatile_suffix and stable_prefix.strip():
+                body["system"] = [
+                    {
+                        "type": "text",
+                        "text": stable_prefix,
+                        "cache_control": dict(CACHE_CONTROL_EPHEMERAL),
+                    },
+                    {
+                        "type": "text",
+                        "text": volatile_suffix,
+                    },
+                ]
+            else:
+                body["system"] = [
+                    {
+                        "type": "text",
+                        "text": system,
+                        "cache_control": dict(CACHE_CONTROL_EPHEMERAL),
+                    }
+                ]
             remaining -= 1
             added += 1
         elif isinstance(system, list):
@@ -289,3 +323,54 @@ def strip_claude_prompt_cache(
     cache_state["applied"] = False
     cache_state["breakpoints"] = 0
     return True
+
+
+def apply_openai_prompt_cache(
+    body: Dict[str, Any],
+    *,
+    conversation_id: Optional[str] = None,
+    system_prompt: str = "",
+) -> Dict[str, Any]:
+    """Attach a stable ``prompt_cache_key`` for OpenAI / Responses prefix caching."""
+    state: Dict[str, Any] = {"applied": False, "key": None}
+    if not isinstance(body, dict) or "prompt_cache_key" in body:
+        return state
+    stable_prefix, _ = split_system_prompt_for_caching(system_prompt)
+    seed = f"{conversation_id or 'default'}:{hashlib.sha256(stable_prefix.encode('utf-8')).hexdigest()[:16]}"
+    cache_key = "xgent-" + hashlib.sha256(seed.encode("utf-8")).hexdigest()[:24]
+    body["prompt_cache_key"] = cache_key
+    state["applied"] = True
+    state["key"] = cache_key
+    return state
+
+
+def is_openai_prompt_cache_rejection(
+    error_text: str,
+    cache_state: Optional[Dict[str, Any]] = None,
+) -> bool:
+    if not cache_state or not cache_state.get("applied"):
+        return False
+    lowered = str(error_text or "").lower()
+    return "prompt_cache_key" in lowered or ("unknown parameter" in lowered and "cache" in lowered)
+
+
+def strip_openai_prompt_cache(
+    body: Dict[str, Any],
+    cache_state: Optional[Dict[str, Any]],
+) -> bool:
+    if not cache_state or not cache_state.get("applied") or not isinstance(body, dict):
+        return False
+    body.pop("prompt_cache_key", None)
+    cache_state["applied"] = False
+    return True
+
+
+def build_gemini_stable_system_parts(system_prompt: str) -> List[Dict[str, str]]:
+    """Split Gemini ``systemInstruction.parts`` so static rules precede volatile memory."""
+    stable, volatile = split_system_prompt_for_caching(system_prompt)
+    parts: List[Dict[str, str]] = []
+    if stable:
+        parts.append({"text": stable})
+    if volatile:
+        parts.append({"text": volatile})
+    return parts or ([{"text": system_prompt}] if system_prompt else [])

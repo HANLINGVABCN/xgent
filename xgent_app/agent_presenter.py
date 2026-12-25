@@ -98,6 +98,36 @@ def build_mcp_presentation(result: Mapping[str, Any]) -> str:
     return f"{emoji} <b>Agent MCP</b>{target}\n{fold}"
 
 
+def build_memory_presentation(result: Mapping[str, Any]) -> str:
+    body = str(result.get("output") or result.get("notice") or "")
+    emoji = "🧠" if result.get("success") else "⚠️"
+    kind = str(result.get("kind") or "memory")
+    fold = fold_output_block(body, kind=kind, icon="🧠")
+    return f"{emoji} <b>Agent Memory</b>\n{fold}"
+
+
+def build_skill_presentation(result: Mapping[str, Any]) -> str:
+    body = str(result.get("output") or result.get("notice") or "")
+    emoji = "📚" if result.get("success") else "⚠️"
+    fold = fold_output_block(body, kind="load_skill", icon="📚")
+    return f"{emoji} <b>Agent Skill</b>\n{fold}"
+
+
+def build_browse_presentation(result: Mapping[str, Any]) -> str:
+    body = str(result.get("output") or result.get("notice") or "")
+    emoji = "🌍" if result.get("success") else "⚠️"
+    fold = fold_output_block(body, kind="browse_web", icon="🌍")
+    return f"{emoji} <b>Agent Browser</b>\n{fold}"
+
+
+def build_subagent_presentation(result: Mapping[str, Any]) -> str:
+    body = str(result.get("output") or result.get("notice") or "")
+    emoji = "🤖" if result.get("success") else "⚠️"
+    kind = str(result.get("kind") or "subagent")
+    fold = fold_output_block(body, kind=kind, icon="🤖")
+    return f"{emoji} <b>Agent Subagent</b>\n{fold}"
+
+
 def build_standard_operation_presentation(
     result: Mapping[str, Any],
 ) -> Optional[str]:
@@ -109,6 +139,16 @@ def build_standard_operation_presentation(
         "search": build_search_presentation,
         "fetch": build_fetch_presentation,
         "mcp": build_mcp_presentation,
+        "mcp_call": build_mcp_presentation,
+        "mcp_search": build_mcp_presentation,
+        "memory_search": build_memory_presentation,
+        "memory_upsert": build_memory_presentation,
+        "memory_delete": build_memory_presentation,
+        "recall_history": build_memory_presentation,
+        "load_skill": build_skill_presentation,
+        "browse_web": build_browse_presentation,
+        "spawn_subagent": build_subagent_presentation,
+        "subagent_status": build_subagent_presentation,
     }
     builder = builders.get(str(result.get("kind") or ""))
     detailed = builder(result) if builder is not None else None

@@ -15,6 +15,7 @@ from xgent_app.attachments import AttachmentContextError
 from xgent_app.media_response import current_media
 from xgent_app.media_response import reply as provider_reply
 from xgent_app.media_response import separate as separate_media
+from xgent_app.prompt_cache import build_gemini_stable_system_parts
 from xgent_app.thinking_display import observe as observe_thinking
 
 
@@ -48,7 +49,7 @@ class GeminiProviderMixin:
             "safetySettings": [dict(item) for item in cls._GEMINI_SAFETY_SETTINGS],
         }
         if system_prompt:
-            body["systemInstruction"] = {"parts": [{"text": system_prompt}]}
+            body["systemInstruction"] = {"parts": build_gemini_stable_system_parts(system_prompt)}
         thinking_params = cls._build_thinking_params('gemini', model, base_url, prov_name)
         cls._merge_thinking_params(body, thinking_params)
         cls._validate_conversation_request(body, history)

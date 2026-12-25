@@ -18,7 +18,11 @@ import contextlib
 from typing import Any, Awaitable, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 
-PARALLEL_READ_ONLY_TYPES = frozenset({"read", "grep", "intel", "search", "fetch"})
+PARALLEL_READ_ONLY_TYPES = frozenset({
+    "read", "grep", "intel", "search", "fetch",
+    "memory_search", "recall_history", "load_skill",
+    "browse_web", "mcp_search", "subagent_status",
+})
 DEFAULT_MAX_PARALLEL_READ_TOOLS = 5
 
 

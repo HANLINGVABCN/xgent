@@ -81,22 +81,53 @@ def reserved_output_tokens(limits: dict, max_tokens: int | None) -> int | None:
     return None
 
 
+def estimate_text_tokens(text: str) -> int:
+    """Estimate LLM token count accurately across CJK, code, and Latin text.
+
+    Raw UTF-8 byte counting overestimates Chinese text by 2-3x (3 bytes per char
+    vs ~1.25 tokens per CJK char) and overestimates ASCII by ~3-4x.  This fast
+    pure-Python heuristic stays conservative enough to protect context windows
+    while avoiding premature false rejections on Chinese conversations.
+    """
+    if not text:
+        return 0
+    cjk = 0
+    ascii_chars = 0
+    other = 0
+    for ch in text:
+        code = ord(ch)
+        if code < 128:
+            ascii_chars += 1
+        elif (
+            0x4E00 <= code <= 0x9FFF
+            or 0x3400 <= code <= 0x4DBF
+            or 0x3000 <= code <= 0x30FF
+            or 0xFF00 <= code <= 0xFFEF
+        ):
+            cjk += 1
+        else:
+            other += 1
+    # Conservative calibration: ~1.25 tok/CJK char, ~0.32 tok/ASCII char, ~1.4 tok/other
+    return max(1, math.ceil(cjk * 1.25 + ascii_chars * 0.32 + other * 1.4))
+
+
 def estimate_input_tokens(history: list, system_prompt: str, limits: dict) -> int:
-    # Without a provider tokenizer, UTF-8 bytes give a conservative text budget.
+    # Without a provider tokenizer, CJK/ASCII calibrated estimation gives a
+    # conservative budget without over-penalizing Chinese UTF-8 multi-byte text.
     # Images are estimated from their pixel patches; upstream remains authoritative.
     # Native documents/audio/video have unknown token costs and are not estimated.
-    tokens = len(system_prompt.encode("utf-8")) + 16
+    tokens = estimate_text_tokens(system_prompt) + 16
     for message in history:
         tokens += 16
         if message.get('native_calls'):
-            tokens += len(json.dumps(message['native_calls'], ensure_ascii=False).encode('utf-8'))
+            tokens += estimate_text_tokens(json.dumps(message['native_calls'], ensure_ascii=False))
         content = message.get("content")
         if isinstance(content, str):
-            tokens += len(content.encode("utf-8"))
+            tokens += estimate_text_tokens(content)
         elif isinstance(content, list):
             for part in content:
                 if part.get("type") == "text":
-                    tokens += len(str(part.get("text", "")).encode("utf-8"))
+                    tokens += estimate_text_tokens(str(part.get("text", "")))
                 elif part.get("type") == "image":
                     width, height = part.get("width") or 1024, part.get("height") or 1024
                     tokens += limits.get(
@@ -139,7 +170,7 @@ def validate_request_body(body: dict, history: list) -> None:
                       if native else "Full input conservative estimate")
     tokens = estimate_input_tokens(history, history.system_prompt, limits)
     if body.get('tools'):
-        tokens += len(json.dumps(body['tools'], ensure_ascii=False).encode('utf-8'))
+        tokens += estimate_text_tokens(json.dumps(body['tools'], ensure_ascii=False))
     if limits.get("max_input_tokens") is not None and tokens > limits["max_input_tokens"]:
         raise AttachmentContextError(
             f"{estimate_label} {tokens} tokens exceeds input limit "

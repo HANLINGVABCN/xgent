@@ -157,7 +157,8 @@ async def run():
 
 asyncio.run(run())
 ''')
-        self.assertEqual(16, result['builtin_count'])
+        from xgent_app.tool_calls import TOOLS
+        self.assertEqual(len(TOOLS), result['builtin_count'])
         self.assertTrue(result['matches_tools_registry'])
         self.assertFalse(result['initially_configured'])
         self.assertTrue(result['unconfigured_failed'])

@@ -249,11 +249,15 @@ def build_mcp_prompt_section(snapshot: Optional[McpTurnSnapshot], *, toolcall: b
 
     if toolcall:
         if snapshot.tools_by_wire:
-            names = "、".join(f"{srv['name']}（{srv['enabled_tools']} 个工具）" for srv in connected if srv.get("enabled_tools"))
-            lines.append(
-                f"已连接外部 MCP 服务器：{names or '已就绪'}。"
-                "对应工具已以 `mcp__<服务器>__<工具>` 形式加入本次 API tools 清单，直接按工具定义调用即可。"
-            )
+            from xgent_app.mcp_deferred import should_defer_mcp_tools, summarize_deferred_servers
+            if should_defer_mcp_tools(snapshot.tools_by_wire):
+                lines.append(summarize_deferred_servers(snapshot.tools_by_wire))
+            else:
+                names = "、".join(f"{srv['name']}（{srv['enabled_tools']} 个工具）" for srv in connected if srv.get("enabled_tools"))
+                lines.append(
+                    f"已连接外部 MCP 服务器：{names or '已就绪'}。"
+                    "对应工具已以 `mcp__<服务器>__<工具>` 形式加入本次 API tools 清单，直接按工具定义调用即可。"
+                )
         else:
             lines.append("已启用 MCP 服务器，但当前没有可用的已启用工具。")
         if failed:

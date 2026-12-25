@@ -977,6 +977,9 @@ async def _process_conversation_inner(update: Update, context: ContextTypes.DEFA
                 )
                 prefetched_operations: Dict[int, Any] = {}
 
+                from xgent_app.agent_dispatch import STANDARD_PROTOCOL_TYPES
+                permission_mode = str(UserDataManager.get('agent_permission_mode', 'full_auto') or 'full_auto')
+                hooks_cfg = str(DATA_PATHS.root / 'hooks.json') if 'DATA_PATHS' in globals() else None
                 for protocol_index, block in enumerate(protocol_blocks):
                     await finish_native_operation()
                     if is_stop_requested():
@@ -1002,6 +1005,8 @@ async def _process_conversation_inner(update: Update, context: ContextTypes.DEFA
                                         stop_event_factory=get_or_create_stop_event,
                                         logger=logger,
                                         search_api_key=BotConfig.TAVILY_API_KEY,
+                                        permission_mode=permission_mode,
+                                        hooks_config_path=hooks_cfg,
                                     ),
                                     max_concurrency=DEFAULT_MAX_PARALLEL_READ_TOOLS,
                                     stop_event=get_or_create_stop_event(),
@@ -1021,7 +1026,7 @@ async def _process_conversation_inner(update: Update, context: ContextTypes.DEFA
                         await _sync_protocol_states(context)
                     round_state.note_over_eligibility(block_type)
 
-                    if block_type in {'read', 'edit', 'grep', 'run', 'search', 'fetch', 'intel', 'mcp'}:
+                    if block_type in STANDARD_PROTOCOL_TYPES:
                         from xgent_app.conversation_branching import record_operation, operation_effect
                         await record_operation(db, block_type, operation_effect(block_type),
                                                {'protocol_index': protocol_index})
@@ -1071,6 +1076,8 @@ async def _process_conversation_inner(update: Update, context: ContextTypes.DEFA
                             stop_event_factory=get_or_create_stop_event,
                             logger=logger,
                             search_api_key=BotConfig.TAVILY_API_KEY,
+                            permission_mode=permission_mode,
+                            hooks_config_path=hooks_cfg,
                         )
                     if standard_operation is not None:
                         if not standard_operation.get('success'):

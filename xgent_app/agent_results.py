@@ -12,14 +12,20 @@ from typing import Any, Dict, Mapping, Optional, TypedDict
 
 from xgent_app.agent_context import (
     AgentMessage,
+    build_browse_context_message,
     build_edit_context_message,
     build_fetch_context_message,
     build_grep_context_message,
     build_intel_context_message,
     build_mcp_context_message,
+    build_mcp_search_context_message,
+    build_memory_context_message,
     build_read_context_message,
+    build_recall_context_message,
     build_run_context_message,
     build_search_context_message,
+    build_skill_context_message,
+    build_subagent_context_message,
 )
 from xgent_app.shell_output import build_run_notice
 from xgent_app.error_reporting import error_text
@@ -181,6 +187,36 @@ def normalize_mcp_result(raw: Mapping[str, Any]) -> AgentOperationResult:
     )
 
 
+def normalize_memory_result(raw: Mapping[str, Any], *, kind: str = "memory_search") -> AgentOperationResult:
+    notice = str(raw.get("output") or raw.get("notice") or "")
+    return _normalize(raw, kind=kind, notice=notice, output=notice, context_message=build_memory_context_message(notice))
+
+
+def normalize_recall_result(raw: Mapping[str, Any]) -> AgentOperationResult:
+    notice = str(raw.get("output") or raw.get("notice") or "")
+    return _normalize(raw, kind="recall_history", notice=notice, output=notice, context_message=build_recall_context_message(notice))
+
+
+def normalize_skill_result(raw: Mapping[str, Any]) -> AgentOperationResult:
+    notice = str(raw.get("output") or raw.get("notice") or "")
+    return _normalize(raw, kind="load_skill", notice=notice, output=notice, context_message=build_skill_context_message(notice))
+
+
+def normalize_browse_result(raw: Mapping[str, Any]) -> AgentOperationResult:
+    notice = str(raw.get("output") or raw.get("notice") or "")
+    return _normalize(raw, kind="browse_web", notice=notice, output=notice, context_message=build_browse_context_message(notice))
+
+
+def normalize_subagent_result(raw: Mapping[str, Any], *, kind: str = "spawn_subagent") -> AgentOperationResult:
+    notice = str(raw.get("output") or raw.get("notice") or "")
+    return _normalize(raw, kind=kind, notice=notice, output=notice, context_message=build_subagent_context_message(notice))
+
+
+def normalize_mcp_search_result(raw: Mapping[str, Any]) -> AgentOperationResult:
+    notice = str(raw.get("output") or raw.get("notice") or "")
+    return _normalize(raw, kind="mcp_search", notice=notice, output=notice, context_message=build_mcp_search_context_message(notice))
+
+
 def failed_result(kind: str, message: str) -> AgentOperationResult:
     """Create the same shape used for executor exceptions."""
     notice = str(message)
@@ -192,6 +228,16 @@ def failed_result(kind: str, message: str) -> AgentOperationResult:
         "fetch": build_fetch_context_message,
         "intel": build_intel_context_message,
         "mcp": build_mcp_context_message,
+        "mcp_call": build_mcp_context_message,
+        "mcp_search": build_mcp_search_context_message,
+        "memory_search": build_memory_context_message,
+        "memory_upsert": build_memory_context_message,
+        "memory_delete": build_memory_context_message,
+        "recall_history": build_recall_context_message,
+        "load_skill": build_skill_context_message,
+        "browse_web": build_browse_context_message,
+        "spawn_subagent": build_subagent_context_message,
+        "subagent_status": build_subagent_context_message,
     }
     build = builders.get(kind, build_run_context_message)
     return _normalize(

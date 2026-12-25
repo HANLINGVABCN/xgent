@@ -43,9 +43,14 @@ TOOL_NAMES = {
     'read': 'read_file', 'grep': 'search_files', 'intel': 'inspect_code', 'search': 'search_web', 'fetch': 'fetch_urls',
     'sendfile': 'send_file', 'media': 'generate_media', 'over': 'finish_task',
     'file': 'write_file', 'file_base64': 'write_binary', 'edit': 'edit_file', 'ask': 'ask_user',
+    'memory_search': 'memory_search', 'memory_upsert': 'memory_upsert', 'memory_delete': 'memory_delete',
+    'recall_history': 'recall_history', 'load_skill': 'load_skill', 'browse_web': 'browse_web',
+    'mcp_search': 'mcp_search_tools', 'mcp_call': 'mcp_call_tool',
+    'spawn_subagent': 'spawn_subagent', 'subagent_status': 'check_subagent',
 }
 SCALAR_FIELDS = {'run': 'command', 'shell': 'command', 'read': 'path', 'grep': 'query', 'intel': 'request',
-                 'search': 'query', 'sendfile': 'path', 'over': 'message', 'stdin': 'input'}
+                 'search': 'query', 'sendfile': 'path', 'over': 'message', 'stdin': 'input',
+                 'load_skill': 'name', 'memory_delete': 'identifier', 'subagent_status': 'request_id'}
 TOOLS = {}
 
 
@@ -56,15 +61,34 @@ def _tool(kind, description, properties, required):
 for _kind, _description in {
     'run': '执行一次性非交互命令，等待真实结果。command 是要执行的完整命令。',
     'shell': '启动持续交互终端并返回终端会话 ID。command 是启动命令。',
-    'read': '读取文件或原生图片/二进制。path 是实际路径，可用路径:10-20等范围。',
-    'grep': '检索文件。query 首行是字面量 pattern；可加 -r 正则、path:、glob:、-i 忽略大小写、-n: 前后上下文行数、-m: 命中上限。',
     'intel': '代码分析。request 为 summary/map/context/callers 等子命令和参数。',
-    'search': '联网搜索。query 首行是查询；可另写 max: 1-20、depth: basic/advanced、site: 域名（可重复）、-raw 附正文。',
     'sendfile': '向用户交付已有服务器文件。path 是文件完整路径。',
     'over': '免回传收尾。仅同批执行命令、编辑/写入文件、关闭终端全部成功时省略再问模型。message 写中性收尾语。',
 }.items():
     field = SCALAR_FIELDS[_kind]
     _tool(_kind, _description, {field: _text('完整参数；保留换行、缩进及空格，不包围栏。')}, [field])
+_tool('read', '读取文件或原生图片/二进制。支持结构化 start_line/end_line 行号区间，也兼容旧格式 路径:10-20。',
+      {'path': _text('目标文件路径（或带 :start-end 区间）'),
+       'start_line': {'type': 'integer', 'minimum': 1, 'description': '可选起始行号（1-based，含）'},
+       'end_line': {'type': 'integer', 'minimum': 1, 'description': '可选结束行号（1-based，含）'}},
+      ['path'])
+_tool('grep', '检索文件内容。优先传结构化 pattern/path/glob/is_regex/ignore_case/context_lines/max_results，也兼容旧多行 query。',
+      {'pattern': _text('搜索关键词或正则表达式（推荐结构化参数）'),
+       'query': _text('兼容旧格式：首行 pattern，可附 -r、path:、glob:、-i、-n:、-m:'),
+       'path': _text('可选搜索子目录或文件路径'),
+       'glob': _text('可选文件名过滤通配符，如 *.py'),
+       'is_regex': {'type': 'boolean', 'description': '是否按正则表达式匹配'},
+       'ignore_case': {'type': 'boolean', 'description': '是否忽略大小写'},
+       'context_lines': {'type': 'integer', 'minimum': 0, 'maximum': 20, 'description': '命中前后上下文行数'},
+       'max_results': {'type': 'integer', 'minimum': 1, 'maximum': 200, 'description': '最大命中条数'}},
+      [])
+_tool('search', '联网搜索公开网页。支持结构化 max_results/depth/sites/include_raw，也兼容多行 query。',
+      {'query': _text('搜索关键词（或兼容多行参数）'),
+       'max_results': {'type': 'integer', 'minimum': 1, 'maximum': 20, 'description': '返回结果上限'},
+       'depth': {'type': 'string', 'enum': ['basic', 'advanced'], 'description': '搜索深度'},
+       'sites': {'type': 'array', 'items': {'type': 'string'}, 'description': '限定域名列表'},
+       'include_raw': {'type': 'boolean', 'description': '是否附带原始正文摘录'}},
+      ['query'])
 _tool('stdin', '输入已存在的交互终端；input 支持 line: 文本行、keys: 按键、paste: 多行粘贴及 wait: 秒数。会话 ID 来自真实结果。',
       {'session_id': _text('终端会话 ID'), 'input': _text('完整输入和等待参数，保留换行。')}, ['session_id', 'input'])
 _tool('shellkill', '关闭已存在的交互终端。会话 ID 必须来自真实返回。',
@@ -86,6 +110,58 @@ _tool('ask', '向用户发多问题表单；密钥只进入用户私密字段，
           'prompt': _text('问题文字'), 'options': {'type': 'array', 'items': {'type': 'string'}},
           'other': {'type': 'boolean'}, 'variable': _text('secret 类型的大写环境变量名')},
           ['label', 'type', 'prompt'])}}, ['questions'])
+_tool('memory_search', '按关键词/作用域/标签检索结构化长期记忆（FTS5 + 时效与重要度排序）。',
+      {'query': _text('检索关键词；留空则返回重要且最新的记忆列表'),
+       'scope': {'type': 'string', 'enum': ['global', 'project', 'ephemeral'], 'description': '可选记忆作用域'},
+       'tags': {'type': 'array', 'items': {'type': 'string'}, 'description': '可选标签过滤'},
+       'limit': {'type': 'integer', 'minimum': 1, 'maximum': 30, 'description': '返回条数上限'}},
+      ['query'])
+_tool('memory_upsert', '新增或更新结构化长期记忆（自动按 key 或高相似度合并冲突，替代裸写文件）。',
+      {'content': _text('要保存的记忆正文'),
+       'key': _text('可选稳定键名（如 preferred_node），同 key 自动覆盖更新'),
+       'scope': {'type': 'string', 'enum': ['global', 'project', 'ephemeral'], 'description': '作用域，默认 global'},
+       'tags': {'type': 'array', 'items': {'type': 'string'}, 'description': '分类标签'},
+       'pinned': {'type': 'boolean', 'description': '是否置顶进热核心记忆'},
+       'importance': {'type': 'integer', 'minimum': 1, 'maximum': 5, 'description': '重要度 1-5，默认 3'},
+       'ttl_seconds': {'type': 'integer', 'minimum': 60, 'description': '可选过期秒数（ephemeral 临时事实）'}},
+      ['content'])
+_tool('memory_delete', '删除或遗忘指定 ID 或 key 的长期记忆。',
+      {'identifier': _text('记忆 ID（mem_xxx）或稳定 key')},
+      ['identifier'])
+_tool('recall_history', '跨会话全文检索历史对话片段（情景记忆），只读不修改任何对话。',
+      {'query': _text('检索关键词或短语'),
+       'limit': {'type': 'integer', 'minimum': 1, 'maximum': 20, 'description': '最多返回条数'},
+       'include_current': {'type': 'boolean', 'description': '是否包含当前对话，默认 false'}},
+      ['query'])
+_tool('load_skill', '按名称或路径一次性加载完整技能文档（兼容标准 SKILL.md 与旧版 .md）及配套脚本清单。',
+      {'name': _text('技能名称、目录名或相对路径')},
+      ['name'])
+_tool('browse_web', '使用隔离的无头浏览器访问 JS 渲染/SPA 网页，支持读取可见文本、链接、点击、填写与截图（禁止访问内网 IP）。',
+      {'url': _text('目标 http:// 或 https:// 网址'),
+       'action': {'type': 'string', 'enum': ['goto', 'snapshot', 'click', 'fill', 'wait', 'screenshot'],
+                  'description': '操作类型，默认 goto'},
+       'selector': _text('click/fill/wait 可选 CSS 选择器'),
+       'value': _text('fill 操作要填入的文本'),
+       'wait_ms': {'type': 'integer', 'minimum': 100, 'maximum': 20000, 'description': '等待毫秒数'}},
+      ['url'])
+_tool('mcp_search', '当 MCP 工具较多采用延迟加载时，按关键词或服务器名检索可用 MCP 工具及其参数定义。',
+      {'query': _text('工具名称或功能关键词；留空列出工具摘要'),
+       'server': _text('可选限定 MCP 服务器名'),
+       'limit': {'type': 'integer', 'minimum': 1, 'maximum': 30, 'description': '返回条数上限'}},
+      ['query'])
+_tool('mcp_call', '按服务器名、工具名和 JSON 参数直接调用已连接的外部 MCP 工具。',
+      {'server': _text('MCP 服务器名称'),
+       'tool': _text('MCP 工具名称'),
+       'arguments': {'type': 'object', 'description': '工具 JSON 参数对象'}},
+      ['server', 'tool'])
+_tool('spawn_subagent', '原生派发隔离上下文的子对话代理执行后台研究或独立子任务，并返回 request_id。',
+      {'prompt': _text('交给子代理的完整任务说明与交付要求'),
+       'name': _text('可选子对话名称（1-80 字符）'),
+       'role': {'type': 'string', 'enum': ['subagent', 'fast', 'chat'], 'description': '可选模型路由角色'}},
+      ['prompt'])
+_tool('subagent_status', '查询先前由 spawn_subagent 派发的子代理任务状态与最终回复结果。',
+      {'request_id': _text('spawn_subagent 返回的 request_id')},
+      ['request_id'])
 
 
 def _active_mcp_tools(session=None):
@@ -95,10 +171,18 @@ def _active_mcp_tools(session=None):
 
 
 def definitions(provider, session=None):
+    from .mcp_deferred import should_defer_mcp_tools
+    mcp_tools = _active_mcp_tools(session)
+    deferred = should_defer_mcp_tools(mcp_tools)
+    target_session = session if session is not None else current_session()
+    activated = getattr(target_session, 'activated_mcp_tools', None) or set()
+
     values = [{'name': name, 'description': item['description'], 'parameters': copy.deepcopy(item['parameters'])}
               for name, item in TOOLS.items()]
-    for name, item in _active_mcp_tools(session).items():
+    for name, item in mcp_tools.items():
         if name in TOOLS:
+            continue
+        if deferred and name not in activated:
             continue
         values.append({
             'name': name,
@@ -144,6 +228,15 @@ def validate_arguments(name, arguments, session=None):
                 raise AttachmentContextError('表单选择题缺少选项；未执行。')
             if question['type'] == 'secret' and not re.fullmatch(r'[A-Z_][A-Z0-9_]*', question.get('variable', '')):
                 raise AttachmentContextError('表单密钥变量名无效；未执行。')
+    if name == 'search_files':
+        if not str(arguments.get('pattern') or arguments.get('query') or '').strip():
+            raise AttachmentContextError('工具 search_files 必须提供 pattern 或 query；未执行。')
+    if name == 'browse_web':
+        from urllib.parse import urlsplit
+        url = str(arguments.get('url') or '')
+        parsed = urlsplit(url)
+        if '\n' in url or '\r' in url or parsed.scheme not in {'http', 'https'} or not parsed.netloc:
+            raise AttachmentContextError('browse_web 网址无效；未执行。')
     if name == 'fetch_urls':
         from urllib.parse import urlsplit
         for url in arguments['urls']:
@@ -180,7 +273,60 @@ def operation(call, session=None):
     kind = TOOLS[name]['kind']
     block = {'type': kind, 'path': '', 'body': args.get(SCALAR_FIELDS.get(kind), ''), 'native_call_id': call['id'],
              'native_response_id': call.get('response_id')}
-    if kind in {'stdin', 'shellkill'}:
+    if kind == 'read':
+        raw_path = str(args['path'])
+        start_line = args.get('start_line')
+        end_line = args.get('end_line')
+        if (start_line is not None or end_line is not None) and not re.search(r':\d*-\d*$', raw_path):
+            s = str(start_line) if start_line is not None else '1'
+            e = str(end_line) if end_line is not None else ''
+            raw_path = f"{raw_path}:{s}-{e}"
+        block['body'] = raw_path
+    elif kind == 'grep':
+        if args.get('pattern') is not None:
+            lines = [str(args['pattern'])]
+            if args.get('is_regex'):
+                lines.append('-r')
+            if args.get('ignore_case'):
+                lines.append('-i')
+            if args.get('path'):
+                lines.append(f"path: {args['path']}")
+            if args.get('glob'):
+                lines.append(f"glob: {args['glob']}")
+            if args.get('context_lines') is not None:
+                lines.append(f"-n: {args['context_lines']}")
+            if args.get('max_results') is not None:
+                lines.append(f"-m: {args['max_results']}")
+            block['body'] = '\n'.join(lines)
+        else:
+            block['body'] = str(args.get('query') or '')
+    elif kind == 'search':
+        has_structured = any(k in args for k in ('max_results', 'depth', 'sites', 'include_raw'))
+        if has_structured:
+            lines = [str(args['query'])]
+            if args.get('max_results') is not None:
+                lines.append(f"max: {args['max_results']}")
+            if args.get('depth'):
+                lines.append(f"depth: {args['depth']}")
+            for site in args.get('sites') or ():
+                if str(site).strip():
+                    lines.append(f"site: {str(site).strip()}")
+            if args.get('include_raw'):
+                lines.append('-raw')
+            block['body'] = '\n'.join(lines)
+        else:
+            block['body'] = str(args['query'])
+    elif kind in {'memory_search', 'memory_upsert', 'memory_delete', 'recall_history',
+                  'load_skill', 'browse_web', 'mcp_search', 'mcp_call', 'spawn_subagent', 'subagent_status'}:
+        block['structured_args'] = copy.deepcopy(args)
+        if not block['body']:
+            block['body'] = json.dumps(args, ensure_ascii=False)
+        if kind == 'mcp_call':
+            block['path'] = f"{args['server']}/{args['tool']}"
+            block['mcp_server'] = args['server']
+            block['mcp_tool'] = args['tool']
+            block['mcp_arguments'] = copy.deepcopy(args.get('arguments') or {})
+    elif kind in {'stdin', 'shellkill'}:
         block['path'] = args['session_id']
     elif kind in {'file', 'file_base64'}:
         block.update(path=args['path'], body=args['content'] if kind == 'file' else args['base64_data'])

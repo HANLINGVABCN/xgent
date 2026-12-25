@@ -365,10 +365,20 @@ class WorkbenchSystemMixin:
         'edit': '文件与代码',
         'search': '联网与搜索',
         'fetch': '联网与搜索',
+        'browse_web': '联网与搜索',
         'sendfile': '交付与交互',
         'media': '交付与交互',
         'ask': '交付与交互',
         'over': '交付与交互',
+        'memory_search': '记忆与知识',
+        'memory_upsert': '记忆与知识',
+        'memory_delete': '记忆与知识',
+        'recall_history': '记忆与知识',
+        'load_skill': '记忆与知识',
+        'mcp_search': '外部扩展',
+        'mcp_call': '外部扩展',
+        'spawn_subagent': '子代理编排',
+        'subagent_status': '子代理编排',
     }
 
     def _search_status(self) -> dict:

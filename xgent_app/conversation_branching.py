@@ -62,11 +62,15 @@ def bind_turn(turn_id: str | None):
 
 
 def operation_effect(kind: str) -> str:
-    if kind in {'read', 'grep', 'search', 'fetch', 'intel', 'ask'}:
+    if kind in {
+        'read', 'grep', 'search', 'fetch', 'intel', 'ask',
+        'memory_search', 'recall_history', 'load_skill',
+        'browse_web', 'mcp_search', 'subagent_status',
+    }:
         return 'read_only'
-    if kind in {'edit', 'file', 'file_base64'}:
+    if kind in {'edit', 'file', 'file_base64', 'memory_upsert', 'memory_delete'}:
         return 'local_reversible'
-    if kind in {'sendfile', 'media', 'mcp'}:
+    if kind in {'sendfile', 'media', 'mcp', 'mcp_call', 'spawn_subagent'}:
         return 'external'
     return 'unknown'
 

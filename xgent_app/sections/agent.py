@@ -1685,11 +1685,32 @@ class AgentExecutor:
                 run_env['XGENT_CONVERSATION_ID'] = scope.conversation_id
                 run_env['XGENT_CONVERSATION_GENERATION'] = str(scope.generation)
 
+            from xgent_app.sandbox import prepare_sandboxed_command
+            _udm = globals().get('UserDataManager')
+            sandbox_mode = str(_udm.get('sandbox_mode', 'off') if _udm is not None else 'off') or 'off'
+            sandbox_strict = bool(_udm.get('sandbox_strict', False) if _udm is not None else False)
+            bwrap_argv, sandbox_err = prepare_sandboxed_command(
+                command,
+                cls.current_work_dir(),
+                mode=sandbox_mode,
+                writable_paths=[DATA_PATHS.root] if 'DATA_PATHS' in globals() else None,
+                strict=sandbox_strict,
+            )
+            if sandbox_err:
+                return {'success': False, 'output': sandbox_err, 'return_code': -1}
+
             # 创建进程途中也可能收到取消，先取回句柄再让 finally 回收它。
-            spawn_task = asyncio.create_task(asyncio.create_subprocess_shell(
-                command, cwd=cls.current_work_dir(), env=run_env,
-                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, **kwargs,
-            ))
+            if bwrap_argv is not None:
+                exec_kwargs = {'start_new_session': True} if os.name != 'nt' else kwargs
+                spawn_task = asyncio.create_task(asyncio.create_subprocess_exec(
+                    *bwrap_argv, cwd=cls.current_work_dir(), env=run_env,
+                    stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, **exec_kwargs,
+                ))
+            else:
+                spawn_task = asyncio.create_task(asyncio.create_subprocess_shell(
+                    command, cwd=cls.current_work_dir(), env=run_env,
+                    stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, **kwargs,
+                ))
             cancelled_during_spawn = False
             while not spawn_task.done():
                 try:

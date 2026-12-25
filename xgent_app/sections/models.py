@@ -63,9 +63,36 @@ class ModelClient(
                 raise AttachmentContextError('压缩快照已失效，本轮未调用模型。')
         else:
             history = await build_model_conversation_history(history, file_limits=limits)
+            if UserDataManager.get('auto_micro_compact', False) and limits:
+                from xgent_app.auto_compact import evaluate_compaction_need, micro_compact_history
+                plan = evaluate_compaction_need(history, system_prompt, limits)
+                if plan.action in {'micro_compact', 'auto_compress'}:
+                    compacted, stats = micro_compact_history(history)
+                    if stats['messages_compacted'] > 0:
+                        logger.info(
+                            f"Auto micro-compact folded {stats['messages_compacted']} stale tool outputs "
+                            f"(saved {stats['chars_saved']} chars, util={plan.utilization:.0%})"
+                        )
+                        history = compacted
         request = ConversationRequest(history, limits, system_prompt)
         request.require_complete = frozen
         return request, reserved_output_tokens(limits, max_tokens)
+
+    @staticmethod
+    def resolve_model_candidates(role: str, primary_provider: str, primary_model: str):
+        """按任务角色与配置回退链解析候选模型列表（支持冷却降级）。"""
+        from xgent_app.model_router import get_model_router
+        role_routes = UserDataManager.get('model_routes', {})
+        fallbacks = UserDataManager.get('model_fallbacks', [])
+        providers = UserDataManager.get('providers', {})
+        return get_model_router().build_candidate_chain(
+            role,
+            primary_provider=primary_provider,
+            primary_model=primary_model,
+            role_routes=role_routes if isinstance(role_routes, dict) else {},
+            fallbacks=fallbacks if isinstance(fallbacks, list) else [],
+            available_providers=providers if isinstance(providers, dict) and providers else None,
+        )
 
     @staticmethod
     def request_limits(prov_name: str, base_url: str, model: str) -> dict:
