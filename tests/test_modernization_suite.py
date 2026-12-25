@@ -1174,7 +1174,39 @@ def test_browser_queued_message_ordering_and_no_idle_flash(tmp_path):
                 "105:MSG_AI2_REPLY",
             ], f"Out-of-order DOM rows: {order}"
 
-            # 4. Now Turn 2 finishes -> idle send MSG_U3 must NOT flash '排队中' or '#message-queue' even after 900ms!
+            # 4. Multi-round Agent turn: live message frames (agent_result & agent_status WITHOUT _historyOrder)
+            # interleaved with ai_reply record_snapshots must stay BEFORE the final reply!
+            server.outbox.put({
+                "type": "record_snapshot", "conversation_id": "A", "record_id": 106, "role": "assistant",
+                "msg_type": "ai_reply", "text": "AGENT_ROUND_1", "run_id": "r2", "reply_group_id": "g2",
+                "ui_generation": 7, "timestamp": 1006,
+            })
+            server.outbox.put({
+                "type": "message", "conversation_id": "A", "message_id": 9001, "msg_type": "agent_result",
+                "text": "LIVE_OUTPUT_R1", "run_id": "r2", "reply_group_id": "g2", "ts": 1007,
+            })
+            server.outbox.put({
+                "type": "message", "conversation_id": "A", "message_id": 9002, "msg_type": "agent_status",
+                "text": "Agent 第 1 轮 · 1 个操作", "run_id": "r2", "reply_group_id": "g2", "ts": 1008,
+            })
+            server.outbox.put({
+                "type": "record_snapshot", "conversation_id": "A", "record_id": 109, "role": "assistant",
+                "msg_type": "ai_reply", "text": "AGENT_FINAL_REPLY", "run_id": "r2", "reply_group_id": "g2",
+                "ui_generation": 7, "timestamp": 1009,
+            })
+            page.locator('.msg-row[data-record-id="109"]').wait_for(timeout=3000)
+            agent_tail = page.evaluate("""() => Array.from(document.querySelectorAll('#log > .msg-row'))
+                .filter(r => !r.hidden)
+                .slice(-4)
+                .map(r => r.querySelector('.body').textContent.trim())""")
+            assert agent_tail == [
+                "AGENT_ROUND_1",
+                "LIVE_OUTPUT_R1",
+                "Agent 第 1 轮 · 1 个操作",
+                "AGENT_FINAL_REPLY",
+            ], f"Live tool outputs jumped behind final reply: {agent_tail}"
+
+            # 5. Now Turn 2 finishes -> idle send MSG_U3 must NOT flash '排队中' or '#message-queue' even after 900ms!
             state["busy"] = False
             server.outbox.put({"type": "turn_end", "conversation_id": "A"})
             page.wait_for_timeout(120)

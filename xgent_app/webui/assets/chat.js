@@ -821,26 +821,40 @@ import {createChatActions} from './chat-actions.js';
       if (log.moveBefore) log.moveBefore(node, before);
       else log.insertBefore(node, before);
     };
-    let insertBeforeNode = null;
-    let lastEarlier = null;
+    let seenSelf = false;
+    let firstGreaterBefore = null;
+    let lastSmallerAfter = null;
     for (const child of log.children) {
+      if (child === row) { seenSelf = true; continue; }
       if (owned.has(child) || !child._historyOrder) continue;
-      if (compareHistoryOrder(row._historyOrder, child._historyOrder) < 0) {
-        insertBeforeNode = child;
-        break;
+      const cmp = compareHistoryOrder(row._historyOrder, child._historyOrder);
+      if (!seenSelf && cmp < 0 && !firstGreaterBefore) {
+        firstGreaterBefore = child;
+      } else if (seenSelf && cmp > 0) {
+        lastSmallerAfter = child;
       }
-      lastEarlier = child;
     }
-    if (!insertBeforeNode && lastEarlier) {
-      let anchor = lastEarlier;
-      const ownerMedia = new Set((lastEarlier._chatEntry?.mediaEntries || []).map(item => item?.row).filter(Boolean));
-      while (anchor.nextElementSibling && ownerMedia.has(anchor.nextElementSibling)) {
-        anchor = anchor.nextElementSibling;
+    let targetBefore = null;
+    let shouldMove = false;
+    if (firstGreaterBefore) {
+      targetBefore = firstGreaterBefore;
+      shouldMove = true;
+    } else if (lastSmallerAfter) {
+      let anchor = lastSmallerAfter;
+      const ownerMedia = new Set((lastSmallerAfter._chatEntry?.mediaEntries || []).map(item => item?.row).filter(Boolean));
+      const ownerRun = lastSmallerAfter.dataset.runId || lastSmallerAfter.dataset.replyGroupId || '';
+      while (anchor.nextElementSibling) {
+        const nxt = anchor.nextElementSibling;
+        if (owned.has(nxt) || nxt._historyOrder || isDeferredLocalRow(nxt)) break;
+        const sameOwner = ownerMedia.has(nxt) || (ownerRun && (nxt.dataset.runId === ownerRun || nxt.dataset.replyGroupId === ownerRun));
+        if (!sameOwner) break;
+        anchor = nxt;
       }
-      insertBeforeNode = anchor.nextSibling;
+      targetBefore = anchor.nextSibling;
+      shouldMove = true;
     }
-    if (insertBeforeNode !== null || lastEarlier !== null) {
-      moveNode(row, insertBeforeNode);
+    if (shouldMove) {
+      moveNode(row, targetBefore);
       let after = row;
       for (const mRow of mediaRows) {
         moveNode(mRow, after.nextSibling);
@@ -1306,7 +1320,12 @@ import {createChatActions} from './chat-actions.js';
     if(frame.reply_group_id)entry.row.dataset.replyGroupId=String(frame.reply_group_id);
     if(frame.conversation_id)entry.row.dataset.presentationConversationId=frame.conversation_id;
     syncErrorAuthor(entry,frame);
-    if(frame.record_id!=null&&!frame.ui_message_id){entry.durable=true;entry.row.dataset.recordId=String(frame.record_id);}
+    if(frame.record_id!=null&&!frame.ui_message_id){
+      entry.durable=true;entry.row.dataset.recordId=String(frame.record_id);
+      if(!entry.row._historyOrder&&(frame.timestamp!=null||frame.ts!=null)){
+        entry.row._historyOrder=[Number(frame.timestamp??frame.ts)||0,0,String(frame.record_id).padStart(20,'0')];
+      }
+    }
     applyAiGeneration(entry, frame.timestamp??frame.ts, frame.ai_generation);
     syncMessageChrome(entry);
     syncThinking(entry,frame.thinking||thinkingStates.get(frame.message_id));
