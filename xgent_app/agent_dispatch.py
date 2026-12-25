@@ -9,9 +9,11 @@ from __future__ import annotations
 from typing import Any, Callable, Mapping, Optional
 
 import asyncio
+import contextlib
 import json
 import os
 import shlex
+import uuid
 from pathlib import Path
 
 from xgent_app.agent_results import (
@@ -42,7 +44,7 @@ STANDARD_PROTOCOL_TYPES = frozenset({
     "read", "edit", "grep", "run", "search", "fetch", "intel", "mcp",
     "memory_search", "memory_upsert", "memory_delete", "recall_history",
     "load_skill", "browse_web", "mcp_search", "mcp_call",
-    "spawn_subagent", "subagent_status",
+    "spawn_subagent", "subagent_status", "subagent_cancel",
 })
 
 # intel 结果回灌上限：分析输出通常很短，但 map/find-ref 在大仓库可能偏大。
@@ -61,6 +63,7 @@ async def dispatch_standard_protocol(
     permission_mode: Optional[str] = None,
     approval_callback: Optional[Callable[..., Any]] = None,
     hooks_config_path: Optional[str] = None,
+    subagent_runtime: Optional[Mapping[str, Any]] = None,
 ) -> Optional[AgentOperationResult]:
     """Execute one standard protocol or return ``None`` when unsupported."""
     block_type = str(block.get("type") or "")
@@ -87,6 +90,7 @@ async def dispatch_standard_protocol(
         stop_event_factory=stop_event_factory,
         logger=logger,
         search_api_key=search_api_key,
+        subagent_runtime=subagent_runtime,
     )
 
     if result is not None and (hooks_config_path or os.environ.get("XGENT_HOOKS_FILE")):
@@ -129,6 +133,7 @@ async def _dispatch_inner(
     stop_event_factory: Callable[[], Any],
     logger: Any,
     search_api_key: Optional[str] = None,
+    subagent_runtime: Optional[Mapping[str, Any]] = None,
 ) -> Optional[AgentOperationResult]:
     args = dict(block.get("structured_args") or {})
 
@@ -311,37 +316,179 @@ async def _dispatch_inner(
             )
         return normalize_mcp_result(raw_result)
 
-    if block_type in {"spawn_subagent", "subagent_status"}:
+    if block_type in {"spawn_subagent", "subagent_status", "subagent_cancel"}:
+        from xgent_app.child_conversations import build_subagent_callback_task
         from xgent_app.conversations import current_scope, get_conversations
         scope = current_scope(required=False)
         if scope is None:
             return failed_result(block_type, f"[{block_type}结果] 当前上下文不支持原生子代理（缺少会话作用域）。")
+        rt = dict(subagent_runtime or {})
+        has_structured = isinstance(block.get("structured_args"), dict)
         try:
-            db = await get_conversations().factory()
+            manager = get_conversations()
+            db = await manager.factory()
+
             if block_type == "spawn_subagent":
-                prompt_text = str(args.get("prompt") or block.get("body") or "")
+                prompt_text = str((args.get("prompt") if has_structured else block.get("body")) or "").strip()
+                target_cid = str(args.get("conversation_id") or "").strip() or None
+                sub_name = str(args.get("name") or "").strip() or None
+                role_arg = str(args.get("role") or "").strip().lower() or None
+                raw_auto_notify = args.get("auto_notify", True)
+                auto_notify = True if raw_auto_notify is None else bool(raw_auto_notify)
+                request_id = uuid.uuid4().hex
+                callback = None
+                if auto_notify:
+                    chat_id = rt.get("chat_id")
+                    if chat_id is None:
+                        chat_id = scope.telegram_chat_id or 0
+                    callback = build_subagent_callback_task(
+                        parent_id=scope.conversation_id,
+                        request_id=request_id,
+                        prompt_text=prompt_text,
+                        chat_id=int(chat_id or 0),
+                        name=sub_name,
+                        timezone=rt.get("timezone"),
+                    )
                 job = await db.submit_conversation_job(
                     scope.conversation_id,
                     prompt_text,
-                    name=args.get("name"),
+                    request_id=request_id,
+                    conversation_id=target_cid,
+                    name=sub_name,
                     generation=scope.generation,
+                    callback=callback,
+                    role=role_arg,
+                )
+                activate_trigger = rt.get("activate_trigger")
+                if callback is not None and callable(activate_trigger):
+                    with contextlib.suppress(Exception):
+                        await activate_trigger(callback, recovery=False)
+                with contextlib.suppress(Exception):
+                    await manager.poll_once()
+                action_label = "已向已有子智能体追加后续任务" if target_cid else "已创建并入队子代理任务"
+                notify_line = (
+                    f"自动回传: 已开启（trigger_task_id={job['trigger_task_id']}，完成后自动回报主对话）"
+                    if job.get("trigger_task_id")
+                    else "自动回传: 已关闭（需手动调用 check_subagent 查询结果）"
                 )
                 out = (
-                    f"[spawn_subagent结果] 已创建并入队子代理任务\n"
+                    f"[spawn_subagent结果] {action_label}\n"
                     f"request_id: {job['id']}\n"
                     f"子对话 ID: {job['conversation_id']}\n"
-                    f"状态: {job['status']}"
+                    f"路由角色: {job.get('role') or 'subagent'}\n"
+                    f"状态: {job['status']}\n"
+                    f"{notify_line}"
                 )
-                return normalize_subagent_result({"success": True, "job": dict(job), "output": out}, kind="spawn_subagent")
-            req_id = str(args.get("request_id") or block.get("body") or "").strip()
+                return normalize_subagent_result(
+                    {"success": True, "job": dict(job), "reused_conversation": bool(target_cid), "output": out},
+                    kind="spawn_subagent",
+                )
+
+            if block_type == "subagent_cancel":
+                req_id = str((args.get("request_id") if has_structured else block.get("body")) or "").strip()
+                if not req_id:
+                    return failed_result(block_type, "[cancel_subagent结果] 缺少必填参数 request_id。")
+                reason = str(args.get("reason") or "父对话主动中止子智能体任务").strip()
+                before = await db.conversation_job_result(req_id, scope.conversation_id, include_content=False, _allow_invalid=True)
+                cancelled = await db.cancel_conversation_job(req_id, scope.conversation_id, reason=reason)
+                if before.get("run_id"):
+                    with contextlib.suppress(Exception):
+                        await manager.request_stop(before["run_id"], cancelled["conversation_id"], reason="cancel_subagent")
+                cancel_trigger = rt.get("cancel_trigger")
+                if cancelled.get("trigger_task_id") and callable(cancel_trigger):
+                    with contextlib.suppress(Exception):
+                        await cancel_trigger(cancelled["trigger_task_id"])
+                with contextlib.suppress(Exception):
+                    await manager.poll_once()
+                out = (
+                    f"[cancel_subagent结果] 已中止子代理任务\n"
+                    f"request_id: {req_id}\n"
+                    f"子对话 ID: {cancelled['conversation_id']}\n"
+                    f"状态: {cancelled['status']}\n"
+                    f"原因: {reason}"
+                )
+                return normalize_subagent_result({"success": True, "job": dict(cancelled), "output": out}, kind="subagent_cancel")
+
+            req_id = str((args.get("request_id") if has_structured else block.get("body")) or "").strip()
+            conv_id = str(args.get("conversation_id") or "").strip()
+            list_all = bool(args.get("list_all")) or (not req_id and not conv_id)
+            include_latest = bool(args.get("include_latest"))
+
+            if list_all:
+                items = await db.list_child_conversations(scope.conversation_id)
+                if not items:
+                    out = "[check_subagent结果] 当前对话下暂无子智能体。"
+                else:
+                    lines = [f"[check_subagent结果] 当前对话下共有 {len(items)} 个子智能体："]
+                    for idx, item in enumerate(items, start=1):
+                        notify_flag = f"auto_notify={item['trigger_task_id']}" if item.get("trigger_task_id") else "manual"
+                        lines.append(
+                            f"{idx}. {item['name']} | conversation_id={item['conversation_id']} "
+                            f"| latest_request_id={item.get('latest_request_id') or '-'} "
+                            f"| 状态={item['latest_status']} | 角色={item['role']} | {notify_flag}"
+                        )
+                    out = "\n".join(lines)
+                return normalize_subagent_result({"success": True, "children": items, "output": out}, kind="subagent_status")
+
+            if conv_id and not req_id:
+                recent = await db.list_child_recent_messages(conv_id, scope.conversation_id, limit=6)
+                msgs = recent["messages"]
+                lines = [
+                    f"[check_subagent结果] 子对话最新消息（{recent['name']} / {conv_id}，共 {len(msgs)} 条）："
+                ]
+                for msg in msgs:
+                    preview = str(msg.get("text") or "").strip()[:1200]
+                    lines.append(f"- [{msg['role']}/{msg['msg_type']} #{msg['record_id']}] {preview or '(空)'}")
+                if not msgs:
+                    lines.append("(暂无可见消息)")
+                out = "\n".join(lines)
+                return normalize_subagent_result({"success": True, "recent": recent, "output": out}, kind="subagent_status")
+
             res = await db.conversation_job_result(req_id, scope.conversation_id)
-            reply_preview = str(res.get("reply") or "")[:4000]
-            out = (
-                f"[check_subagent结果] request_id={req_id}\n"
-                f"状态: {res.get('status')} · 完成: {res.get('complete')}\n"
-                f"子代理回复:\n{reply_preview or '(尚无回复)'}"
-            )
-            return normalize_subagent_result({"success": True, "result": res, "output": out}, kind="subagent_status")
+            reply_preview = str(res.get("reply") or "").strip()[:6000]
+            finish_note = str(res.get("finish_note") or "").strip()[:1000]
+            lines = [
+                f"[check_subagent结果] request_id={req_id}",
+                f"子对话 ID: {res.get('conversation_id')} · 路由角色: {res.get('role') or 'subagent'}",
+                f"状态: {res.get('status')} · 完成: {res.get('complete')} · 成功: {res.get('ok')} · 汇报协议: {res.get('report_protocol')}",
+            ]
+            if res.get("report_missing"):
+                lines.append("⚠️ 警告: 子智能体已停止运行，但未输出任何最终汇报（可能中途崩溃、超轮次或遗漏汇报）！")
+            if res.get("error"):
+                lines.append(f"失败/告警原因: {res.get('error')}")
+            if reply_preview:
+                lines.append(f"子代理回复:\n{reply_preview}")
+            elif finish_note:
+                lines.append(f"子代理收尾说明 (finish_task):\n{finish_note}")
+            else:
+                lines.append("子代理回复:\n(尚无回复)")
+            err_items = res.get("errors") or []
+            if err_items:
+                lines.append(f"错误记录（{len(err_items)} 条）:")
+                for err in err_items[-3:]:
+                    prefix = "[中间报错] " if err.get("intermediate") else ""
+                    lines.append(f"- {prefix}{str(err.get('text') or '')[:400]}")
+            media_items = res.get("media") or []
+            if media_items:
+                lines.append("关联产物/媒体:")
+                for m in media_items[:8]:
+                    lines.append(f"- {m.get('artifact_path') or m.get('path') or m.get('filename')}")
+            tool_items = res.get("tool_results") or []
+            if tool_items and (not reply_preview or not res.get("ok")):
+                lines.append(f"最近工具输出（共 {len(tool_items)} 条）:")
+                for item in tool_items[-3:]:
+                    lines.append(f"- [{item.get('kind') or 'tool'}] {str(item.get('text') or '')[:400]}")
+            recent_payload = None
+            if include_latest and res.get("conversation_id"):
+                recent_payload = await db.list_child_recent_messages(res["conversation_id"], scope.conversation_id, limit=6)
+                lines.append(f"\n[子对话最近消息（含后续回合/人工介入，共 {len(recent_payload['messages'])} 条）]")
+                for msg in recent_payload["messages"]:
+                    lines.append(f"- [{msg['role']}/{msg['msg_type']} #{msg['record_id']}] {str(msg.get('text') or '').strip()[:800]}")
+            out = "\n".join(lines)
+            payload = {"success": True, "result": res, "output": out}
+            if recent_payload is not None:
+                payload["recent"] = recent_payload
+            return normalize_subagent_result(payload, kind="subagent_status")
         except Exception as exc:
             logger.error(f"Agent {block_type} 执行异常: {exc}")
             return failed_result(block_type, f"[{block_type}结果] 执行异常: {error_text(exc)}")

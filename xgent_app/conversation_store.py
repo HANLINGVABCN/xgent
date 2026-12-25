@@ -198,6 +198,8 @@ class ConversationStore(ChildConversationStore, QueueStore):
                 raise ConversationError('数据库版本较新，请升级程序。')
             if version >= 4:
                 await migrate_queue(conn)
+            if version >= 10:
+                await migrate_children(conn)
             if version >= 5:
                 await conn.execute("UPDATE conversation_groups SET name='默认分组' WHERE id='ungrouped' AND name='未分组'")
             if version == SCHEMA_VERSION:

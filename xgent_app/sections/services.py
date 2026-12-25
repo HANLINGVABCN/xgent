@@ -806,6 +806,26 @@ def build_memory_prompt_section() -> str:
     return store.render_hot_memory_prompt(budget_chars=budget_int, budget_enabled=budget_enabled)
 
 
+def build_subagent_prompt_section() -> str:
+    """仅在子对话作用域内注入简洁的聚焦与结构化汇报协议，不影响父对话。"""
+    scope = current_scope(required=False)
+    if scope is None or not scope.owner_conversation_id:
+        return ''
+    return (
+        "\n\n【子智能体协作与汇报协议】\n"
+        "当前对话是由父对话派发的独立子智能体（隔离上下文，共享服务器文件）。\n"
+        "1. 严格聚焦父对话交办的具体任务，不自行发散无关排查或陷入空转循环；若遇阻塞、权限不足或反复失败，立即停止并如实回报原因。\n"
+        "2. 任务结束或中止时，必须输出清晰的最终文本汇报供父对话自动回传（不要仅调用工具后留空停下），推荐采用以下结构：\n"
+        "[SUBAGENT_REPORT]\n"
+        "状态：completed | failed | blocked\n"
+        "结论：<一句话核心结论>\n"
+        "关键结果与产物：<真实输出、文件路径或关键数据>\n"
+        "未完成或阻塞项：<无，或具体失败/阻塞原因>\n"
+        "[/SUBAGENT_REPORT]\n"
+        "3. 仅汇报真实工具返回值与已核对的产物，不编造未执行或未验证的结果。"
+    )
+
+
 def build_conversation_system_prompt(agent_mode: bool, *, notification_only: bool = False) -> str:
     """正常聊天与空闲提醒共用的 system prompt（静态规则前置、动态记忆后置以保护 Prompt Cache）。"""
     from xgent_app.tool_calls import current_session
@@ -825,6 +845,7 @@ def build_conversation_system_prompt(agent_mode: bool, *, notification_only: boo
         get_runtime_prompt('assistant_prompt')
         + get_runtime_prompt('global_prompt_addon')
         + get_agent_runtime_prompt(agent_mode, notification_only=notification_only)
+        + ('' if notification_only else build_subagent_prompt_section())
         + "\n\n【对话附件】\n"
           "Conversation attachments 区段直接提供当前可读取的附件内容，与 Agent 开关无关。"
           "上传附件按磁盘最新版本读取，已经提供的内容无需再次读取。"

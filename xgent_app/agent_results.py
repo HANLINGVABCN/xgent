@@ -238,6 +238,7 @@ def failed_result(kind: str, message: str) -> AgentOperationResult:
         "browse_web": build_browse_context_message,
         "spawn_subagent": build_subagent_context_message,
         "subagent_status": build_subagent_context_message,
+        "subagent_cancel": build_subagent_context_message,
     }
     build = builders.get(kind, build_run_context_message)
     return _normalize(

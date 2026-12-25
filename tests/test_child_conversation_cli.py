@@ -73,7 +73,7 @@ class ChildConversationCliTests(unittest.TestCase):
         process, _ = self.run_cli('create', '--name', '初始化')
         self.assertEqual(0, process.returncode)
         with closing(sqlite3.connect(self.root / 'xgent_memory.db')) as conn:
-            conn.execute('INSERT OR REPLACE INTO config(key,value) VALUES(?,?)', ('disabled_skills', '["background-assistant.md"]'))
+            conn.execute('INSERT OR REPLACE INTO config(key,value) VALUES(?,?)', ('disabled_skills', '["background-assistant/SKILL.md"]'))
             conn.commit()
         process, error = self.run_cli('delegate', '--message', '不应该创建', wrapper=True)
         self.assertEqual(1, process.returncode)
@@ -91,7 +91,7 @@ class ChildConversationCliTests(unittest.TestCase):
             command = conn.execute('SELECT command FROM trigger_tasks WHERE id=?', (job['trigger_task_id'],)).fetchone()[0]
             python = self.root / 'venv' / ('Scripts/python.exe' if os.name == 'nt' else 'bin/python3')
             self.assertIn(str(python), command)
-            self.assertEqual('background-assistant.md', conn.execute('SELECT source_skill FROM conversation_jobs').fetchone()[0])
+            self.assertEqual('background-assistant/SKILL.md', conn.execute('SELECT source_skill FROM conversation_jobs').fetchone()[0])
 
 
 if __name__ == '__main__':

@@ -8,7 +8,12 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
+from pathlib import Path
 import re
+import shlex
+import subprocess
+import sys
 import time
 import uuid
 
@@ -18,6 +23,97 @@ from .queue_store import one, rows
 
 TERMINAL_STATUSES = {'completed', 'failed', 'stopped', 'interrupted', 'cancelled',
                      'invalidated', 'withdrawn', 'empty'}
+VALID_SUBAGENT_ROLES = frozenset({'subagent', 'fast', 'chat'})
+
+_REPORT_BLOCK_RE = re.compile(
+    r'\[SUBAGENT_REPORT\]\s*(.*?)\s*\[/SUBAGENT_REPORT\]',
+    re.IGNORECASE | re.DOTALL,
+)
+_REPORT_FIELD_RE = re.compile(r'^\s*([^\s:：]+)\s*[:：]\s*(.*)$')
+
+
+def parse_subagent_report(reply: str) -> dict:
+    """Parse optional structured ``[SUBAGENT_REPORT]`` block without rejecting plain prose."""
+    text = str(reply or '').strip()
+    if not text:
+        return {'protocol': 'none', 'status': None, 'fields': {}}
+    match = _REPORT_BLOCK_RE.search(text)
+    if not match:
+        return {'protocol': 'plain', 'status': None, 'fields': {}}
+    fields: dict[str, str] = {}
+    current_key: str | None = None
+    key_map = {
+        '状态': 'status', 'status': 'status',
+        '结论': 'conclusion', 'conclusion': 'conclusion',
+        '关键结果与产物': 'artifacts', '结果': 'artifacts', '产物': 'artifacts', 'artifacts': 'artifacts', 'results': 'artifacts',
+        '未完成或阻塞项': 'blockers', '未完成项': 'blockers', '阻塞项': 'blockers', '问题': 'blockers', 'blockers': 'blockers',
+    }
+    for raw_line in match.group(1).splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        m = _REPORT_FIELD_RE.match(line)
+        if m:
+            norm = key_map.get(m.group(1).strip().lower()) or key_map.get(m.group(1).strip())
+            if norm:
+                current_key = norm
+                fields[norm] = m.group(2).strip()
+                continue
+        if current_key:
+            fields[current_key] = (fields.get(current_key, '') + '\n' + line).strip()
+    raw_status = str(fields.get('status') or '').strip().lower()
+    declared = None
+    if raw_status:
+        token = re.split(r'[\s|,，/（(]+', raw_status)[0]
+        if token in {'completed', 'done', 'ok', 'success', '已完成', '完成', '成功'}:
+            declared = 'completed'
+        elif token in {'failed', 'fail', 'error', '失败', '异常'}:
+            declared = 'failed'
+        elif token in {'blocked', 'block', 'incomplete', '受阻', '阻塞', '未完成'}:
+            declared = 'blocked'
+    return {'protocol': 'structured', 'status': declared, 'fields': fields}
+
+
+def _shell_join_command(argv: list[str]) -> str:
+    return subprocess.list2cmdline(argv) if os.name == 'nt' else shlex.join(argv)
+
+
+def build_subagent_callback_task(
+    *,
+    parent_id: str,
+    request_id: str,
+    prompt_text: str,
+    chat_id: int,
+    name: str | None = None,
+    timezone: str | None = None,
+    entry_script: Path | None = None,
+) -> dict:
+    """Build a durable SelfTriggerManager callback task that waits on one child job."""
+    entry = (entry_script or (Path(__file__).resolve().parents[1] / 'xgent_conversation.py')).resolve()
+    command = _shell_join_command([
+        sys.executable, str(entry), 'wait', '--parent', str(parent_id), '--request-id', str(request_id),
+    ])
+    label = str(name).strip() if name and str(name).strip() else ' '.join(str(prompt_text or '').split())[:60]
+    summary = (f'子智能体：{label}' if label else '子智能体任务')[:600]
+    tz = str(timezone or os.getenv('TRIGGER_TIMEZONE') or 'Asia/Shanghai').strip() or 'Asia/Shanghai'
+    now = time.time()
+    return {
+        'id': 'trg_' + uuid.uuid4().hex[:12],
+        'chat_id': int(chat_id),
+        'conversation_id': str(parent_id),
+        'command': command,
+        'summary': summary,
+        'schedule_type': 'immediate',
+        'schedule_expr': None,
+        'timezone': tz,
+        'next_run_at': now,
+        'condition_expr': None,
+        'repeat': False,
+        'status': 'pending',
+        'origin_user_text': str(prompt_text or '')[:4000],
+        'created_at': now,
+        'updated_at': now,
+    }
 
 
 def object_dict(value):
@@ -50,6 +146,8 @@ async def migrate_children(conn):
     job_columns = {row['name'] for row in await rows(conn, 'PRAGMA table_info(conversation_jobs)')}
     if 'current_run_id' not in job_columns:
         await conn.execute('ALTER TABLE conversation_jobs ADD COLUMN current_run_id TEXT')
+    if 'role' not in job_columns:
+        await conn.execute('ALTER TABLE conversation_jobs ADD COLUMN role TEXT')
 
 
 async def descendant_ids(conn, cid):
@@ -110,11 +208,14 @@ class ChildConversationStore:
             return response
 
     async def submit_conversation_job(self, parent_id, text, *, request_id=None, conversation_id=None,
-                                      name=None, generation=None, source_skill=None, callback=None):
+                                      name=None, generation=None, source_skill=None, callback=None, role=None):
         if not isinstance(text, str) or not text.strip():
             raise ConversationError('任务内容不能为空。')
         if name is not None and (not str(name).strip() or len(str(name).strip()) > 80):
             raise ConversationError('会话名称需要 1–80 个字符。')
+        norm_role = str(role or '').strip().lower() or None
+        if norm_role is not None and norm_role not in VALID_SUBAGENT_ROLES:
+            raise ConversationError(f'无效的子代理角色: {role}（支持 subagent / fast / chat）')
         request_id = request_id or uuid.uuid4().hex
         if not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', request_id):
             raise ConversationError('请求标识格式无效。')
@@ -144,11 +245,89 @@ class ChildConversationStore:
             now = time.time()
             await conn.execute('''INSERT INTO conversation_jobs
                 (id,parent_conversation_id,parent_generation,conversation_id,generation,text,source_skill,
-                 status,trigger_task_id,created_at,updated_at) VALUES(?,?,?,?,?,?,?,'pending',?,?,?)''',
+                 status,trigger_task_id,role,created_at,updated_at) VALUES(?,?,?,?,?,?,?,'pending',?,?,?,?)''',
                 (request_id, parent_id, parent['generation'], child['id'], child['generation'], text,
-                 source_skill, callback['id'] if callback else None, now, now))
+                 source_skill, callback['id'] if callback else None, norm_role, now, now))
             await self._bump_conversation_revision(conn)
             return await one(conn, 'SELECT * FROM conversation_jobs WHERE id=?', (request_id,))
+
+    async def active_conversation_job_role(self, conversation_id):
+        """Return the requested routing role for the latest job on a child conversation."""
+        conn = await self._get_conn()
+        row = await one(
+            conn,
+            "SELECT role FROM conversation_jobs WHERE conversation_id=? AND role IS NOT NULL "
+            "ORDER BY CASE WHEN status IN ('pending','queued') THEN 0 ELSE 1 END, created_at DESC LIMIT 1",
+            (conversation_id,),
+        )
+        role = str((row or {}).get('role') or '').strip().lower()
+        return role if role in VALID_SUBAGENT_ROLES else 'subagent'
+
+    async def list_child_conversations(self, parent_id, *, limit=30):
+        """List non-deleting child conversations owned by ``parent_id`` with latest job info."""
+        conn = await self._get_conn()
+        cap = max(1, min(100, int(limit or 30)))
+        children = await rows(
+            conn,
+            'SELECT id,name,generation,last_active,created_at FROM chat_sessions '
+            'WHERE owner_conversation_id=? AND deleting=0 ORDER BY last_active DESC, created_at DESC LIMIT ?',
+            (parent_id, cap),
+        )
+        runs = await config(conn, 'conversation_runs', {}) or {}
+        items = []
+        for child in children:
+            cid = child['id']
+            latest_job = await one(
+                conn,
+                'SELECT id,status,role,trigger_task_id,created_at,updated_at,error '
+                'FROM conversation_jobs WHERE parent_conversation_id=? AND conversation_id=? '
+                'ORDER BY created_at DESC LIMIT 1',
+                (parent_id, cid),
+            )
+            running = runs.get(cid)
+            items.append({
+                'conversation_id': cid,
+                'name': child.get('name') or cid,
+                'running': bool(running),
+                'active_run_id': running.get('run_id') if isinstance(running, dict) else None,
+                'latest_request_id': latest_job['id'] if latest_job else None,
+                'latest_status': 'running' if running else (latest_job['status'] if latest_job else 'idle'),
+                'role': (latest_job.get('role') if latest_job else None) or 'subagent',
+                'trigger_task_id': latest_job['trigger_task_id'] if latest_job else None,
+                'updated_at': child.get('last_active'),
+            })
+        return items
+
+    async def list_child_recent_messages(self, child_id, parent_id, *, limit=6):
+        """Read the latest visible messages in a child conversation owned by ``parent_id``."""
+        conn = await self._get_conn()
+        child = await one(conn, 'SELECT id,name,owner_conversation_id,deleting FROM chat_sessions WHERE id=?', (child_id,))
+        if not child or child['deleting'] or child['owner_conversation_id'] != parent_id:
+            raise ConversationChanged('目标不是这个父对话的可用子对话。')
+        cap = max(1, min(20, int(limit or 6)))
+        fetched = await rows(
+            conn,
+            "SELECT id,msg_type,role,content,timestamp,metadata FROM global_messages "
+            "WHERE session_id=? AND withdrawn=0 AND msg_type IN ('user_text','ai_reply','runtime_error','presentation_note') "
+            "ORDER BY id DESC LIMIT ?",
+            (child_id, cap * 2),
+        )
+        visible = []
+        for row in fetched:
+            meta = object_dict(row['metadata'])
+            if meta.get('ui_only') or meta.get('ui_audit'):
+                continue
+            visible.append({
+                'record_id': row['id'],
+                'msg_type': row['msg_type'],
+                'role': row['role'],
+                'text': str(row['content'] or ''),
+                'timestamp': row['timestamp'],
+            })
+            if len(visible) >= cap:
+                break
+        visible.reverse()
+        return {'conversation_id': child_id, 'name': child.get('name') or child_id, 'messages': visible}
 
     @staticmethod
     async def _job_skill_enabled(conn, skill):
@@ -245,7 +424,10 @@ class ChildConversationStore:
             raise ConversationChanged('任务记录不存在；不会取其他回合的结果。')
         base = {'ok': True, 'request_id': job['id'], 'conversation_id': job['conversation_id'],
                 'parent_conversation_id': job['parent_conversation_id'], 'trigger_task_id': job['trigger_task_id'],
-                'status': job['status'], 'complete': False, 'reply': '', 'replies': [], 'tool_results': [], 'media': [], 'errors': []}
+                'role': job.get('role') or 'subagent',
+                'status': job['status'], 'complete': False, 'reply': '', 'finish_note': '',
+                'report_missing': False, 'report_protocol': 'none', 'report_status': job['status'],
+                'replies': [], 'tool_results': [], 'media': [], 'errors': []}
         if not _allow_invalid and not await self.conversation_job_valid(job):
             status = 'cancelled' if job['status'] == 'cancelled' else 'invalidated'
             return {**base, 'ok': False, 'status': status, 'complete': True,
@@ -289,12 +471,15 @@ class ChildConversationStore:
         turn = continuing or turn
         base.update(reply_group_id=group, run_id=job.get('current_run_id') or (turn['run_id'] if turn else item['run_id']))
         seen_media = set()
+        finish_notes = []
         for row in records if include_content else []:
             meta = object_dict(row['metadata'])
             if meta.get('ui_only') or meta.get('ui_audit'):
                 continue
             if row['msg_type'] == 'ai_reply':
                 base['replies'].append({'record_id': row['id'], 'text': row['content']})
+            elif row['msg_type'] == 'presentation_note':
+                finish_notes.append({'record_id': row['id'], 'text': row['content']})
             if row['msg_type'] == 'runtime_error':
                 base['errors'].append({'record_id': row['id'], 'text': row['content']})
             elif row['msg_type'] == 'agent_result':
@@ -315,6 +500,7 @@ class ChildConversationStore:
         if final is None and base['replies']:
             final = base['replies'][-1]
         base['reply'] = final['text'] if final else ''
+        base['finish_note'] = finish_notes[-1]['text'] if finish_notes else ''
         status = turn['status'] if turn else item['status']
         active = (await config(conn, 'conversation_runs', {})).get(cid) or {}
         if active.get('run_id') == base['run_id'] or status in {'running', 'claimed'}:
@@ -328,7 +514,37 @@ class ChildConversationStore:
             status = 'interrupted'
         base.update(status=status, complete=status in TERMINAL_STATUSES,
                     ok=status not in TERMINAL_STATUSES - {'completed'})
-        if not base['ok']:
+        if include_content:
+            parsed = parse_subagent_report(base['reply'])
+            has_reply = bool(base['reply'].strip())
+            has_finish_note = bool(base['finish_note'].strip())
+            report_missing = status == 'completed' and not has_reply and not has_finish_note
+            base['report_missing'] = report_missing
+            base['report_protocol'] = (
+                parsed['protocol'] if has_reply else ('finish_task' if has_finish_note else 'none')
+            )
+            if parsed['fields']:
+                base['report_fields'] = parsed['fields']
+            declared = parsed['status']
+            if report_missing:
+                base['report_status'] = 'missing'
+                base['ok'] = False
+                base['error'] = '子智能体已停止运行，但未输出最终汇报（可能异常中断、超出轮次或遗漏汇报）。'
+            elif status == 'completed' and declared in {'failed', 'blocked'}:
+                base['report_status'] = declared
+                base['ok'] = False
+                base['error'] = (
+                    parsed['fields'].get('blockers')
+                    or parsed['fields'].get('conclusion')
+                    or f'子智能体主动汇报任务状态为 {declared}。'
+                )
+            elif status == 'completed':
+                base['report_status'] = 'completed'
+            else:
+                base['report_status'] = status
+        else:
+            base['report_status'] = status
+        if not base['ok'] and not base.get('error'):
             base['error'] = (turn.get('error') if turn else None) or item['reason'] or '运行未正常完成'
         return base
 

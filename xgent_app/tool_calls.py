@@ -47,10 +47,12 @@ TOOL_NAMES = {
     'recall_history': 'recall_history', 'load_skill': 'load_skill', 'browse_web': 'browse_web',
     'mcp_search': 'mcp_search_tools', 'mcp_call': 'mcp_call_tool',
     'spawn_subagent': 'spawn_subagent', 'subagent_status': 'check_subagent',
+    'subagent_cancel': 'cancel_subagent',
 }
 SCALAR_FIELDS = {'run': 'command', 'shell': 'command', 'read': 'path', 'grep': 'query', 'intel': 'request',
                  'search': 'query', 'sendfile': 'path', 'over': 'message', 'stdin': 'input',
-                 'load_skill': 'name', 'memory_delete': 'identifier', 'subagent_status': 'request_id'}
+                 'load_skill': 'name', 'memory_delete': 'identifier',
+                 'subagent_status': 'request_id', 'subagent_cancel': 'request_id'}
 TOOLS = {}
 
 
@@ -156,13 +158,22 @@ _tool('mcp_call', '按服务器名、工具名和 JSON 参数直接调用已连�
        'tool': _text('MCP 工具名称'),
        'arguments': {'type': 'object', 'description': '工具 JSON 参数对象'}},
       ['server', 'tool'])
-_tool('spawn_subagent', '原生派发隔离上下文的子对话代理执行后台研究或独立子任务，并返回 request_id。',
-      {'prompt': _text('交给子代理的完整任务说明与交付要求'),
-       'name': _text('可选子对话名称（1-80 字符）'),
-       'role': {'type': 'string', 'enum': ['subagent', 'fast', 'chat'], 'description': '可选模型路由角色'}},
+_tool('spawn_subagent', '原生派发隔离上下文的子对话代理执行后台任务（默认完成后自动回传主对话并唤醒 AI；传 conversation_id 可向已有子智能体追加后续指令）。',
+      {'prompt': _text('交给子代理的完整任务说明、上下文与交付要求'),
+       'name': _text('可选子对话名称（1-80 字符；新建子对话时生效）'),
+       'conversation_id': _text('可选已有子对话 ID；传入则复用该子智能体并追加新指令，不新建对话'),
+       'role': {'type': 'string', 'enum': ['subagent', 'fast', 'chat'], 'description': '可选模型路由角色（需在设置中开启按角色分流模型后生效）'},
+       'auto_notify': {'type': 'boolean', 'description': '完成后是否自动把汇报/失败告警推送回主对话并唤醒 AI，默认 true'}},
       ['prompt'])
-_tool('subagent_status', '查询先前由 spawn_subagent 派发的子代理任务状态与最终回复结果。',
-      {'request_id': _text('spawn_subagent 返回的 request_id')},
+_tool('subagent_status', '查询子代理任务精确回执、查看子对话最新消息，或列出当前父对话下的全部子智能体。',
+      {'request_id': _text('可选：spawn_subagent 返回的 request_id（严格返回该任务的独立回执）'),
+       'conversation_id': _text('可选：子对话 ID（查看该子对话最近几条消息，含用户手动介入的后续回复）'),
+       'include_latest': {'type': 'boolean', 'description': '配合 request_id 使用时，额外附加该子对话最近几条最新消息，默认 false'},
+       'list_all': {'type': 'boolean', 'description': '设为 true（或省略 request_id 与 conversation_id）时列出当前对话下所有子智能体'}},
+      [])
+_tool('subagent_cancel', '中止正在运行或排队中的子智能体任务，并撤销其自动回传回调。',
+      {'request_id': _text('要中止的 spawn_subagent 任务 request_id'),
+       'reason': _text('可选中止原因说明')},
       ['request_id'])
 
 
@@ -326,7 +337,8 @@ def operation(call, session=None):
         else:
             block['body'] = str(args['query'])
     elif kind in {'memory_search', 'memory_upsert', 'memory_delete', 'recall_history',
-                  'load_skill', 'browse_web', 'mcp_search', 'mcp_call', 'spawn_subagent', 'subagent_status'}:
+                  'load_skill', 'browse_web', 'mcp_search', 'mcp_call',
+                  'spawn_subagent', 'subagent_status', 'subagent_cancel'}:
         block['structured_args'] = copy.deepcopy(args)
         if not block['body']:
             block['body'] = json.dumps(args, ensure_ascii=False)

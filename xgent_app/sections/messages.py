@@ -656,7 +656,8 @@ async def _process_conversation_inner(update: Update, context: ContextTypes.DEFA
         model = native_session.model
     # 子对话支持按角色分流（仅在用户手动开启 model_role_routing_enabled 时生效，默认关闭）
     if prov_name and prov_data and model and current_scope().owner_conversation_id:
-        prov_name, prov_data, model = ModelClient.resolve_role_provider_model('subagent', prov_name, prov_data, model)
+        subagent_role = await db.active_conversation_job_role(cid) or 'subagent'
+        prov_name, prov_data, model = ModelClient.resolve_role_provider_model(subagent_role, prov_name, prov_data, model)
 
     if not prov_data or not model:
         mark_outcome('failed')
@@ -1032,6 +1033,15 @@ async def _process_conversation_inner(update: Update, context: ContextTypes.DEFA
                                 else None
                             ),
                         )
+                        _subagent_rt = {
+                            'chat_id': BotConfig.AUTHORIZED_USER_ID,
+                            'timezone': SelfTriggerManager.DEFAULT_TIMEZONE,
+                            'activate_trigger': (
+                                SelfTriggerManager._activate_task
+                                if SelfTriggerManager._scheduler is not None else None
+                            ),
+                            'cancel_trigger': SelfTriggerManager.cancel,
+                        }
                         if wave_items:
                             prefetched_operations.update(
                                 await execute_read_only_wave(
@@ -1045,6 +1055,7 @@ async def _process_conversation_inner(update: Update, context: ContextTypes.DEFA
                                         search_api_key=BotConfig.TAVILY_API_KEY,
                                         permission_mode=permission_mode,
                                         hooks_config_path=hooks_cfg,
+                                        subagent_runtime=_subagent_rt,
                                     ),
                                     max_concurrency=DEFAULT_MAX_PARALLEL_READ_TOOLS,
                                     stop_event=get_or_create_stop_event(),
@@ -1193,6 +1204,15 @@ async def _process_conversation_inner(update: Update, context: ContextTypes.DEFA
                             search_api_key=BotConfig.TAVILY_API_KEY,
                             permission_mode=_effective_perm,
                             hooks_config_path=hooks_cfg,
+                            subagent_runtime={
+                                'chat_id': BotConfig.AUTHORIZED_USER_ID,
+                                'timezone': SelfTriggerManager.DEFAULT_TIMEZONE,
+                                'activate_trigger': (
+                                    SelfTriggerManager._activate_task
+                                    if SelfTriggerManager._scheduler is not None else None
+                                ),
+                                'cancel_trigger': SelfTriggerManager.cancel,
+                            },
                         )
                     if standard_operation is not None:
                         if not standard_operation.get('success'):

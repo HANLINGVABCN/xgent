@@ -379,6 +379,7 @@ class WorkbenchSystemMixin:
         'mcp_call': '外部扩展',
         'spawn_subagent': '子代理编排',
         'subagent_status': '子代理编排',
+        'subagent_cancel': '子代理编排',
     }
 
     def _search_status(self) -> dict:

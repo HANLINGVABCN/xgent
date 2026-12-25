@@ -886,7 +886,7 @@ asyncio.run(main())
     assert res["status_ok"] is True
     assert res["mcp_tool_count"] == 1
     assert res["mcp_param_props"] == ["host"]
-    assert res["builtin_count"] == 26
+    assert res["builtin_count"] == 27
 
     # 3. Verify memories route, page-cache invalidation, tools categories, and chat.js syntax + ordering in Chromium
     from playwright.sync_api import sync_playwright
@@ -1237,3 +1237,209 @@ def test_all_shipped_public_skills_are_pure_standard_skill_md():
     discovered = discover_skills([(sp, "")])
     assert len(discovered) == 10
     assert all(d.format == "standard" and d.description and d.description != "无简介" for d in discovered)
+
+
+# =========================================================================
+# 14. Subagent v2: Auto-Notify, Continue, List/Latest, Cancel, Prompt & Watchdog
+# =========================================================================
+
+def test_subagent_v2_protocol_auto_notify_continue_cancel_and_watchdog():
+    from tests.test_thinking_params import run_in_app
+
+    res = run_in_app(r'''
+import asyncio, json, logging
+from unittest.mock import patch
+from xgent_app.agent_dispatch import dispatch_standard_protocol
+from xgent_app.conversations import bind_conversation, conversation_operation, current_scope
+
+async def main():
+    await bot.UserDataManager.init()
+    db = await bot.BotMemoryDB.get_instance()
+    mgr = bot.get_conversations()
+    try:
+        activated = []
+        cancelled_triggers = []
+        async def fake_activate(task, recovery=False):
+            activated.append((task["id"], recovery))
+        async def fake_cancel(tid):
+            cancelled_triggers.append(tid)
+            await db.cancel_trigger_tasks(tid)
+            return "ok"
+        rt = {"chat_id": 123, "timezone": "Asia/Shanghai", "activate_trigger": fake_activate, "cancel_trigger": fake_cancel}
+
+        parent_created = await db.manage_conversation("create", name="subagent_v2_parent", select=False)
+        async with conversation_operation(parent_created["conversation_id"], fresh=True):
+            parent_scope = current_scope()
+            parent_prompt = bot.build_conversation_system_prompt(True)
+            assert "【子智能体协作与汇报协议】" not in parent_prompt
+
+            # 1. spawn_subagent defaults to auto_notify=True & records role='fast'
+            s1 = await dispatch_standard_protocol(
+                {"type": "spawn_subagent", "body": "", "structured_args": {
+                    "name": "worker_alpha", "prompt": "第一轮任务", "role": "fast",
+                }},
+                executor=bot.AgentExecutor, provider_api_format="openai",
+                stop_event_factory=lambda: None, logger=logging.getLogger("t"),
+                subagent_runtime=rt,
+            )
+            assert s1["success"] and s1["job"]["trigger_task_id"] and s1["job"]["role"] == "fast", s1
+            assert len(activated) == 1 and activated[0][0] == s1["job"]["trigger_task_id"]
+            child_cid = s1["job"]["conversation_id"]
+            req1 = s1["job"]["id"]
+            assert await db.active_conversation_job_role(child_cid) == "fast"
+
+            # Child system prompt injects subagent protocol
+            child_scope = await mgr.resolve(child_cid)
+            with bind_conversation(child_scope):
+                child_prompt = bot.build_conversation_system_prompt(True)
+                assert "【子智能体协作与汇报协议】" in child_prompt and "[SUBAGENT_REPORT]" in child_prompt
+
+            # 2. spawn_subagent with conversation_id reuses same child & supports auto_notify=False
+            s2 = await dispatch_standard_protocol(
+                {"type": "spawn_subagent", "body": "", "structured_args": {
+                    "conversation_id": child_cid, "prompt": "第二轮追问", "auto_notify": False,
+                }},
+                executor=bot.AgentExecutor, provider_api_format="openai",
+                stop_event_factory=lambda: None, logger=logging.getLogger("t"),
+                subagent_runtime=rt,
+            )
+            assert s2["success"] and s2["job"]["conversation_id"] == child_cid and s2["job"]["trigger_task_id"] is None, s2
+            assert s2["reused_conversation"] is True
+
+            # 3. Simulate Turn 1 completing with NO reply -> missing-report watchdog flags report_missing & ok=False
+            async with mgr.operation(await mgr.resolve(child_cid), execution=True):
+                cscope = current_scope()
+                item = await db.queue_enqueue(scope=cscope, instance="0" * 32,
+                    request_key="conversation-job:" + req1, text="第一轮任务", chat_id=123)
+                await db.bind_conversation_job_queue(req1, item["id"])
+                await db.queue_claim(cscope, first_id=item["id"], owner="0" * 32)
+                mgr._run_outcome = "completed"
+            silent_res = await db.conversation_job_result(req1, parent_scope.conversation_id)
+            assert silent_res["status"] == "completed" and silent_res["complete"] is True
+            assert silent_res["report_missing"] is True and silent_res["ok"] is False and silent_res["report_status"] == "missing", silent_res
+
+            # Check trigger_delivery builds explicit failure alert when report_missing=True
+            captured_deliveries = []
+            async def fake_process(update, context, internal_text, **kwargs):
+                captured_deliveries.append(internal_text)
+                mgr._run_outcome = "completed"
+            run_missing, _ = await db.create_trigger_run(s1["job"]["trigger_task_id"], 100, "process_exit")
+            await db.finish_trigger_run(run_missing["run_id"], finished_at=101, status="completed", exit_code=0,
+                                        output=json.dumps(silent_res, ensure_ascii=False))
+            with patch.dict(bot.SelfTriggerManager._ns, {"process_conversation": fake_process}):
+                await bot.SelfTriggerManager._deliver_run(run_missing["run_id"])
+            assert captured_deliveries and "[子智能体失败/未汇报回执]" in captured_deliveries[0], captured_deliveries
+
+            # 4. Simulate manual user message & structured [SUBAGENT_REPORT] failure vs success
+            s3 = await dispatch_standard_protocol(
+                {"type": "spawn_subagent", "body": "", "structured_args": {
+                    "name": "worker_beta", "prompt": "测试结构化汇报", "auto_notify": True,
+                }},
+                executor=bot.AgentExecutor, provider_api_format="openai",
+                stop_event_factory=lambda: None, logger=logging.getLogger("t"),
+                subagent_runtime=rt,
+            )
+            beta_cid = s3["job"]["conversation_id"]
+            req3 = s3["job"]["id"]
+            async with mgr.operation(await mgr.resolve(beta_cid), execution=True):
+                cscope = current_scope()
+                item = await db.queue_enqueue(scope=cscope, instance="0" * 32,
+                    request_key="conversation-job:" + req3, text="测试结构化汇报", chat_id=123)
+                await db.bind_conversation_job_queue(req3, item["id"])
+                await db.queue_claim(cscope, first_id=item["id"], owner="0" * 32)
+                await db.record_global_message(123, 123, "ai_reply", "assistant",
+                    "[SUBAGENT_REPORT]\n状态：completed\n结论：全部验证通过\n关键结果与产物：/tmp/ok.txt\n未完成或阻塞项：无\n[/SUBAGENT_REPORT]",
+                    metadata={"reply_group_id": "g-beta", "run_id": cscope.run_id})
+                mgr._run_outcome = "completed"
+            # Add a later manual intervention turn
+            async with mgr.operation(await mgr.resolve(beta_cid), execution=True):
+                await db.record_global_message(123, 123, "user_text", "user", "主人手动追问")
+                await db.record_global_message(123, 123, "ai_reply", "assistant", "主人手动追问后的最新回复")
+
+            # check_subagent with include_latest sees BOTH exact request result AND manual follow-up
+            chk_latest = await dispatch_standard_protocol(
+                {"type": "subagent_status", "body": "", "structured_args": {
+                    "request_id": req3, "include_latest": True,
+                }},
+                executor=bot.AgentExecutor, provider_api_format="openai",
+                stop_event_factory=lambda: None, logger=logging.getLogger("t"),
+            )
+            assert chk_latest["success"] and chk_latest["result"]["ok"] is True
+            assert chk_latest["result"]["report_protocol"] == "structured"
+            assert "全部验证通过" in chk_latest["output"]
+            assert "主人手动追问后的最新回复" in chk_latest["output"]
+
+            # check_subagent with conversation_id only sees recent messages
+            chk_conv = await dispatch_standard_protocol(
+                {"type": "subagent_status", "body": "", "structured_args": {"conversation_id": beta_cid}},
+                executor=bot.AgentExecutor, provider_api_format="openai",
+                stop_event_factory=lambda: None, logger=logging.getLogger("t"),
+            )
+            assert chk_conv["success"] and "主人手动追问后的最新回复" in chk_conv["output"]
+
+            # check_subagent list mode (empty args) lists both children
+            chk_list = await dispatch_standard_protocol(
+                {"type": "subagent_status", "body": "", "structured_args": {}},
+                executor=bot.AgentExecutor, provider_api_format="openai",
+                stop_event_factory=lambda: None, logger=logging.getLogger("t"),
+            )
+            assert chk_list["success"] and len(chk_list["children"]) == 2, chk_list
+
+            # Structured blocked/failed self-report marks ok=False
+            s4 = await dispatch_standard_protocol(
+                {"type": "spawn_subagent", "body": "", "structured_args": {
+                    "name": "worker_blocked", "prompt": "测试受阻汇报", "auto_notify": False,
+                }},
+                executor=bot.AgentExecutor, provider_api_format="openai",
+                stop_event_factory=lambda: None, logger=logging.getLogger("t"),
+            )
+            async with mgr.operation(await mgr.resolve(s4["job"]["conversation_id"]), execution=True):
+                cscope = current_scope()
+                item = await db.queue_enqueue(scope=cscope, instance="0" * 32,
+                    request_key="conversation-job:" + s4["job"]["id"], text="测试受阻汇报", chat_id=123)
+                await db.bind_conversation_job_queue(s4["job"]["id"], item["id"])
+                await db.queue_claim(cscope, first_id=item["id"], owner="0" * 32)
+                await db.record_global_message(123, 123, "ai_reply", "assistant",
+                    "[SUBAGENT_REPORT]\n状态：blocked\n结论：缺少目标凭证\n未完成或阻塞项：需要用户授权\n[/SUBAGENT_REPORT]",
+                    metadata={"reply_group_id": "g-blk", "run_id": cscope.run_id})
+                mgr._run_outcome = "completed"
+            blk_res = await db.conversation_job_result(s4["job"]["id"], parent_scope.conversation_id)
+            assert blk_res["report_protocol"] == "structured" and blk_res["report_status"] == "blocked" and blk_res["ok"] is False
+
+            # 5. cancel_subagent cancels job & its callback trigger
+            s5 = await dispatch_standard_protocol(
+                {"type": "spawn_subagent", "body": "", "structured_args": {
+                    "name": "worker_cancel", "prompt": "待取消任务", "auto_notify": True,
+                }},
+                executor=bot.AgentExecutor, provider_api_format="openai",
+                stop_event_factory=lambda: None, logger=logging.getLogger("t"),
+                subagent_runtime=rt,
+            )
+            cancel_res = await dispatch_standard_protocol(
+                {"type": "subagent_cancel", "body": "", "structured_args": {
+                    "request_id": s5["job"]["id"], "reason": "不再需要",
+                }},
+                executor=bot.AgentExecutor, provider_api_format="openai",
+                stop_event_factory=lambda: None, logger=logging.getLogger("t"),
+                subagent_runtime=rt,
+            )
+            assert cancel_res["success"] and cancel_res["job"]["status"] == "cancelled"
+            assert s5["job"]["trigger_task_id"] in cancelled_triggers
+            t_after = await db.get_trigger_task(s5["job"]["trigger_task_id"])
+            assert t_after and t_after["status"] == "cancelled"
+
+        print(json.dumps({
+            "ok": True,
+            "activated_count": len(activated),
+            "cancelled_count": len(cancelled_triggers),
+            "delivery_failed_alert": "[子智能体失败/未汇报回执]" in captured_deliveries[0],
+        }))
+    finally:
+        await db.close()
+
+asyncio.run(main())
+''')
+    assert res["ok"] is True
+    assert res["activated_count"] == 3
+    assert res["cancelled_count"] == 1
+    assert res["delivery_failed_alert"] is True

@@ -310,31 +310,137 @@ class SelfTriggerDeliveryMixin:
         condition_text = task.get('condition_expr') or '(无；命令退出即完成)'
         matched_text = ', '.join(matched_conditions) if matched_conditions else '(无)'
         warning_statuses = {'failed', 'condition_unmatched', 'interrupted'}
-        notice_emoji = '⚠️' if run.get('status') in warning_statuses or run.get('error') else '🔔'
-        visible_notice = (
-            f"{notice_emoji} 后台任务已产生结果\n"
-            f"任务概述：{task_summary}\n"
-            f"结果状态：{reason_text}\n"
-            f"任务 ID：{task['id']}\n"
-            f"系统已记录完整执行结果，正在检查是否继续唤醒 AI。"
-        )
-        internal_result = (
-            f"[后台任务结果]\n"
-            f"这是系统在未来时间自动注入的真实执行结果，不是用户刚发送的新请求。"
-            f"Telegram 中已经显示过任务完成系统提醒和 Agent 轮数整理提示。请根据任务概述和执行结果自然地继续处理，"
-            f"不要重复系统提醒、不要复述内部协议。需要发送文件时可继续使用 sendfile。\n\n"
-            f"任务 ID: {task['id']}\n"
-            f"任务概述: {task_summary}\n"
-            f"原始用户请求: {original_request}\n"
-            f"后台命令: {task['command']}\n"
-            f"结果原因: {reason_text}\n"
-            f"条件表达式: {condition_text}\n"
-            f"已匹配条件: {matched_text}\n"
-            f"退出码: {run.get('exit_code')}\n"
-            f"错误: {run.get('error') or '(无)'}\n"
-            f"完整输出文件: {run.get('output_path') or '(无)'}\n\n"
-            f"命令输出:\n{output_text}"
-        )
+        subagent_payload = None
+        if child_job is not None:
+            try:
+                subagent_payload = await db.conversation_job_result(
+                    child_job['id'], child_job['parent_conversation_id'], include_content=True,
+                )
+            except Exception as exc:
+                logger.warning(f"读取子智能体回执详情失败 {child_job['id']}: {exc}")
+
+        if child_job is not None and isinstance(subagent_payload, dict):
+            child_session = await db.get_session(child_job['conversation_id'])
+            child_label = (child_session or {}).get('name') or child_job['conversation_id']
+            job_status = str(subagent_payload.get('status') or 'unknown')
+            report_missing = bool(subagent_payload.get('report_missing'))
+            report_status = str(subagent_payload.get('report_status') or job_status)
+            report_protocol = str(subagent_payload.get('report_protocol') or 'none')
+            is_subagent_failure = (
+                not subagent_payload.get('ok')
+                or report_missing
+                or report_status in {'failed', 'blocked', 'missing'}
+                or run.get('status') in warning_statuses
+                or bool(run.get('error'))
+            )
+            reply_raw = str(subagent_payload.get('reply') or '').strip()
+            finish_note = str(subagent_payload.get('finish_note') or '').strip()
+            effective_reply = reply_raw or finish_note
+            reply_clipped = clip_middle_text(effective_reply, 22000, '子智能体汇报') if effective_reply else ''
+            err_items = subagent_payload.get('errors') or []
+            err_lines = [
+                f"- {'[中间报错] ' if e.get('intermediate') else ''}{clip_middle_text(str(e.get('text') or ''), 600, '错误')}"
+                for e in err_items[-5:]
+            ]
+            tool_items = subagent_payload.get('tool_results') or []
+            tool_lines = [
+                f"- [{t.get('kind') or 'tool'}] {clip_middle_text(str(t.get('text') or ''), 500, '工具输出')}"
+                for t in tool_items[-5:]
+            ]
+            media_items = subagent_payload.get('media') or []
+            media_lines = [
+                f"- {m.get('artifact_path') or m.get('path') or m.get('filename') or '(未知媒体)'}"
+                for m in media_items[:10]
+            ]
+            extras: List[str] = []
+            if err_lines:
+                extras.append("错误记录:\n" + "\n".join(err_lines))
+            if (is_subagent_failure or not reply_raw) and tool_lines:
+                extras.append(f"最近工具输出（共 {len(tool_items)} 条）:\n" + "\n".join(tool_lines))
+            if media_lines:
+                extras.append("关联产物/媒体:\n" + "\n".join(media_lines))
+            extras_block = ("\n\n" + "\n\n".join(extras)) if extras else ""
+
+            if is_subagent_failure:
+                failure_reason = (
+                    subagent_payload.get('error')
+                    or run.get('error')
+                    or ('子智能体未输出最终汇报就停止了运行' if report_missing else f'子智能体异常结束（状态: {job_status}）')
+                )
+                status_label = '未产出最终汇报（疑似异常退出或遗漏汇报）' if report_missing else f'{job_status} / {report_status}'
+                visible_notice = (
+                    f"⚠️ 子智能体执行失败或未产出汇报\n"
+                    f"子智能体：{child_label}\n"
+                    f"任务概述：{task_summary}\n"
+                    f"结果状态：{status_label}\n"
+                    f"请求 ID：{child_job['id']}\n"
+                    f"系统已记录异常详情，正在检查是否继续唤醒 AI。"
+                )
+                internal_result = (
+                    f"[子智能体失败/未汇报回执]\n"
+                    f"这是后台子智能体执行失败、异常停止、主动汇报受阻或未输出最终汇报时，系统自动回传的告警，不是用户刚发送的新请求。"
+                    f"请核对下方状态、失败原因与工具记录，不要假装任务已完成；可根据需要向用户如实说明，或调用 spawn_subagent 并传入同一个 conversation_id 向该子智能体追问/重试。\n\n"
+                    f"子智能体名称: {child_label}\n"
+                    f"request_id: {child_job['id']}\n"
+                    f"子对话 ID: {child_job['conversation_id']}\n"
+                    f"任务 ID: {task['id']}\n"
+                    f"任务概述: {task_summary}\n"
+                    f"原始委派任务: {original_request}\n"
+                    f"执行状态: {job_status} (report_status={report_status}, report_missing={report_missing})\n"
+                    f"失败或告警原因: {failure_reason}\n\n"
+                    f"子智能体回复:\n{reply_clipped or '(无最终汇报 — 子智能体可能在中途崩溃、超出轮次或忘记汇报)'}"
+                    f"{extras_block}"
+                )
+            else:
+                visible_notice = (
+                    f"🤖 子智能体已完成汇报\n"
+                    f"子智能体：{child_label}\n"
+                    f"任务概述：{task_summary}\n"
+                    f"结果状态：已完成\n"
+                    f"请求 ID：{child_job['id']}\n"
+                    f"系统已记录完整执行结果，正在检查是否继续唤醒 AI。"
+                )
+                internal_result = (
+                    f"[子智能体任务回执]\n"
+                    f"这是后台子智能体完成后系统自动回传的真实汇报，不是用户刚发送的新请求。"
+                    f"请结合当前对话上下文自然地向用户汇总结果或继续推进，不要重复系统提醒、不要复述内部协议；"
+                    f"如需继续向该子智能体发消息追问，可调用 spawn_subagent 并传入相同 conversation_id。\n\n"
+                    f"子智能体名称: {child_label}\n"
+                    f"request_id: {child_job['id']}\n"
+                    f"子对话 ID: {child_job['conversation_id']}\n"
+                    f"任务 ID: {task['id']}\n"
+                    f"任务概述: {task_summary}\n"
+                    f"原始委派任务: {original_request}\n"
+                    f"执行状态: {job_status} (汇报协议: {report_protocol})\n\n"
+                    f"子智能体最终汇报:\n{reply_clipped or '(无正文回复，详见工具输出)'}"
+                    f"{extras_block}"
+                )
+        else:
+            notice_emoji = '⚠️' if run.get('status') in warning_statuses or run.get('error') else '🔔'
+            visible_notice = (
+                f"{notice_emoji} 后台任务已产生结果\n"
+                f"任务概述：{task_summary}\n"
+                f"结果状态：{reason_text}\n"
+                f"任务 ID：{task['id']}\n"
+                f"系统已记录完整执行结果，正在检查是否继续唤醒 AI。"
+            )
+            internal_result = (
+                f"[后台任务结果]\n"
+                f"这是系统在未来时间自动注入的真实执行结果，不是用户刚发送的新请求。"
+                f"Telegram 中已经显示过任务完成系统提醒和 Agent 轮数整理提示。请根据任务概述和执行结果自然地继续处理，"
+                f"不要重复系统提醒、不要复述内部协议。需要发送文件时可继续使用 sendfile。\n\n"
+                f"任务 ID: {task['id']}\n"
+                f"任务概述: {task_summary}\n"
+                f"原始用户请求: {original_request}\n"
+                f"后台命令: {task['command']}\n"
+                f"结果原因: {reason_text}\n"
+                f"条件表达式: {condition_text}\n"
+                f"已匹配条件: {matched_text}\n"
+                f"退出码: {run.get('exit_code')}\n"
+                f"错误: {run.get('error') or '(无)'}\n"
+                f"完整输出文件: {run.get('output_path') or '(无)'}\n\n"
+                f"命令输出:\n{output_text}"
+            )
 
         # 投递走 MirrorBot（idle.build_trigger_delivery_bot）：TG + 网页双通道。
         # 不再取 cls._application.bot——那要求 PTB 存在，纯 Web 模式直接
