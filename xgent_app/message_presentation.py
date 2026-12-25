@@ -301,9 +301,13 @@ async def finish_shared_presentation(ns: Dict[str, Any], context: Any, turn: Any
                 'epoch': outbox.snapshot()['epoch'],
                 'message_ids': message.presentation_message_ids,
             }
+    if isinstance(metadata.get('ask_form'), dict) or getattr(turn, 'awaiting_input', False):
+        await db.backfill_attachment_metadata(row_id, row.get('metadata'), metadata)
+        await publish_saved_reply(context, row_id)
+        return
     if turn.reason and row['msg_type'] == ns['MessageType'].AGENT_STATUS:
         presentation['summary'] = {**summary, 'reason': ''}
-    if turn.folded:
+    if turn.folded and message.kind == row['msg_type']:
         base = message.base_text if 'html' in str(message.parse_mode).lower() else html.escape(message.base_text)
         display = base + '\n\n<i>' + html.escape(summary_line(presentation['summary'])) + '</i>'
         telegram_base = message.telegram_body if message.kind == 'agent_result' else base
@@ -325,7 +329,7 @@ async def finish_shared_presentation(ns: Dict[str, Any], context: Any, turn: Any
             )
         metadata['display'] = {'content': display, 'parse_mode': 'HTML'}
     await db.backfill_attachment_metadata(row_id, row.get('metadata'), metadata)
-    await publish_saved_reply(context, row_id, message)
+    await publish_saved_reply(context, row_id, message if message.kind == row['msg_type'] else None)
 
 
 def is_presentation_stop(ns: Dict[str, Any], button: Any) -> bool:

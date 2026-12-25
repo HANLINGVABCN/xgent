@@ -55,6 +55,7 @@ class AskQuestion:
     options: List[str] = field(default_factory=list)   # single/multi 的选项
     other: bool = False            # 是否追加「自定义」入口
     var: str = ""                  # secret 的环境变量名
+    optional: bool = False         # 是否选填（默认 False 必填）
 
     @property
     def allows_custom(self) -> bool:
@@ -85,12 +86,12 @@ class AskForm:
         if q.qtype == "secret":
             return bool(entry.get("filled"))
         if q.qtype == "text":
-            return bool(entry.get("custom"))
+            return bool(str(entry.get("custom") or "").strip())
         selected = entry.get("selected") or []
-        return bool(selected) or bool(entry.get("custom"))
+        return bool(selected) or bool(str(entry.get("custom") or "").strip())
 
     def unanswered(self, draft: Dict[str, Dict[str, Any]]) -> List[AskQuestion]:
-        return [q for q in self.questions if not self._answered(q, draft.get(q.qid))]
+        return [q for q in self.questions if not q.optional and not self._answered(q, draft.get(q.qid))]
 
     # ---- 键盘渲染（三端共用同一套 InlineKeyboardMarkup）----
     def build_keyboard(self, ask_id: str, draft: Dict[str, Dict[str, Any]]) -> InlineKeyboardMarkup:
@@ -102,7 +103,8 @@ class AskForm:
 
             # 每题开头放一行说明性按钮（不可点，callback=noop），显示题号+类型+提示。
             type_label = {"single": "单选", "multi": "多选", "text": "自定义", "secret": "密钥"}[q.qtype]
-            head = f"{q.label or 'Q'}·{type_label}: {_ellipsis(q.prompt, 40)}"
+            opt_tag = "·选填" if q.optional else ""
+            head = f"{q.label or 'Q'}·{type_label}{opt_tag}: {_ellipsis(q.prompt, 40)}"
             rows.append([InlineKeyboardButton(head, callback_data="noop")])
 
             if q.qtype in ("single", "multi"):
@@ -189,10 +191,13 @@ def parse_ask_form(body: str) -> Tuple[Optional[AskForm], Optional[str]]:
         header = _HEADER_RE.match(line)
         stripped = line.strip()
 
-        # 选项行 / +other 归属当前题；但只有在已经开了一道题时才算。
+        # 选项行 / +other / +optional 归属当前题；但只有在已经开了一道题时才算。
         if current is not None and not header:
             if stripped.lower() in ("+other", "+自定义", "＋other"):
                 current.other = True
+                continue
+            if stripped.lower() in ("+optional", "+选填", "＋optional", "＋选填"):
+                current.optional = True
                 continue
             if stripped.startswith(("-", "•", "*")):
                 opt = stripped[1:].strip()
@@ -212,13 +217,18 @@ def parse_ask_form(body: str) -> Tuple[Optional[AskForm], Optional[str]]:
         if not prompt:
             return None, f"ask 表单错误：题目 {label!r} 缺少问题文字。"
 
+        optional = False
+        if raw_type.endswith(("?", "？")):
+            optional = True
+            raw_type = raw_type[:-1].strip()
+
         qtype, var, err = _normalize_type(raw_type, label)
         if err:
             return None, err
 
         current = AskQuestion(
             qid=str(len(questions)), qtype=qtype, prompt=prompt,
-            label=label, var=var,
+            label=label, var=var, optional=optional,
         )
         questions.append(current)
 
@@ -274,6 +284,7 @@ class PendingAsk:
     input_notices: Dict[str, Any] = field(default_factory=dict, repr=False)
     native_session: Any = field(default=None, repr=False)
     reply_group_id: Optional[str] = None
+    tg_sync_task: Any = field(default=None, repr=False)
 
     def ensure_entry(self, qid: str) -> Dict[str, Any]:
         return self.draft.setdefault(qid, {})
@@ -282,7 +293,8 @@ class PendingAsk:
         return {'version': 1, 'id': self.ask_id, 'conversation_id': self.conversation_id,
                 'generation': self.generation, 'revision': self.revision, 'status': status or self.status,
                 'questions': [{'id': q.qid, 'type': q.qtype, 'label': q.label, 'prompt': q.prompt,
-                               'options': list(q.options), 'other': q.other, 'var': q.var}
+                               'options': list(q.options), 'other': q.other, 'var': q.var,
+                               'optional': bool(q.optional)}
                               for q in self.form.questions], 'draft': copy.deepcopy(self.draft)}
 
 

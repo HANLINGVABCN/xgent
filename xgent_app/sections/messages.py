@@ -1135,7 +1135,9 @@ async def _process_conversation_inner(update: Update, context: ContextTypes.DEFA
                                 conversation_id=cid,
                                 chat_id=update.effective_chat.id,
                                 notice=f"[权限审批] 等待用户确认 {_tool_label} ({_risk})",
-                                display_metadata={'ask_form': _pending_appr.web_snapshot()},
+                                display_metadata={'ask_form': _pending_appr.web_snapshot(), **({'web_live': {
+                                    'epoch': context.bot.outbox.snapshot()['epoch'], 'message_ids': [_appr_msg.message_id]}}
+                                    if getattr(context.bot, 'outbox', None) is not None else {})},
                             )
                             _pending_appr.form_record_id = current_turn().last_record_id
                             await publish_saved_reply(context, _pending_appr.form_record_id)
@@ -1636,17 +1638,18 @@ async def _process_conversation_inner(update: Update, context: ContextTypes.DEFA
             # resume_from_ask 重新进入。把"进行中"状态改成"等待填写"，不再叫模型。
             if form_shown:
                 current_turn().awaiting_input = True
-                with contextlib.suppress(Exception):
-                    await safe_edit_text(
-                        agent_stop_msg,
-                        build_agent_round_status(
-                            operation_iteration,
-                            "completed",
-                            origin=agent_origin,
-                            operation_count=len(protocol_blocks),
-                        ),
-                        reply_markup=None,
-                    )
+                if not getattr(agent_stop_msg, 'hidden', False):
+                    with contextlib.suppress(Exception):
+                        await safe_edit_text(
+                            agent_stop_msg,
+                            build_agent_round_status(
+                                operation_iteration,
+                                "completed",
+                                origin=agent_origin,
+                                operation_count=len(protocol_blocks),
+                            ),
+                            reply_markup=None,
+                        )
                 break
 
             # over 协议的拦截点，全局就这一处：模型说了不必回灌，且这一轮每个操作都成功，

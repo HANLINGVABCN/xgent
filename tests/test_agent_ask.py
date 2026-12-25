@@ -136,6 +136,40 @@ class KeyboardAndAnswerTests(unittest.TestCase):
         unanswered = [q.qid for q in self.form.unanswered(draft)]
         self.assertEqual(unanswered, ["1", "2", "3"])
 
+    def test_optional_questions_via_suffix_and_directive_and_tool_schema(self):
+        form, err = parse_ask_form(
+            "Q1|single|必选环境\n- 测试\n- 生产\n"
+            "Q2|text?|可选补充\n"
+            "Q3|multi|可选标签\n- A\n- B\n+optional\n"
+            "Q4|密钥:OPT_KEY？|可选密钥"
+        )
+        self.assertIsNone(err)
+        self.assertEqual([q.optional for q in form.questions], [False, True, True, True])
+        # Only Q1 is required; leaving Q2/Q3/Q4 empty passes unanswered().
+        self.assertEqual([q.qid for q in form.unanswered({})], ["0"])
+        self.assertEqual(form.unanswered({"0": {"selected": [0]}}), [])
+        # Whitespace-only text does not satisfy a required question.
+        req_form, _ = parse_ask_form("Q1|text|必填备注")
+        self.assertEqual([q.qid for q in req_form.unanswered({"0": {"custom": "   "}})], ["0"])
+        # Keyboard marks optional questions clearly.
+        kb = form.build_keyboard("opt1", {})
+        flat = [btn.text for row in kb.inline_keyboard for btn in row]
+        self.assertTrue(any("选填" in t and "可选补充" in t for t in flat))
+        # Tool call schema supports optional=True.
+        from xgent_app.tool_calls import operation
+        blk = operation({
+            "id": "call_opt", "name": "ask_user",
+            "arguments": {"questions": [
+                {"label": "Q1", "type": "text", "prompt": "必填"},
+                {"label": "Q2", "type": "text", "prompt": "选填", "optional": True},
+            ]},
+        })
+        self.assertEqual([q.optional for q in blk["ask_form"].questions], [False, True])
+        pending = PendingAsk(ask_id="opt1", form=blk["ask_form"], generation=1,
+                             turn_history_snapshot=[], agent_iteration=1, chat_id=1)
+        snap = pending.web_snapshot()
+        self.assertEqual([q["optional"] for q in snap["questions"]], [False, True])
+
 
 class SecretStoreTests(unittest.TestCase):
     def test_set_keeps_environment_private_and_calls_register_hook(self):

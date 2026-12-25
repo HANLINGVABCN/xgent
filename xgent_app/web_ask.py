@@ -9,8 +9,33 @@ import asyncio
 _settling = set()
 
 
+async def _push_telegram_ask_update(namespace, pending, bot, *, status='pending', require_delivery=False):
+    from .presentation import message_presentation
+    from .conversations import replay_conversation
+    from contextlib import nullcontext
+    hint = {'kind': 'agent_result', 'mode': 'folded', 'ask_id': pending.ask_id, 'purpose': 'form'}
+    route = replay_conversation(pending.conversation_context) if pending.conversation_context else nullcontext()
+    with route, message_presentation(hint):
+        if status == 'submitted':
+            from .telegram_form_receipts import build
+            from .telegram_presentation import chat_display
+            spec = build(pending)
+            spec['owner_id'] = pending.form_message_id
+            hint.update(audience=['telegram'], model_context=False, record_id=pending.form_record_id)
+            with message_presentation(hint), chat_display({'telegram_native': spec}):
+                await bot.edit_message_text(chat_id=pending.chat_id, message_id=pending.form_message_id,
+                    text=spec['fallback'][0], parse_mode='HTML', reply_markup=None)
+        else:
+            await bot.edit_message_reply_markup(chat_id=pending.chat_id, message_id=pending.form_message_id,
+                reply_markup=pending.form.build_keyboard(pending.ask_id, pending.draft) if status == 'pending' else None)
+    if require_delivery and hasattr(bot, '_tg_channel'):
+        channel = bot._tg_channel()
+        if not await channel.wait_idle(timeout=5):
+            raise RuntimeError('表单更新尚未送达，输入保留。')
+
+
 @without_ui_history
-async def sync_ask(namespace, pending, *, status='pending', require_delivery=False):
+async def sync_ask(namespace, pending, *, status='pending', require_delivery=False, defer_telegram=False):
     """Save only safe form state; the model-history snapshot remains in memory."""
     db = await namespace['BotMemoryDB'].get_instance()
     if pending.form_record_id is not None:
@@ -23,35 +48,35 @@ async def sync_ask(namespace, pending, *, status='pending', require_delivery=Fal
     # The creator owns the logical/native message mapping (or the CLI screen).
     # A fresh bot can interpret the logical ID as a native Telegram ID instead.
     bot = pending.form_bot or namespace['build_trigger_delivery_bot'](int(pending.chat_id))
+    prev_task = getattr(pending, 'tg_sync_task', None)
+    if prev_task is not None and not prev_task.done():
+        prev_task.cancel()
+        pending.tg_sync_task = None
     if pending.form_message_id is not None:
-        try:
-            from .presentation import message_presentation
-            from .conversations import replay_conversation
-            from contextlib import nullcontext
-            hint = {'kind':'agent_result','mode':'folded','ask_id':pending.ask_id,'purpose':'form'}
-            route = replay_conversation(pending.conversation_context) if pending.conversation_context else nullcontext()
-            with route, message_presentation(hint):
-                if status == 'submitted':
-                    from .telegram_form_receipts import build
-                    from .telegram_presentation import chat_display
-                    spec = build(pending)
-                    spec['owner_id'] = pending.form_message_id
-                    hint.update(audience=['telegram'], model_context=False, record_id=pending.form_record_id)
-                    with message_presentation(hint), chat_display({'telegram_native': spec}):
-                        await bot.edit_message_text(chat_id=pending.chat_id, message_id=pending.form_message_id,
-                            text=spec['fallback'][0], parse_mode='HTML', reply_markup=None)
-                else:
-                    await bot.edit_message_reply_markup(chat_id=pending.chat_id, message_id=pending.form_message_id,
-                        reply_markup=pending.form.build_keyboard(pending.ask_id, pending.draft) if status=='pending' else None)
-            if require_delivery and hasattr(bot, '_tg_channel'):
-                channel = bot._tg_channel()
-                if not await channel.wait_idle(timeout=5):
-                    raise RuntimeError('表单更新尚未送达，输入保留。')
-        except Exception:
-            if require_delivery:
-                raise
-            import logging
-            logging.getLogger(__name__).warning('原表单按钮更新失败，草稿已保留；不重发表单', exc_info=True)
+        if defer_telegram and status == 'pending' and not require_delivery and not hasattr(bot, '_tg_channel'):
+            async def _bg_tg_sync():
+                try:
+                    await asyncio.sleep(0.08)
+                    if pending.status != 'pending':
+                        return
+                    await _push_telegram_ask_update(namespace, pending, bot, status='pending', require_delivery=False)
+                except asyncio.CancelledError:
+                    return
+                except Exception:
+                    import logging
+                    logging.getLogger(__name__).warning('原表单按钮异步更新失败，草稿已保留；不重发表单', exc_info=True)
+            task = asyncio.create_task(_bg_tg_sync())
+            pending.tg_sync_task = task
+            _settling.add(task)
+            task.add_done_callback(lambda t: _settling.discard(t))
+        else:
+            try:
+                await _push_telegram_ask_update(namespace, pending, bot, status=status, require_delivery=require_delivery)
+            except Exception:
+                if require_delivery:
+                    raise
+                import logging
+                logging.getLogger(__name__).warning('原表单按钮更新失败，草稿已保留；不重发表单', exc_info=True)
     context = namespace['_SelfTriggerContext'](bot)
     if pending.form_record_id is not None:
         await namespace['publish_saved_reply'](context, pending.form_record_id)
@@ -161,9 +186,12 @@ async def _handle_ask(namespace, method, data, background, *, idempotent=False):
                     draft[qid] = {'filled': True}
             pending.draft = draft
             pending.revision += 1
-            await sync_ask(namespace,pending)
-            if action=='submit' and pending.form.unanswered(pending.draft):
-                raise ValueError('请填写全部问题后再提交')
+            if action == 'submit':
+                if pending.form.unanswered(pending.draft):
+                    await sync_ask(namespace, pending, defer_telegram=True)
+                    raise ValueError('请填写全部必填问题后再提交')
+            else:
+                await sync_ask(namespace, pending, defer_telegram=True)
         snapshot = pending.web_snapshot()
         if action!='save':
             pending.status = 'submitted' if action=='submit' else 'cancelled'

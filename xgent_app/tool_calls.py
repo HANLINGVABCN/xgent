@@ -113,11 +113,12 @@ _tool('file_base64', '将 Base64 数据写入文件；用于二进制，不能�
 _tool('edit', '唯一字符串原地替换，自动备份；匹配失败需重读，不用整体覆盖。',
       {'path': _text('已有文件路径'), 'old': _text('唯一旧串，保留原缩进与换行。'),
        'new': _text('替换后的原文，保留所有空格与换行。')}, ['path', 'old', 'new'])
-_tool('ask', '向用户发多问题表单；密钥只进入用户私密字段，模型只能取得变量名。',
+_tool('ask', '向用户发多问题表单；密钥只进入用户私密字段，模型只能取得变量名。选填题设 optional=true。',
       {'questions': {'type': 'array', 'minItems': 1, 'items': _schema({
           'label': _text('题号，如 Q1'), 'type': {'type': 'string', 'enum': ['single', 'multi', 'text', 'secret']},
           'prompt': _text('问题文字'), 'options': {'type': 'array', 'items': {'type': 'string'}},
-          'other': {'type': 'boolean'}, 'variable': _text('secret 类型的大写环境变量名')},
+          'other': {'type': 'boolean'}, 'optional': {'type': 'boolean', 'description': '是否为选填题（默认 false 必填）'},
+          'variable': _text('secret 类型的大写环境变量名')},
           ['label', 'type', 'prompt'])}}, ['questions'])
 _tool('memory_search', '按关键词/作用域/标签检索结构化长期记忆（FTS5 + 时效与重要度排序）。',
       {'query': _text('检索关键词；留空则返回重要且最新的记忆列表'),
@@ -395,6 +396,7 @@ def operation(call, session=None):
         block['ask_form'] = AskForm(questions=[AskQuestion(
             qid=str(index), label=q['label'], qtype=q['type'], prompt=q['prompt'],
             options=list(q.get('options', [])), other=q.get('other', False), var=q.get('variable', ''),
+            optional=bool(q.get('optional', False)),
         ) for index, q in enumerate(args['questions'])])
         block['body'] = '\n'.join(q['prompt'] for q in args['questions'])
     return block
