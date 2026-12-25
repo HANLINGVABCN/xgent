@@ -1,4 +1,4 @@
-import {el,button,field,wb,query,message,empty,tag} from './components.js';
+import {el,button,field,select,check,wb,query,message,empty,tag} from './components.js';
 
 function markdown(node,text,placeholder='暂无内容'){
   node.replaceChildren();
@@ -8,6 +8,99 @@ function markdown(node,text,placeholder='暂无内容'){
 }
 
 function sameDocument(ctx,kind,path){return ctx.state.detailDocument?.kind===kind&&ctx.state.detailDocument?.path===path;}
+
+function openMemoryDialog(ctx,{item=null,defaultScope='global',onSaved}){
+  const isEdit=Boolean(item);
+  const scopeOpts=[
+    {value:'global',label:'global（全局）'},
+    {value:'project',label:'project（项目）'},
+    {value:'ephemeral',label:'ephemeral（临时）'},
+  ];
+  const impOpts=[
+    {value:'5',label:'5 · 核心最高'},
+    {value:'4',label:'4 · 高'},
+    {value:'3',label:'3 · 标准'},
+    {value:'2',label:'2 · 较低'},
+    {value:'1',label:'1 · 低'},
+  ];
+  const keyField=isEdit?null:field('稳定键名（可选）','key','','text','例如 persona_neko；同键名将自动覆盖更新，留空则自动生成 ID。');
+  const contentField=field('记忆内容','content',item?.content||'','textarea','填写需要 AI 长期记住的规则、人设、偏好或环境信息。');
+  const ta=contentField.querySelector('textarea');
+  if(ta)ta.rows=6;
+  const scopeField=select('作用域','scope',scopeOpts,item?.scope||defaultScope||'global');
+  const impField=select('重要度','importance',impOpts,String(item?.importance||(isEdit?3:5)));
+  const tagsField=field('标签（逗号分隔，可选）','tags',(item?.tags||[]).join(', '),'text','例如：人设, 规则, 运维');
+  const pinField=check('置顶为核心热记忆（开启预算裁剪时优先常驻）','pinned',isEdit?Boolean(item.pinned):true);
+  const form=el('form',{},
+    keyField,
+    contentField,
+    scopeField,
+    impField,
+    tagsField,
+    pinField,
+    el('div',{class:'wb-actions'},
+      button('取消',()=>ctx.closeDialog()),
+      el('button',{type:'submit',class:'wb-btn primary'},isEdit?'保存修改':'保存记忆'))
+  );
+  ctx.dirtyForm?.(form);
+  form.onsubmit=e=>{
+    e.preventDefault();
+    ctx.submit(form,async d=>{
+      const content=String(d.content||'').trim();
+      if(!content)throw new Error('请输入记忆内容');
+      const tags=String(d.tags||'').split(/[,，\s]+/).map(s=>s.trim()).filter(Boolean);
+      const importance=Math.max(1,Math.min(5,Number(d.importance)||3));
+      if(isEdit){
+        await wb('memories/structured_update',{data:{
+          id:item.id,
+          content,
+          scope:d.scope||'global',
+          tags,
+          pinned:Boolean(d.pinned),
+          importance,
+        }});
+      }else{
+        await wb('memories/structured_upsert',{data:{
+          key:String(d.key||'').trim()||null,
+          content,
+          scope:d.scope||'global',
+          tags,
+          pinned:Boolean(d.pinned),
+          importance,
+        }});
+      }
+      ctx.state.dirty=false;
+      ctx.closeDialog();
+      await onSaved?.(isEdit?'记忆已更新':'记忆已保存到 FTS5 记忆库');
+    });
+  };
+  ctx.dialog(isEdit?`编辑记忆${item.key?' · '+item.key:''}`:'新增长期记忆',form);
+}
+
+function openCreateSkillDialog(ctx,{onCreated}){
+  const slugField=field('技能目录名','slug','','text','例如 my-skill；将创建 skill-private/<目录名>/SKILL.md 与 scripts/，新建私有技能默认关闭。');
+  const inp=slugField.querySelector('input');
+  if(inp){inp.placeholder='my-skill';inp.required=true;}
+  const form=el('form',{},
+    slugField,
+    el('div',{class:'wb-actions'},
+      button('取消',()=>ctx.closeDialog()),
+      el('button',{type:'submit',class:'wb-btn primary'},'创建并编辑'))
+  );
+  ctx.dirtyForm?.(form);
+  form.onsubmit=e=>{
+    e.preventDefault();
+    ctx.submit(form,async d=>{
+      const slug=String(d.slug||'').trim();
+      if(!slug)throw new Error('请输入技能目录名');
+      const result=await wb('skills/create',{data:{slug}});
+      ctx.state.dirty=false;
+      ctx.closeDialog();
+      await onCreated?.(result.item);
+    });
+  };
+  ctx.dialog('新建技能（SKILL.md）',form);
+}
 
 async function renderMemoriesPage(page,data,ctx){
   page.classList.add('wb-memories-page');
@@ -22,18 +115,14 @@ async function renderMemoriesPage(page,data,ctx){
   const smFeedback=el('div',{'aria-live':'polite'});
   const smList=el('div',{class:'v3-sheet'});
 
-  const smAddBtn=button('新增记忆',async()=>{
-    const key=prompt('可选稳定键名（同 key 自动覆盖更新，例如 persona_neko，可留空）：')||'';
-    const content=prompt('输入记忆内容：');
-    if(!content||!content.trim())return;
-    const tagsRaw=prompt('可选标签（逗号分隔，例如 人设,规则,运维，可留空）：')||'';
-    const tags=tagsRaw.split(/[,，\s]+/).map(s=>s.trim()).filter(Boolean);
-    const pin=confirm('是否置顶为核心热记忆？（点击「确定」置顶，点击「取消」作为按需检索记忆）');
-    try{
-      await wb('memories/structured_upsert',{data:{key:key.trim()||null,content:content.trim(),scope:smScope.value||'global',tags,pinned:pin,importance:pin?5:3}});
-      smFeedback.replaceChildren(message('记忆已保存到 FTS5 记忆库','success'));
-      await loadStructured();
-    }catch(e){smFeedback.replaceChildren(message(e.message));}
+  const smAddBtn=button('新增记忆',()=>{
+    openMemoryDialog(ctx,{
+      defaultScope:smScope.value||'global',
+      onSaved:async msg=>{
+        smFeedback.replaceChildren(message(msg,'success'));
+        await loadStructured();
+      },
+    });
   },'primary');
 
   const renderItems=rows=>{
@@ -49,25 +138,19 @@ async function renderMemoriesPage(page,data,ctx){
         await wb('memories/structured_update',{data:{id:m.id,pinned:!m.pinned}});
         await loadStructured();
       });
-      const editBtn=button('编辑',async()=>{
-        const nextContent=prompt('修改记忆内容（留空取消）：',m.content);
-        if(nextContent===null||!nextContent.trim())return;
-        const nextTagsRaw=prompt('修改标签（逗号分隔）：',(m.tags||[]).join(','));
-        const nextImpRaw=prompt('重要度（1-5，5 最高）：',String(m.importance||3));
-        const payload={id:m.id,content:nextContent.trim()};
-        if(nextTagsRaw!==null)payload.tags=nextTagsRaw.split(/[,，\s]+/).map(s=>s.trim()).filter(Boolean);
-        if(nextImpRaw!==null&&/^[1-5]$/.test(nextImpRaw.trim()))payload.importance=Number(nextImpRaw.trim());
-        try{
-          await wb('memories/structured_update',{data:payload});
-          smFeedback.replaceChildren(message('记忆已更新','success'));
-          await loadStructured();
-        }catch(e){smFeedback.replaceChildren(message(e.message));}
+      const editBtn=button('编辑',()=>{
+        openMemoryDialog(ctx,{
+          item:m,
+          onSaved:async msg=>{
+            smFeedback.replaceChildren(message(msg,'success'));
+            await loadStructured();
+          },
+        });
       });
       const delBtn=button('删除',()=>ctx.confirmAction('删除长期记忆',`永久删除记忆「${m.key||m.id}」？此操作不可撤销。`,async()=>{
         await wb('memories/structured_delete',{data:{id:m.id,confirm:true}});
         smFeedback.replaceChildren(message('记忆已删除','success'));
-        await loadStructured();
-      }),'danger');
+      },null,()=>loadStructured()),'danger');
       const badges=el('div',{class:'wb-actions'},
         tag(m.scope),
         m.key?tag('key:'+m.key):null,
@@ -136,18 +219,15 @@ export async function knowledgePage(page,data,kind,ctx){
   }
   search.oninput=()=>applyFilters();states.onchange=()=>applyFilters();sources.onchange=()=>applyFilters();sort.onchange=()=>{ctx.localFilters({skillSort:sort.value});applyFilters();};
 
-  const create=button('新建技能',async()=>{
-    const slug=prompt('输入技能目录名（例如 my-skill，将创建 skill-private/<目录名>/SKILL.md 与 scripts/）：');
-    if(!slug||!slug.trim()||create.disabled)return;
-    create.disabled=true;
-    try{
-      const result=await wb('skills/create',{data:{slug:slug.trim()}});
-      ctx.localFilters({q:'',skillState:'',source:''});
-      await ctx.render();
-      const fresh=Array.from(document.querySelectorAll('.knowledge-card')).find(card=>card.dataset.skillPath===result.item.path);
-      await documentEditor(result.item,'skills',ctx,{isNew:true,onSaved:fresh?._updateKnowledge});
-    }catch(error){feedback.replaceChildren(message('新建技能失败：'+error.message));}
-    finally{create.disabled=false;}
+  const create=button('新建技能',()=>{
+    openCreateSkillDialog(ctx,{
+      onCreated:async created=>{
+        ctx.localFilters({q:'',skillState:'',source:''});
+        await ctx.render();
+        const fresh=Array.from(document.querySelectorAll('.knowledge-card')).find(card=>card.dataset.skillPath===created.path);
+        await documentEditor(created,'skills',ctx,{isNew:true,onSaved:fresh?._updateKnowledge});
+      },
+    });
   },'primary');
 
   page.append(

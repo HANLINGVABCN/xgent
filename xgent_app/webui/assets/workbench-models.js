@@ -44,7 +44,7 @@ export function createViews(context) {
     const page=el('div',{class:'wb-models-page','data-models-mode':mode});
     if(mode==='skills'){
       const {knowledgePage}=await managementModule('knowledge');
-      await knowledgePage(page,await read('skills'),'skills',{state,filter,localFilters,render,detail,closeDetail,confirmAction,refreshBootstrap,toolbar});
+      await knowledgePage(page,await read('skills'),'skills',{state,filter,localFilters,render,detail,closeDetail,confirmAction,dialog,closeDialog,submit,dirtyForm,refreshBootstrap,toolbar});
       return page;
     }
     if(mode==='mcp'){

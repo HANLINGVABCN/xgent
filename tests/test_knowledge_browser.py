@@ -19,8 +19,10 @@ def open_tab(context,url,tab):
 def test_skill_create_inline_rename_sections_and_editable_raw_source(browser_context,workspace_url):
     url=workspace_url['url'];page=open_tab(browser_context,url,'技能库')
     slug='browser-skill-'+uuid.uuid4().hex[:6]
-    page.once('dialog',lambda d:d.accept(slug))
     page.get_by_role('button',name='新建技能',exact=True).click()
+    dlg=page.locator('#wb-dialog')
+    dlg.get_by_label('技能目录名',exact=True).fill(slug)
+    dlg.get_by_role('button',name='创建并编辑',exact=True).click()
     source=page.get_by_role('textbox',name='SKILL.md 源码',exact=True);source.wait_for()
     created_path=f'private/{slug}/SKILL.md'
     detail=browser_context.request.get(url+'/api/workbench/skills',params={'path':created_path}).json()
