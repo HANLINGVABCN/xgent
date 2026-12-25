@@ -240,6 +240,7 @@ def failed_result(kind: str, message: str) -> AgentOperationResult:
         "subagent_status": build_subagent_context_message,
         "subagent_cancel": build_subagent_context_message,
         "subagent_delete": build_subagent_context_message,
+        "subagent_report": build_subagent_context_message,
     }
     build = builders.get(kind, build_run_context_message)
     return _normalize(

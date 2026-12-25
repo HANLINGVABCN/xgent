@@ -806,16 +806,27 @@ def build_memory_prompt_section() -> str:
     return store.render_hot_memory_prompt(budget_chars=budget_int, budget_enabled=budget_enabled)
 
 
-def build_subagent_prompt_section() -> str:
-    """仅在子对话作用域内注入简洁的聚焦与结构化汇报协议，不影响父对话。"""
+def build_subagent_prompt_section(call_mode: str = 'toolcall') -> str:
+    """仅在子对话作用域内注入简洁的聚焦与主动汇报协议，不影响父对话。"""
     scope = current_scope(required=False)
     if scope is None or not scope.owner_conversation_id:
         return ''
+    if call_mode == 'toolcall':
+        return (
+            "\n\n【子智能体主动报告协议（强制）】\n"
+            "当前对话是由父对话派发的独立子智能体（隔离上下文，共享服务器文件）。\n"
+            "1. 严格聚焦父对话交办的具体任务，不自行发散无关排查或陷入空转循环；若遇阻塞、权限不足或反复失败，立即停止并如实回报。\n"
+            "2. 阶段进度汇报（可选）：执行耗时较长或多步骤任务时，可在关键节点调用 `report_to_parent`（`stage=\"progress\"`）向父对话实时同步进展，然后继续推进。\n"
+            "3. 正式最终汇报（必须）：任务完成、失败或受阻时，**必须调用 `report_to_parent`（`stage=\"final\"`，填好 `status`、`summary`、`details`、`artifacts`、`blockers`）正式交卷**。\n"
+            "   - 系统只认 `report_to_parent(stage=\"final\")` 作为正式报告；若未调用它就停下（哪怕在聊天框里写了普通文字），系统会直接判定为你异常失联/未汇报并向父对话发送失败告警。\n"
+            "   - 调用 `report_to_parent(stage=\"final\")` 后会自动结束本轮并把干净的结构化报告回传父对话，不要在聊天正文里重复写一遍表格或总结。\n"
+            "4. 仅汇报真实工具返回值与已核对的产物，不编造未执行或未验证的结果。"
+        )
     return (
         "\n\n【子智能体协作与汇报协议】\n"
         "当前对话是由父对话派发的独立子智能体（隔离上下文，共享服务器文件）。\n"
         "1. 严格聚焦父对话交办的具体任务，不自行发散无关排查或陷入空转循环；若遇阻塞、权限不足或反复失败，立即停止并如实回报原因。\n"
-        "2. 任务结束或中止时，必须输出清晰的最终文本汇报供父对话自动回传（不要仅调用工具后留空停下），推荐采用以下结构：\n"
+        "2. 任务结束或中止时，必须输出以下结构的最终汇报（不要在块外重复总结）：\n"
         "[SUBAGENT_REPORT]\n"
         "状态：completed | failed | blocked\n"
         "结论：<一句话核心结论>\n"
@@ -845,7 +856,7 @@ def build_conversation_system_prompt(agent_mode: bool, *, notification_only: boo
         get_runtime_prompt('assistant_prompt')
         + get_runtime_prompt('global_prompt_addon')
         + get_agent_runtime_prompt(agent_mode, notification_only=notification_only)
-        + ('' if notification_only else build_subagent_prompt_section())
+        + ('' if notification_only else build_subagent_prompt_section(call_mode))
         + "\n\n【对话附件】\n"
           "Conversation attachments 区段直接提供当前可读取的附件内容，与 Agent 开关无关。"
           "上传附件按磁盘最新版本读取，已经提供的内容无需再次读取。"

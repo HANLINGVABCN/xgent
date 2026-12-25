@@ -42,8 +42,11 @@ async def queue_and_callback(bot, root, mode='toolcall', style='nonstream'):
         parent_request = json.dumps(h.requests[-1])
         assert 'CHILD_FINAL_RESULT' in parent_request and 'PARENT_CONTEXT_ONLY' in parent_request
         if mode == 'toolcall':
-            from xgent_app.tool_calls import TOOLS
-            assert all(len(request['tools']) == len(TOOLS) for request in h.requests)
+            from xgent_app.tool_calls import ALL_TOOLS, TOOLS
+            child_tool_names = {t['function']['name'] for t in h.requests[0]['tools']}
+            parent_tool_names = {t['function']['name'] for t in h.requests[-1]['tools']}
+            assert len(h.requests[0]['tools']) == len(ALL_TOOLS) and 'report_to_parent' in child_tool_names
+            assert len(h.requests[-1]['tools']) == len(TOOLS) and 'report_to_parent' not in parent_tool_names
         parent_rows = await h.db.get_display_history(100)
         assert any(row['content'] == 'PARENT_AFTER_CHILD' for row in parent_rows)
         assert not any(row['content'] == 'CHILD_FINAL_RESULT' for row in parent_rows)
@@ -143,3 +146,39 @@ async def finish_without_prose(bot, root):
         assert len(h.requests) == 1 and h.executed == ['mocked-only']
         await manager.close()
         return {'completed': True, 'real_tool_result': True, 'no_extra_generation': True}
+
+
+async def active_report_short_circuit(bot, root):
+    """Verify child calling report_to_parent(stage='final') finishes immediately without extra LLM turn."""
+    async with NativeHarness(bot, root, 'openai_compatible', 'nonstream') as h:
+        manager = bot.get_conversations()
+        manager.job_admission_enabled = True
+        manager.code_root = Path(root)
+        queue = bot.get_text_queue()
+        await bot.UserDataManager.save_config('agent_call_mode', 'toolcall')
+        h.responses = [
+            ([call('report_to_parent', 'rep-final', stage='final', status='completed',
+                   summary='主动报告已提交', details='内存可用 2.1 GiB', artifacts=['/tmp/mem.log'])], ''),
+            ([], 'PARENT_RECEIVED_FORMAL_REPORT'),
+        ]
+        task = {'id': 'trg_active_rep', 'chat_id': 1, 'conversation_id': 'global_memory', 'command': 'echo mocked',
+                'summary': '主动报告测试', 'schedule_type': 'once', 'timezone': 'UTC',
+                'status': 'pending', 'created_at': 1, 'updated_at': 1}
+        job = await h.db.submit_conversation_job(
+            'global_memory', '检查并主动报告', request_id='active-rep-job', callback=task, require_report=True,
+        )
+        await poll_conversation_jobs(vars(bot))
+        await queue.poll()
+        await asyncio.wait_for(asyncio.gather(*queue._tasks.values()), 45)
+        result = await h.db.conversation_job_result(job['id'])
+        assert result['status'] == 'completed' and result['ok'] and result['report_protocol'] == 'tool', result
+        assert len(h.requests) == 1, f'Expected 1 child LLM round (short-circuit), got {len(h.requests)}'
+        run, _ = await h.db.create_trigger_run(task['id'], 789, 'process_exit')
+        await h.db.finish_trigger_run(run['run_id'], finished_at=790, status='completed', exit_code=0,
+                                      output=json.dumps(result, ensure_ascii=False))
+        await bot.SelfTriggerManager._deliver_run(run['run_id'])
+        assert len(h.requests) == 2
+        parent_req = json.dumps(h.requests[-1], ensure_ascii=False)
+        assert '主动报告已提交' in parent_req and '/tmp/mem.log' in parent_req
+        await manager.close()
+        return {'short_circuit': True, 'formal_delivered': True}

@@ -48,17 +48,23 @@ TOOL_NAMES = {
     'mcp_search': 'mcp_search_tools', 'mcp_call': 'mcp_call_tool',
     'spawn_subagent': 'spawn_subagent', 'subagent_status': 'check_subagent',
     'subagent_cancel': 'cancel_subagent', 'subagent_delete': 'delete_subagent',
+    'subagent_report': 'report_to_parent',
 }
 SCALAR_FIELDS = {'run': 'command', 'shell': 'command', 'read': 'path', 'grep': 'query', 'intel': 'request',
                  'search': 'query', 'sendfile': 'path', 'over': 'message', 'stdin': 'input',
                  'load_skill': 'name', 'memory_delete': 'identifier',
                  'subagent_status': 'request_id', 'subagent_cancel': 'request_id',
-                 'subagent_delete': 'conversation_id'}
+                 'subagent_delete': 'conversation_id', 'subagent_report': 'summary'}
 TOOLS = {}
+CHILD_ONLY_TOOLS = {}
 
 
 def _tool(kind, description, properties, required):
     TOOLS[TOOL_NAMES[kind]] = {'kind': kind, 'description': description, 'parameters': _schema(properties, required)}
+
+
+def _child_tool(kind, description, properties, required):
+    CHILD_ONLY_TOOLS[TOOL_NAMES[kind]] = {'kind': kind, 'description': description, 'parameters': _schema(properties, required)}
 
 
 for _kind, _description in {
@@ -180,6 +186,23 @@ _tool('subagent_delete', '删除当前父对话名下的子智能体对话（仅
       {'conversation_id': _text('要删除的子对话 ID（需属于当前父对话；会同时停掉其未完成任务与回调）'),
        'completed_only': {'type': 'boolean', 'description': '设为 true 时批量删除当前父对话下所有已结束/空闲的子对话，自动跳过运行中或排队中的子智能体'}},
       [])
+_child_tool('subagent_report', '子智能体专用主动汇报协议：向父对话提交阶段进度（stage="progress"）或正式最终报告（stage="final"，强制交卷）。调用 stage="final" 后本轮将自动收尾并将结构化报告干净回传父对话。',
+      {'stage': {'type': 'string', 'enum': ['final', 'progress'], 'description': '汇报阶段：progress 为中途进度汇报（不终止任务），final 为正式最终交卷（默认）'},
+       'status': {'type': 'string', 'enum': ['completed', 'failed', 'blocked', 'running', 'warning'], 'description': '状态：final 须填 completed/failed/blocked；progress 填 running/warning'},
+       'summary': _text('一句话核心结论或当前阶段进展摘要（必填）'),
+       'details': _text('详细检查结果、关键数据、执行过程或阶段说明'),
+       'artifacts': {'type': 'array', 'items': {'type': 'string'}, 'description': '关联产物/输出文件路径列表'},
+       'blockers': _text('若失败或受阻，写明具体原因与未完成项')},
+      ['summary'])
+ALL_TOOLS = {**TOOLS, **CHILD_ONLY_TOOLS}
+
+
+def _active_builtin_tools():
+    from .conversations import current_scope
+    scope = current_scope(required=False)
+    if scope is not None and scope.owner_conversation_id:
+        return ALL_TOOLS
+    return TOOLS
 
 
 def _active_mcp_tools(session=None):
@@ -198,10 +221,11 @@ def definitions(provider, session=None):
     deferred = should_defer_mcp_tools(mcp_tools, threshold=int(threshold))
     activated = getattr(target_session, 'activated_mcp_tools', None) or set()
 
+    builtin_tools = _active_builtin_tools()
     values = [{'name': name, 'description': item['description'], 'parameters': copy.deepcopy(item['parameters'])}
-              for name, item in TOOLS.items()]
+              for name, item in builtin_tools.items()]
     for name, item in mcp_tools.items():
-        if name in TOOLS:
+        if name in ALL_TOOLS:
             continue
         if deferred and name not in activated:
             continue
@@ -223,7 +247,7 @@ def definitions(provider, session=None):
 
 def validate_arguments(name, arguments, session=None):
     from jsonschema import Draft202012Validator, SchemaError
-    if name not in TOOLS:
+    if name not in ALL_TOOLS:
         mcp_tools = _active_mcp_tools(session)
         if name not in mcp_tools:
             raise AttachmentContextError(f'未知工具调用：{name}；未执行。')
@@ -239,7 +263,7 @@ def validate_arguments(name, arguments, session=None):
         if errors:
             raise AttachmentContextError(f'工具 {name} 参数格式错误，位置 {list(errors[0].path)}；未执行。')
         return
-    errors = sorted(Draft202012Validator(TOOLS[name]['parameters']).iter_errors(arguments), key=lambda e: str(e.path))
+    errors = sorted(Draft202012Validator(ALL_TOOLS[name]['parameters']).iter_errors(arguments), key=lambda e: str(e.path))
     if errors:
         # Schema diagnostics must not print values, which may be sensitive.
         raise AttachmentContextError(f'工具 {name} 参数格式错误，位置 {list(errors[0].path)}；未执行。')
@@ -282,7 +306,7 @@ def validate_arguments(name, arguments, session=None):
 def operation(call, session=None):
     name, args = call['name'], call['arguments']
     validate_arguments(name, args, session=session)
-    if name not in TOOLS:
+    if name not in ALL_TOOLS:
         spec = _active_mcp_tools(session)[name]
         return {
             'type': 'mcp',
@@ -295,7 +319,7 @@ def operation(call, session=None):
             'native_call_id': call['id'],
             'native_response_id': call.get('response_id'),
         }
-    kind = TOOLS[name]['kind']
+    kind = ALL_TOOLS[name]['kind']
     block = {'type': kind, 'path': '', 'body': args.get(SCALAR_FIELDS.get(kind), ''), 'native_call_id': call['id'],
              'native_response_id': call.get('response_id')}
     if kind == 'read':
@@ -343,7 +367,7 @@ def operation(call, session=None):
             block['body'] = str(args['query'])
     elif kind in {'memory_search', 'memory_upsert', 'memory_delete', 'recall_history',
                   'load_skill', 'browse_web', 'mcp_search', 'mcp_call',
-                  'spawn_subagent', 'subagent_status', 'subagent_cancel', 'subagent_delete'}:
+                  'spawn_subagent', 'subagent_status', 'subagent_cancel', 'subagent_delete', 'subagent_report'}:
         block['structured_args'] = copy.deepcopy(args)
         if not block['body']:
             block['body'] = json.dumps(args, ensure_ascii=False)
@@ -426,7 +450,7 @@ def display_operation(call):
             body = '\n'.join(q.get('prompt', '') for q in args.get('questions', []))
         return {'type': kind, 'path': args.get('session_id', args.get('path', '')), 'body': body,
                 'native_call_id': call.get('id'), 'native_response_id': call.get('response_id')}
-    if isinstance(name, str) and name not in TOOLS and name.startswith('mcp__'):
+    if isinstance(name, str) and name not in ALL_TOOLS and name.startswith('mcp__'):
         spec = _active_mcp_tools().get(name)
         target = f"{spec['server']}/{spec['tool']}" if spec else name[5:].replace('__', '/', 1)
         args = call.get('arguments')
@@ -560,7 +584,7 @@ class ResponseCapture:
                     if not isinstance(name, str):
                         raise AttachmentContextError('工具函数名格式错误；未执行。')
                     previous = entry['name']
-                    all_tools = set(TOOLS) | set(self.session.mcp_tools)
+                    all_tools = set(ALL_TOOLS) | set(self.session.mcp_tools)
                     if not previous or name == previous:
                         entry['name'] = name
                     elif stream and previous not in all_tools and any(tool.startswith(previous + name) for tool in all_tools):
@@ -983,7 +1007,7 @@ def wire_history(history, session, convert):
             if call['run_id'] != binding[-1] or identity in seen or identity not in results:
                 return False
             normalized = normalize_history_call(call)
-            known_tools = set(TOOLS) | set(session.mcp_tools)
+            known_tools = set(ALL_TOOLS) | set(session.mcp_tools)
             if normalized.get('name') not in known_tools or not isinstance(normalized.get('arguments'), dict):
                 return False
             seen.add(identity)
@@ -1175,7 +1199,7 @@ def apply_request(body, history, converters):
                        not any(m == candidate for candidate in messages)]
         body['messages'] = systems + messages
     body['tools'] = definitions(provider, session=session)
-    defined_names = list(TOOLS) + [name for name in session.mcp_tools if name not in TOOLS]
+    defined_names = list(_active_builtin_tools()) + [name for name in session.mcp_tools if name not in ALL_TOOLS]
     response.request_summary = {'defined_tools': len(defined_names), 'tool_names': defined_names,
                                 'history_messages': len(messages), 'history_call_count': sum(
         (1 if m.get('type') == 'function_call' else 0) +

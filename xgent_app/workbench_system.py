@@ -381,6 +381,7 @@ class WorkbenchSystemMixin:
         'subagent_status': '子代理编排',
         'subagent_cancel': '子代理编排',
         'subagent_delete': '子代理编排',
+        'subagent_report': '子代理编排',
     }
 
     def _search_status(self) -> dict:

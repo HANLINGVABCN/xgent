@@ -44,7 +44,7 @@ STANDARD_PROTOCOL_TYPES = frozenset({
     "read", "edit", "grep", "run", "search", "fetch", "intel", "mcp",
     "memory_search", "memory_upsert", "memory_delete", "recall_history",
     "load_skill", "browse_web", "mcp_search", "mcp_call",
-    "spawn_subagent", "subagent_status", "subagent_cancel", "subagent_delete",
+    "spawn_subagent", "subagent_status", "subagent_cancel", "subagent_delete", "subagent_report",
 })
 
 # intel 结果回灌上限：分析输出通常很短，但 map/find-ref 在大仓库可能偏大。
@@ -316,8 +316,8 @@ async def _dispatch_inner(
             )
         return normalize_mcp_result(raw_result)
 
-    if block_type in {"spawn_subagent", "subagent_status", "subagent_cancel", "subagent_delete"}:
-        from xgent_app.child_conversations import build_subagent_callback_task, descendant_ids
+    if block_type in {"spawn_subagent", "subagent_status", "subagent_cancel", "subagent_delete", "subagent_report"}:
+        from xgent_app.child_conversations import build_subagent_callback_task, descendant_ids, format_formal_subagent_report
         from xgent_app.conversations import current_scope, get_conversations
         scope = current_scope(required=False)
         if scope is None:
@@ -349,6 +349,7 @@ async def _dispatch_inner(
                         name=sub_name,
                         timezone=rt.get("timezone"),
                     )
+                require_report = bool(rt.get("require_report", True))
                 job = await db.submit_conversation_job(
                     scope.conversation_id,
                     prompt_text,
@@ -358,6 +359,7 @@ async def _dispatch_inner(
                     generation=scope.generation,
                     callback=callback,
                     role=role_arg,
+                    require_report=require_report,
                 )
                 activate_trigger = rt.get("activate_trigger")
                 if callback is not None and callable(activate_trigger):
@@ -382,6 +384,63 @@ async def _dispatch_inner(
                 return normalize_subagent_result(
                     {"success": True, "job": dict(job), "reused_conversation": bool(target_cid), "output": out},
                     kind="spawn_subagent",
+                )
+
+            if block_type == "subagent_report":
+                if not scope.owner_conversation_id:
+                    return failed_result(block_type, "[report_to_parent结果] 仅子智能体对话允许调用 report_to_parent。")
+                stage = str(args.get("stage") or "final").strip().lower()
+                default_status = "running" if stage == "progress" else "completed"
+                rep_status = str(args.get("status") or default_status).strip().lower()
+                summary = str((args.get("summary") if has_structured else block.get("body")) or "").strip()
+                details = str(args.get("details") or "").strip()
+                blockers = str(args.get("blockers") or "").strip()
+                artifacts = args.get("artifacts") if isinstance(args.get("artifacts"), list) else []
+                active_job = await db.resolve_active_child_job(scope.conversation_id, scope.run_id)
+                if active_job is None:
+                    return failed_result(block_type, "[report_to_parent结果] 未找到当前子对话关联的委派任务记录，无法投递报告。")
+                saved = await db.record_job_report(
+                    job_id=active_job["id"],
+                    parent_conversation_id=active_job["parent_conversation_id"],
+                    conversation_id=scope.conversation_id,
+                    run_id=scope.run_id,
+                    stage=stage,
+                    status=rep_status,
+                    summary=summary,
+                    details=details,
+                    artifacts=artifacts,
+                    blockers=blockers,
+                )
+                if stage == "progress":
+                    deliver_progress = rt.get("deliver_progress")
+                    if callable(deliver_progress):
+                        child_session = await db.get_session(scope.conversation_id)
+                        child_name = (child_session or {}).get("name") or scope.name or scope.conversation_id
+                        with contextlib.suppress(Exception):
+                            await deliver_progress(
+                                active_job["parent_conversation_id"],
+                                child_id=scope.conversation_id,
+                                child_name=child_name,
+                                request_id=active_job["id"],
+                                report=saved,
+                            )
+                    out = (
+                        f"[report_to_parent结果] 已向父对话发送阶段进度汇报（stage=progress, status={saved['status']}）\n"
+                        f"摘要: {saved['summary']}\n"
+                        f"请继续推进任务；完成、失败或受阻时务必调用 report_to_parent(stage=\"final\", ...) 正式交卷。"
+                    )
+                    return normalize_subagent_result(
+                        {"success": True, "report": saved, "final_report": False, "summary": saved["summary"], "output": out},
+                        kind="subagent_report",
+                    )
+                formatted = format_formal_subagent_report(saved)
+                out = (
+                    f"[report_to_parent结果] 正式最终报告已登记（request_id={active_job['id']}, status={saved['status']}），"
+                    f"将自动回传父对话并结束本轮。\n{formatted}"
+                )
+                return normalize_subagent_result(
+                    {"success": True, "report": saved, "final_report": True, "summary": saved["summary"], "output": out},
+                    kind="subagent_report",
                 )
 
             if block_type == "subagent_cancel":
@@ -536,23 +595,35 @@ async def _dispatch_inner(
                 return normalize_subagent_result({"success": True, "recent": recent, "output": out}, kind="subagent_status")
 
             res = await db.conversation_job_result(req_id, scope.conversation_id)
+            formal_text = str(res.get("formal_report_text") or "").strip()[:6000]
             reply_preview = str(res.get("reply") or "").strip()[:6000]
             finish_note = str(res.get("finish_note") or "").strip()[:1000]
+            progress_items = res.get("progress_reports") or []
             lines = [
                 f"[check_subagent结果] request_id={req_id}",
                 f"子对话 ID: {res.get('conversation_id')} · 路由角色: {res.get('role') or 'subagent'}",
                 f"状态: {res.get('status')} · 完成: {res.get('complete')} · 成功: {res.get('ok')} · 汇报协议: {res.get('report_protocol')}",
             ]
             if res.get("report_missing"):
-                lines.append("⚠️ 警告: 子智能体已停止运行，但未输出任何最终汇报（可能中途崩溃、超轮次或遗漏汇报）！")
+                if res.get("require_report"):
+                    lines.append("⚠️ 警告: 子智能体已停止运行，但未调用 report_to_parent 提交正式最终报告（可能中途崩溃、超轮次或忘记交卷）！")
+                else:
+                    lines.append("⚠️ 警告: 子智能体已停止运行，但未输出任何最终汇报（可能中途崩溃、超轮次或遗漏汇报）！")
             if res.get("error"):
                 lines.append(f"失败/告警原因: {res.get('error')}")
-            if reply_preview:
-                lines.append(f"子代理回复:\n{reply_preview}")
+            if formal_text:
+                lines.append(f"正式报告 (report_to_parent):\n{formal_text}")
+            elif reply_preview:
+                header = "子对话残余文本（非正式报告）" if res.get("report_missing") else "子代理回复"
+                lines.append(f"{header}:\n{reply_preview}")
             elif finish_note:
                 lines.append(f"子代理收尾说明 (finish_task):\n{finish_note}")
             else:
                 lines.append("子代理回复:\n(尚无回复)")
+            if progress_items:
+                lines.append(f"阶段进展记录（共 {len(progress_items)} 条）:")
+                for p in progress_items[-5:]:
+                    lines.append(f"- [{p.get('status') or 'running'}] {str(p.get('summary') or '')[:300]}")
             err_items = res.get("errors") or []
             if err_items:
                 lines.append(f"错误记录（{len(err_items)} 条）:")

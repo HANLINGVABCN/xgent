@@ -24,6 +24,27 @@ from .queue_store import one, rows
 TERMINAL_STATUSES = {'completed', 'failed', 'stopped', 'interrupted', 'cancelled',
                      'invalidated', 'withdrawn', 'empty'}
 VALID_SUBAGENT_ROLES = frozenset({'subagent', 'fast', 'chat'})
+VALID_REPORT_STAGES = frozenset({'progress', 'final'})
+VALID_FINAL_REPORT_STATUSES = frozenset({'completed', 'failed', 'blocked'})
+VALID_PROGRESS_REPORT_STATUSES = frozenset({'running', 'in_progress', 'warning'})
+
+
+def format_formal_subagent_report(report: dict) -> str:
+    """Render a clean, zero-redundancy structured report submitted via ``report_to_parent``."""
+    lines = [
+        f"汇报状态: {report.get('status') or 'completed'}",
+        f"核心结论: {report.get('summary') or ''}",
+    ]
+    details = str(report.get('details') or '').strip()
+    if details:
+        lines.append(f"详细结果:\n{details}")
+    artifacts = report.get('artifacts') or []
+    if artifacts:
+        lines.append("关联产物:\n" + "\n".join(f"- {a}" for a in artifacts))
+    blockers = str(report.get('blockers') or '').strip()
+    if blockers:
+        lines.append(f"阻塞/失败原因: {blockers}")
+    return "\n".join(lines)
 
 _REPORT_BLOCK_RE = re.compile(
     r'\[SUBAGENT_REPORT\]\s*(.*?)\s*\[/SUBAGENT_REPORT\]',
@@ -148,6 +169,23 @@ async def migrate_children(conn):
         await conn.execute('ALTER TABLE conversation_jobs ADD COLUMN current_run_id TEXT')
     if 'role' not in job_columns:
         await conn.execute('ALTER TABLE conversation_jobs ADD COLUMN role TEXT')
+    if 'require_report' not in job_columns:
+        await conn.execute('ALTER TABLE conversation_jobs ADD COLUMN require_report INTEGER NOT NULL DEFAULT 0')
+    await conn.execute('''CREATE TABLE IF NOT EXISTS conversation_job_reports (
+        id TEXT PRIMARY KEY,
+        job_id TEXT NOT NULL,
+        parent_conversation_id TEXT NOT NULL,
+        conversation_id TEXT NOT NULL,
+        run_id TEXT,
+        stage TEXT NOT NULL,
+        status TEXT NOT NULL,
+        summary TEXT NOT NULL,
+        details TEXT,
+        artifacts_json TEXT,
+        blockers TEXT,
+        created_at REAL NOT NULL
+    )''')
+    await conn.execute('CREATE INDEX IF NOT EXISTS idx_job_reports_job ON conversation_job_reports(job_id,created_at)')
 
 
 async def descendant_ids(conn, cid):
@@ -208,7 +246,8 @@ class ChildConversationStore:
             return response
 
     async def submit_conversation_job(self, parent_id, text, *, request_id=None, conversation_id=None,
-                                      name=None, generation=None, source_skill=None, callback=None, role=None):
+                                      name=None, generation=None, source_skill=None, callback=None, role=None,
+                                      require_report=False):
         if not isinstance(text, str) or not text.strip():
             raise ConversationError('任务内容不能为空。')
         if name is not None and (not str(name).strip() or len(str(name).strip()) > 80):
@@ -245,11 +284,129 @@ class ChildConversationStore:
             now = time.time()
             await conn.execute('''INSERT INTO conversation_jobs
                 (id,parent_conversation_id,parent_generation,conversation_id,generation,text,source_skill,
-                 status,trigger_task_id,role,created_at,updated_at) VALUES(?,?,?,?,?,?,?,'pending',?,?,?,?)''',
+                 status,trigger_task_id,role,require_report,created_at,updated_at) VALUES(?,?,?,?,?,?,?,'pending',?,?,?,?,?)''',
                 (request_id, parent_id, parent['generation'], child['id'], child['generation'], text,
-                 source_skill, callback['id'] if callback else None, norm_role, now, now))
+                 source_skill, callback['id'] if callback else None, norm_role, int(bool(require_report)), now, now))
             await self._bump_conversation_revision(conn)
             return await one(conn, 'SELECT * FROM conversation_jobs WHERE id=?', (request_id,))
+
+    async def resolve_active_child_job(self, child_id, run_id=None):
+        """Find the active job in ``child_id`` matching ``run_id``, or the latest pending/queued job."""
+        conn = await self._get_conn()
+        if run_id:
+            exact = await one(
+                conn,
+                "SELECT j.* FROM conversation_jobs j "
+                "LEFT JOIN message_queue q ON q.request_key='conversation-job:'||j.id "
+                "WHERE j.conversation_id=? AND (j.current_run_id=? OR q.run_id=?) "
+                "ORDER BY j.created_at DESC LIMIT 1",
+                (child_id, run_id, run_id),
+            )
+            if exact:
+                return exact
+        pending = await one(
+            conn,
+            "SELECT * FROM conversation_jobs WHERE conversation_id=? AND status IN ('pending','queued') "
+            "ORDER BY created_at DESC LIMIT 1",
+            (child_id,),
+        )
+        if pending:
+            return pending
+        return await one(
+            conn,
+            'SELECT * FROM conversation_jobs WHERE conversation_id=? ORDER BY created_at DESC LIMIT 1',
+            (child_id,),
+        )
+
+    async def record_job_report(
+        self,
+        *,
+        job_id: str,
+        parent_conversation_id: str,
+        conversation_id: str,
+        run_id: str | None = None,
+        stage: str = 'final',
+        status: str = 'completed',
+        summary: str = '',
+        details: str = '',
+        artifacts=None,
+        blockers: str = '',
+    ) -> dict:
+        norm_stage = str(stage or 'final').strip().lower()
+        if norm_stage not in VALID_REPORT_STAGES:
+            raise ConversationError(f'无效的汇报阶段 stage={stage}（仅支持 progress / final）')
+        norm_status = str(status or ('running' if norm_stage == 'progress' else 'completed')).strip().lower()
+        if norm_stage == 'final':
+            if norm_status not in VALID_FINAL_REPORT_STATUSES:
+                raise ConversationError(f'最终汇报 status 必须为 completed / failed / blocked，当前: {status}')
+        else:
+            if norm_status not in VALID_PROGRESS_REPORT_STATUSES:
+                norm_status = 'running'
+        norm_summary = str(summary or '').strip()
+        if not norm_summary:
+            raise ConversationError('汇报摘要 summary 不能为空。')
+        norm_details = str(details or '').strip()
+        norm_blockers = str(blockers or '').strip()
+        norm_artifacts = [str(item).strip() for item in (artifacts or []) if str(item).strip()][:50]
+        report_id = 'rep_' + uuid.uuid4().hex[:12]
+        now = time.time()
+        async with self._transaction() as conn:
+            await conn.execute(
+                '''INSERT INTO conversation_job_reports
+                (id,job_id,parent_conversation_id,conversation_id,run_id,stage,status,
+                 summary,details,artifacts_json,blockers,created_at)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?)''',
+                (
+                    report_id, job_id, parent_conversation_id, conversation_id, run_id,
+                    norm_stage, norm_status, norm_summary[:4000], norm_details[:32000],
+                    json.dumps(norm_artifacts, ensure_ascii=False), norm_blockers[:4000], now,
+                ),
+            )
+        return {
+            'id': report_id,
+            'job_id': job_id,
+            'parent_conversation_id': parent_conversation_id,
+            'conversation_id': conversation_id,
+            'run_id': run_id,
+            'stage': norm_stage,
+            'status': norm_status,
+            'summary': norm_summary[:4000],
+            'details': norm_details[:32000],
+            'artifacts': norm_artifacts,
+            'blockers': norm_blockers[:4000],
+            'created_at': now,
+        }
+
+    async def list_job_reports(self, job_id: str) -> list[dict]:
+        conn = await self._get_conn()
+        fetched = await rows(
+            conn,
+            'SELECT * FROM conversation_job_reports WHERE job_id=? ORDER BY created_at,id',
+            (job_id,),
+        )
+        items = []
+        for row in fetched:
+            try:
+                artifacts = json.loads(row.get('artifacts_json') or '[]')
+                if not isinstance(artifacts, list):
+                    artifacts = []
+            except (TypeError, ValueError):
+                artifacts = []
+            items.append({
+                'id': row['id'],
+                'job_id': row['job_id'],
+                'parent_conversation_id': row['parent_conversation_id'],
+                'conversation_id': row['conversation_id'],
+                'run_id': row.get('run_id'),
+                'stage': row['stage'],
+                'status': row['status'],
+                'summary': row['summary'],
+                'details': row.get('details') or '',
+                'artifacts': artifacts,
+                'blockers': row.get('blockers') or '',
+                'created_at': row['created_at'],
+            })
+        return items
 
     async def active_conversation_job_role(self, conversation_id):
         """Return the requested routing role for the latest job on a child conversation."""
@@ -436,8 +593,9 @@ class ChildConversationStore:
             raise ConversationChanged('任务记录不存在；不会取其他回合的结果。')
         base = {'ok': True, 'request_id': job['id'], 'conversation_id': job['conversation_id'],
                 'parent_conversation_id': job['parent_conversation_id'], 'trigger_task_id': job['trigger_task_id'],
-                'role': job.get('role') or 'subagent',
+                'role': job.get('role') or 'subagent', 'require_report': bool(job.get('require_report')),
                 'status': job['status'], 'complete': False, 'reply': '', 'finish_note': '',
+                'report': None, 'formal_report_text': '', 'progress_reports': [],
                 'report_missing': False, 'report_protocol': 'none', 'report_status': job['status'],
                 'replies': [], 'tool_results': [], 'media': [], 'errors': []}
         if not _allow_invalid and not await self.conversation_job_valid(job):
@@ -527,33 +685,68 @@ class ChildConversationStore:
         base.update(status=status, complete=status in TERMINAL_STATUSES,
                     ok=status not in TERMINAL_STATUSES - {'completed'})
         if include_content:
-            parsed = parse_subagent_report(base['reply'])
-            has_reply = bool(base['reply'].strip())
-            has_finish_note = bool(base['finish_note'].strip())
-            report_missing = status == 'completed' and not has_reply and not has_finish_note
-            base['report_missing'] = report_missing
-            base['report_protocol'] = (
-                parsed['protocol'] if has_reply else ('finish_task' if has_finish_note else 'none')
-            )
-            if parsed['fields']:
-                base['report_fields'] = parsed['fields']
-            declared = parsed['status']
-            if report_missing:
-                base['report_status'] = 'missing'
-                base['ok'] = False
-                base['error'] = '子智能体已停止运行，但未输出最终汇报（可能异常中断、超出轮次或遗漏汇报）。'
-            elif status == 'completed' and declared in {'failed', 'blocked'}:
-                base['report_status'] = declared
-                base['ok'] = False
-                base['error'] = (
-                    parsed['fields'].get('blockers')
-                    or parsed['fields'].get('conclusion')
-                    or f'子智能体主动汇报任务状态为 {declared}。'
-                )
-            elif status == 'completed':
-                base['report_status'] = 'completed'
+            reports = await self.list_job_reports(job['id'])
+            progress_reports = [r for r in reports if r['stage'] == 'progress']
+            final_reports = [r for r in reports if r['stage'] == 'final']
+            final_report = final_reports[-1] if final_reports else None
+            base['progress_reports'] = progress_reports
+            base['report'] = final_report
+            require_report = bool(job.get('require_report'))
+
+            if final_report is not None:
+                base['report_protocol'] = 'tool'
+                base['report_missing'] = False
+                base['formal_report_text'] = format_formal_subagent_report(final_report)
+                declared = final_report['status']
+                base['report_status'] = declared if status == 'completed' else status
+                if status == 'completed' and declared in {'failed', 'blocked'}:
+                    base['ok'] = False
+                    base['error'] = (
+                        final_report.get('blockers')
+                        or final_report.get('summary')
+                        or f'子智能体主动汇报任务状态为 {declared}。'
+                    )
+                elif status == 'completed':
+                    base['ok'] = True
+            elif require_report:
+                if status == 'completed':
+                    base['report_missing'] = True
+                    base['report_protocol'] = 'missing'
+                    base['report_status'] = 'missing'
+                    base['ok'] = False
+                    base['error'] = '子智能体已停止运行，但未调用 report_to_parent 提交正式最终报告（可能异常退出、超出轮次或忘记交卷）。'
+                else:
+                    base['report_missing'] = status in TERMINAL_STATUSES
+                    base['report_protocol'] = 'missing' if status in TERMINAL_STATUSES else 'none'
+                    base['report_status'] = status
             else:
-                base['report_status'] = status
+                parsed = parse_subagent_report(base['reply'])
+                has_reply = bool(base['reply'].strip())
+                has_finish_note = bool(base['finish_note'].strip())
+                report_missing = status == 'completed' and not has_reply and not has_finish_note
+                base['report_missing'] = report_missing
+                base['report_protocol'] = (
+                    parsed['protocol'] if has_reply else ('finish_task' if has_finish_note else 'none')
+                )
+                if parsed['fields']:
+                    base['report_fields'] = parsed['fields']
+                declared = parsed['status']
+                if report_missing:
+                    base['report_status'] = 'missing'
+                    base['ok'] = False
+                    base['error'] = '子智能体已停止运行，但未输出最终汇报（可能异常中断、超出轮次或遗漏汇报）。'
+                elif status == 'completed' and declared in {'failed', 'blocked'}:
+                    base['report_status'] = declared
+                    base['ok'] = False
+                    base['error'] = (
+                        parsed['fields'].get('blockers')
+                        or parsed['fields'].get('conclusion')
+                        or f'子智能体主动汇报任务状态为 {declared}。'
+                    )
+                elif status == 'completed':
+                    base['report_status'] = 'completed'
+                else:
+                    base['report_status'] = status
         else:
             base['report_status'] = status
         if not base['ok'] and not base.get('error'):

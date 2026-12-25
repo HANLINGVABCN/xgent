@@ -565,6 +565,7 @@ class ConversationStore(ChildConversationStore, QueueStore):
             await conn.execute('DELETE FROM conversation_turns WHERE conversation_id=?', (cid,))
             await conn.execute('DELETE FROM conversation_branch_drafts WHERE conversation_id=?', (cid,))
             await conn.execute('DELETE FROM conversation_mutation_requests WHERE conversation_id=?', (cid,))
+            await conn.execute('DELETE FROM conversation_job_reports WHERE parent_conversation_id=? OR conversation_id=?', (cid, cid))
             await conn.execute('DELETE FROM conversation_jobs WHERE parent_conversation_id=?', (cid,))
             for table, key in (('cli_relay_ops','conversation_context'),('channel_outbox','_conversation_context'),('channel_deadletter','_conversation_context')):
                 cursor = await conn.execute(f'SELECT id,payload FROM {table}')

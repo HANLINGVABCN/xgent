@@ -1042,6 +1042,12 @@ async def _process_conversation_inner(update: Update, context: ContextTypes.DEFA
                             ),
                             'cancel_trigger': SelfTriggerManager.cancel,
                             'delete_conversation': delete_conversation,
+                            'deliver_progress': SelfTriggerManager.deliver_subagent_progress,
+                            'require_report': (
+                                native_session.mode == 'toolcall'
+                                if native_session is not None
+                                else UserDataManager.get('agent_call_mode', 'fence') == 'toolcall'
+                            ),
                         }
                         if wave_items:
                             prefetched_operations.update(
@@ -1214,11 +1220,23 @@ async def _process_conversation_inner(update: Update, context: ContextTypes.DEFA
                                 ),
                                 'cancel_trigger': SelfTriggerManager.cancel,
                                 'delete_conversation': delete_conversation,
+                                'deliver_progress': SelfTriggerManager.deliver_subagent_progress,
+                                'require_report': (
+                                    native_session.mode == 'toolcall'
+                                    if native_session is not None
+                                    else UserDataManager.get('agent_call_mode', 'fence') == 'toolcall'
+                                ),
                             },
                         )
                     if standard_operation is not None:
                         if not standard_operation.get('success'):
                             round_state.over_blocked = True
+                        elif (
+                            block_type == 'subagent_report'
+                            and standard_operation.get('final_report')
+                            and round_state.over_text is None
+                        ):
+                            round_state.over_text = str(standard_operation.get('summary') or '已提交最终报告')
                         operation_notice = standard_operation['notice']
                         operation_presentation = build_standard_operation_presentation(
                             standard_operation

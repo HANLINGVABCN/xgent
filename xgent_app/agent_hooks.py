@@ -36,7 +36,7 @@ _READ_ONLY_KINDS = frozenset({
 })
 _WRITE_KINDS = frozenset({"edit", "file", "file_base64", "memory_upsert", "memory_delete"})
 _EXEC_KINDS = frozenset({"run", "shell", "stdin", "shellkill"})
-_EXTERNAL_KINDS = frozenset({"mcp", "mcp_call", "sendfile", "media", "spawn_subagent", "subagent_cancel", "subagent_delete"})
+_EXTERNAL_KINDS = frozenset({"mcp", "mcp_call", "sendfile", "media", "spawn_subagent", "subagent_cancel", "subagent_delete", "subagent_report"})
 
 _DESTRUCTIVE_SHELL_RE = re.compile(
     r"(?i)(?:^|[;&|]\s*)(?:"

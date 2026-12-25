@@ -333,9 +333,17 @@ class SelfTriggerDeliveryMixin:
                 or run.get('status') in warning_statuses
                 or bool(run.get('error'))
             )
+            formal_report = subagent_payload.get('report')
+            formal_report_text = str(subagent_payload.get('formal_report_text') or '').strip()
+            progress_items = subagent_payload.get('progress_reports') or []
             reply_raw = str(subagent_payload.get('reply') or '').strip()
             finish_note = str(subagent_payload.get('finish_note') or '').strip()
-            effective_reply = reply_raw or finish_note
+            # When the subagent submitted a formal report via report_to_parent, deliver ONLY
+            # that clean structured report (no duplicated tables or child chat chatter).
+            if formal_report_text:
+                effective_reply = formal_report_text
+            else:
+                effective_reply = reply_raw or finish_note
             reply_clipped = clip_middle_text(effective_reply, 22000, '子智能体汇报') if effective_reply else ''
             err_items = subagent_payload.get('errors') or []
             err_lines = [
@@ -352,10 +360,16 @@ class SelfTriggerDeliveryMixin:
                 f"- {m.get('artifact_path') or m.get('path') or m.get('filename') or '(未知媒体)'}"
                 for m in media_items[:10]
             ]
+            progress_lines = [
+                f"- [{p.get('status') or 'running'}] {clip_middle_text(str(p.get('summary') or ''), 300, '阶段进展')}"
+                for p in progress_items[-5:]
+            ]
             extras: List[str] = []
+            if progress_lines and is_subagent_failure:
+                extras.append(f"此前已上报的阶段进展（共 {len(progress_items)} 条）:\n" + "\n".join(progress_lines))
             if err_lines:
                 extras.append("错误记录:\n" + "\n".join(err_lines))
-            if (is_subagent_failure or not reply_raw) and tool_lines:
+            if (is_subagent_failure or (not formal_report_text and not reply_raw)) and tool_lines:
                 extras.append(f"最近工具输出（共 {len(tool_items)} 条）:\n" + "\n".join(tool_lines))
             if media_lines:
                 extras.append("关联产物/媒体:\n" + "\n".join(media_lines))
@@ -365,20 +379,29 @@ class SelfTriggerDeliveryMixin:
                 failure_reason = (
                     subagent_payload.get('error')
                     or run.get('error')
-                    or ('子智能体未输出最终汇报就停止了运行' if report_missing else f'子智能体异常结束（状态: {job_status}）')
+                    or (
+                        '子智能体已停止运行，但未调用 report_to_parent 提交正式最终报告'
+                        if (report_missing and subagent_payload.get('require_report'))
+                        else ('子智能体未输出最终汇报就停止了运行' if report_missing else f'子智能体异常结束（状态: {job_status}）')
+                    )
                 )
-                status_label = '未产出最终汇报（疑似异常退出或遗漏汇报）' if report_missing else f'{job_status} / {report_status}'
+                status_label = (
+                    '未提交正式最终报告（疑似异常退出或忘记交卷）'
+                    if (report_missing and subagent_payload.get('require_report'))
+                    else ('未产出最终汇报（疑似异常退出或遗漏汇报）' if report_missing else f'{job_status} / {report_status}')
+                )
                 visible_notice = (
-                    f"⚠️ 子智能体执行失败或未产出汇报\n"
+                    f"⚠️ 子智能体执行失败或未提交正式报告\n"
                     f"子智能体：{child_label}\n"
                     f"任务概述：{task_summary}\n"
                     f"结果状态：{status_label}\n"
                     f"请求 ID：{child_job['id']}\n"
                     f"系统已记录异常详情，正在检查是否继续唤醒 AI。"
                 )
+                body_label = "子智能体正式汇报（失败/受阻）" if formal_report is not None else "子对话残余文本（未通过 report_to_parent 提交正式报告）"
                 internal_result = (
                     f"[子智能体失败/未汇报回执]\n"
-                    f"这是后台子智能体执行失败、异常停止、主动汇报受阻或未输出最终汇报时，系统自动回传的告警，不是用户刚发送的新请求。"
+                    f"这是后台子智能体执行失败、异常停止、主动汇报受阻或未调用 report_to_parent 交卷时，系统自动回传的告警，不是用户刚发送的新请求。"
                     f"请核对下方状态、失败原因与工具记录，不要假装任务已完成；可根据需要向用户如实说明，或调用 spawn_subagent 并传入同一个 conversation_id 向该子智能体追问/重试。\n\n"
                     f"子智能体名称: {child_label}\n"
                     f"request_id: {child_job['id']}\n"
@@ -386,9 +409,9 @@ class SelfTriggerDeliveryMixin:
                     f"任务 ID: {task['id']}\n"
                     f"任务概述: {task_summary}\n"
                     f"原始委派任务: {original_request}\n"
-                    f"执行状态: {job_status} (report_status={report_status}, report_missing={report_missing})\n"
+                    f"执行状态: {job_status} (report_status={report_status}, report_protocol={report_protocol}, report_missing={report_missing})\n"
                     f"失败或告警原因: {failure_reason}\n\n"
-                    f"子智能体回复:\n{reply_clipped or '(无最终汇报 — 子智能体可能在中途崩溃、超出轮次或忘记汇报)'}"
+                    f"{body_label}:\n{reply_clipped or '(无任何汇报文本 — 子智能体可能在中途崩溃、超出轮次或忘记交卷)'}"
                     f"{extras_block}"
                 )
             else:
@@ -402,7 +425,7 @@ class SelfTriggerDeliveryMixin:
                 )
                 internal_result = (
                     f"[子智能体任务回执]\n"
-                    f"这是后台子智能体完成后系统自动回传的真实汇报，不是用户刚发送的新请求。"
+                    f"这是后台子智能体通过正式汇报协议完成后系统自动回传的真实结果，不是用户刚发送的新请求。"
                     f"请结合当前对话上下文自然地向用户汇总结果或继续推进，不要重复系统提醒、不要复述内部协议；"
                     f"如需继续向该子智能体发消息追问，可调用 spawn_subagent 并传入相同 conversation_id。\n\n"
                     f"子智能体名称: {child_label}\n"
@@ -629,6 +652,111 @@ class SelfTriggerDeliveryMixin:
         scheduled_at = time.time()
         await db.update_trigger_task(task_id, status='pending', next_run_at=scheduled_at)
         cls._launch_runtime(task_id, scheduled_at, 'repeat')
+
+    @classmethod
+    async def deliver_subagent_progress(
+        cls,
+        parent_id: str,
+        *,
+        child_id: str,
+        child_name: str,
+        request_id: str,
+        report: Dict[str, Any],
+    ) -> Optional[int]:
+        """Push a live mid-task progress card into the parent conversation without waking the parent LLM."""
+        logger = cls._ns.get('logger', _fallback_logger)
+        BotMemoryDB = cls._ns['BotMemoryDB']
+        BotConfig = cls._ns['BotConfig']
+        get_conversations = cls._ns['get_conversations']
+        build_trigger_delivery_bot = cls._ns['build_trigger_delivery_bot']
+        GlobalRecorder = cls._ns['GlobalRecorder']
+        MessageType = cls._ns['MessageType']
+        publish_saved_reply = cls._ns['publish_saved_reply']
+
+        from xgent_app.conversations import bind_conversation
+        from xgent_app.message_policy import CHANNELS, MessagePolicy
+        from xgent_app.presentation import message_presentation
+        from xgent_app.web_display import build_web_display, web_display_scope
+
+        try:
+            parent_scope = await get_conversations().resolve(parent_id, allow_archived=True)
+        except Exception as exc:
+            logger.warning(f"投递子智能体阶段进展失败（父对话不可用 {parent_id}）: {exc}")
+            return None
+
+        chat_id = int(getattr(BotConfig, 'AUTHORIZED_USER_ID', 0) or 0)
+        summary = str(report.get('summary') or '').strip()
+        details = str(report.get('details') or '').strip()
+        artifacts = report.get('artifacts') or []
+        status = str(report.get('status') or 'running')
+        status_icon = '⚠️' if status == 'warning' else '📡'
+
+        visible_lines = [
+            f"{status_icon} 子智能体阶段进展 · {child_name}",
+            f"进展：{summary}",
+        ]
+        if details:
+            visible_lines.append(clip_middle_text(details, 1200, '阶段详情'))
+        if artifacts:
+            visible_lines.append("产物：" + "、".join(str(a) for a in artifacts[:5]))
+        visible_text = "\n".join(visible_lines)
+
+        internal_lines = [
+            "[子智能体阶段进度汇报]",
+            f"子智能体: {child_name} ({child_id})",
+            f"request_id: {request_id}",
+            f"阶段状态: {status}",
+            f"进展摘要: {summary}",
+        ]
+        if details:
+            internal_lines.append(f"详细说明:\n{clip_middle_text(details, 4000, '阶段详情')}")
+        if artifacts:
+            internal_lines.append("关联产物:\n" + "\n".join(f"- {a}" for a in artifacts[:10]))
+        internal_text = "\n".join(internal_lines)
+
+        policy = MessagePolicy('status', 'assistant', CHANNELS, True, 'task').to_dict()
+        display_html = html.escape(visible_text)
+        web_disp = build_web_display(visible_text, mode='folded')
+        meta = {
+            'display': {'content': display_html, 'format': 'html'},
+            'web_display': web_disp,
+            'message_policy': policy,
+            'subagent_progress': {
+                'version': 1,
+                'request_id': request_id,
+                'child_conversation_id': child_id,
+                'report_id': report.get('id'),
+                'status': status,
+            },
+        }
+        with bind_conversation(parent_scope):
+            db = await BotMemoryDB.get_instance()
+            bot = build_trigger_delivery_bot(chat_id)
+            context = _SelfTriggerContext(bot)
+            record_id = await GlobalRecorder.record_user_message(
+                internal_text, MessageType.USER_TEXT, chat_id, metadata=meta,
+            )
+            if record_id is None:
+                return None
+            try:
+                with message_presentation({
+                    'kind': MessageType.USER_TEXT, 'record_id': record_id,
+                    'purpose': 'status', 'message_policy': policy,
+                }), web_display_scope(web_disp):
+                    sent = await bot.send_message(chat_id=chat_id, text=display_html, parse_mode='HTML')
+                from xgent_app.telegram_records import bind_record
+                row = await db.get_display_message(record_id)
+                if row is not None:
+                    await bind_record(db, row, [sent.message_id])
+                    outbox = getattr(bot, 'outbox', None)
+                    if outbox is not None:
+                        await db.patch_display_metadata(record_id, {'web_live': {
+                            'epoch': outbox.snapshot()['epoch'], 'message_ids': [sent.message_id],
+                        }})
+            except Exception as exc:
+                logger.warning(f"发送子智能体阶段进展卡片失败 {request_id}: {exc}")
+            await publish_saved_reply(context, record_id)
+            return record_id
 
     @classmethod
     async def _notify_if_waiting(

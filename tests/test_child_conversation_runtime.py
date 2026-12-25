@@ -55,6 +55,14 @@ print(json.dumps(asyncio.run(finish_without_prose(bot,'finish-run'))))
 ''')
         self.assertTrue(all(result.values()))
 
+    def test_active_report_to_parent_short_circuits_and_delivers_clean_report(self):
+        result = self.scenario('''
+import asyncio
+from tests.child_conversation_probe import active_report_short_circuit
+print(json.dumps(asyncio.run(active_report_short_circuit(bot,'active-rep-run'))))
+''')
+        self.assertTrue(all(result.values()))
+
 
 if __name__ == '__main__':
     unittest.main()
