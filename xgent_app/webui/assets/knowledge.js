@@ -1,5 +1,7 @@
 import {el,button,field,select,check,wb,query,message,empty,tag} from './components.js';
 
+const SCOPE_LABELS={global:'长期',project:'专项',ephemeral:'临时'};
+
 function markdown(node,text,placeholder='暂无内容'){
   node.replaceChildren();
   if(!text){node.append(el('p',{class:'wb-note'},placeholder));return;}
@@ -18,9 +20,9 @@ function openMemoryEditor(ctx,{item=null,defaultScope='global',onSaved}){
   ctx.state.detailDirty=false;
 
   const scopeOpts=[
-    {value:'global',label:'global（全局）'},
-    {value:'project',label:'project（项目）'},
-    {value:'ephemeral',label:'ephemeral（临时）'},
+    {value:'global',label:'长期（通用记忆）'},
+    {value:'project',label:'专项（特定事项/服务）'},
+    {value:'ephemeral',label:'临时（可自动过期）'},
   ];
   const impOpts=[
     {value:'5',label:'P5 · 核心最高'},
@@ -42,12 +44,12 @@ function openMemoryEditor(ctx,{item=null,defaultScope='global',onSaved}){
 
   const status=el('span',{class:'wb-note',role:'status'},isEdit?'已保存':'未保存');
   const error=el('div',{'aria-live':'polite'});
-  const keyField=isEdit?null:field('稳定键名（可选）','key',baseline.key,'text','例如 persona_neko；同键名将自动更新，留空自动生成 ID。');
-  const scopeField=select('作用域','scope',scopeOpts,baseline.scope);
+  const keyField=isEdit?null:field('稳定键名（可选）','key',baseline.key,'text','例如 persona_neko；同键名将自动覆盖更新，留空则自动生成 ID。');
+  const scopeField=select('记忆分类','scope',scopeOpts,baseline.scope);
   const impField=select('重要度','importance',impOpts,baseline.importance);
-  const tagsField=field('标签（逗号分隔，可选）','tags',baseline.tags,'text','例如：人设, 规则, 运维');
-  const pinField=check('置顶为核心热记忆','pinned',baseline.pinned);
-  const contentInput=el('textarea',{class:'knowledge-source knowledge-memory-text','aria-label':'记忆内容',rows:14,placeholder:'输入需要 AI 长期记住的内容（支持多行与 Markdown）…',spellcheck:'false'});
+  const tagsField=field('检索标签（逗号分隔，可选）','tags',baseline.tags,'text','用于 FTS5 全文搜索别名，例如：人设, 规则, 运维');
+  const pinField=check('置顶为核心热记忆（排最前；开启预算裁剪时优先常驻）','pinned',baseline.pinned);
+  const contentInput=el('textarea',{class:'knowledge-source knowledge-memory-text','aria-label':'记忆内容',rows:16,placeholder:'输入需要 AI 长期记住的内容（支持多行与 Markdown）…',spellcheck:'false'});
   contentInput.value=baseline.content;
   const previewPane=el('div',{class:'knowledge-markdown bubble',hidden:true});
 
@@ -157,25 +159,26 @@ function openMemoryEditor(ctx,{item=null,defaultScope='global',onSaved}){
   },'primary');
   saveBtn.disabled=true;
 
-  const metaGrid=el('div',{class:'v3-two-col'},scopeField,impField);
+  const toolbarItems=[toggleBtn,currentId&&baseline.key?tag('key:'+baseline.key):null,saveBtn,status].filter(Boolean);
+  const advBody=el('div',{class:'v3-stack'},
+    ...[keyField,el('div',{class:'v3-two-col'},scopeField,impField),tagsField].filter(Boolean)
+  );
+  const advSummaryText=`高级属性（${SCOPE_LABELS[baseline.scope]||baseline.scope} · P${baseline.importance}${baseline.tags?' · '+baseline.tags:''}）`;
+  const advDetails=el('details',{class:'wb-card wb-diagnostics'},
+    el('summary',{},advSummaryText),
+    el('div',{class:'v3-sheet-pad'},advBody)
+  );
+
   box.replaceChildren(
-    el('div',{class:'knowledge-editor-toolbar'},
-      toggleBtn,
-      currentId&&baseline.key?tag('key:'+baseline.key):null,
-      saveBtn,
-      status
-    ),
+    el('div',{class:'knowledge-editor-toolbar'},...toolbarItems),
     error,
-    el('p',{class:'wb-note'},'长期记忆基于 SQLite WAL + FTS5 持久存储，所有对话共享；保存后立即生效。'),
-    keyField,
-    metaGrid,
-    tagsField,
     pinField,
     el('section',{class:'knowledge-section'},
       el('header',{},el('h3',{},'记忆正文')),
       contentInput,
       previewPane
-    )
+    ),
+    advDetails
   );
   requestAnimationFrame(()=>contentInput.focus());
 }
@@ -209,11 +212,11 @@ async function renderMemoriesPage(page,data,ctx){
   page.classList.add('wb-memories-page');
   const smSearch=el('input',{type:'search',placeholder:'FTS5 全文检索长期记忆（关键词 / key / 标签）…','aria-label':'检索长期记忆'});
   smSearch.value=ctx.filter('memoryQuery')||'';
-  const smScope=el('select',{'aria-label':'作用域筛选'},
-    el('option',{value:''},'全部作用域'),
-    el('option',{value:'global'},'global（全局）'),
-    el('option',{value:'project'},'project（项目）'),
-    el('option',{value:'ephemeral'},'ephemeral（临时）'));
+  const smScope=el('select',{'aria-label':'分类筛选'},
+    el('option',{value:''},'全部分类'),
+    el('option',{value:'global'},'长期（通用）'),
+    el('option',{value:'project'},'专项（事项）'),
+    el('option',{value:'ephemeral'},'临时'));
   const counts=el('span',{class:'wb-note',role:'status'});
   const smFeedback=el('div',{'aria-live':'polite'});
   const smList=el('div',{class:'v3-sheet'});
@@ -230,7 +233,7 @@ async function renderMemoriesPage(page,data,ctx){
 
   const renderItems=rows=>{
     const pinnedCount=rows.filter(r=>r.pinned).length;
-    counts.textContent=`共 ${rows.length} 条记忆 · 置顶热记忆 ${pinnedCount} · 按需检索 ${rows.length-pinnedCount}`;
+    counts.textContent=`共 ${rows.length} 条记忆 · 置顶 ${pinnedCount} · 普通 ${rows.length-pinnedCount}`;
     smList.replaceChildren();
     if(!rows.length){
       smList.append(el('div',{class:'v3-sheet-pad'},empty('暂无匹配的长期记忆','点击「新增记忆」添加，或在对话中让 AI 通过 memory_upsert 记录。')));
@@ -256,11 +259,13 @@ async function renderMemoriesPage(page,data,ctx){
         smFeedback.replaceChildren(message('记忆已删除','success'));
       },null,()=>loadStructured()),'danger');
       const badges=el('div',{class:'wb-actions'},
-        tag(m.scope),
-        m.key?tag('key:'+m.key):null,
-        m.pinned?tag('置顶热记忆'):tag('按需检索'),
-        tag('P'+(m.importance||3)),
-        ...(Array.isArray(m.tags)?m.tags.slice(0,6).map(t=>tag('#'+t)):[])
+        ...[
+          m.pinned?tag('置顶'):null,
+          m.scope&&m.scope!=='global'?tag(SCOPE_LABELS[m.scope]||m.scope):null,
+          m.key?tag('key:'+m.key):null,
+          tag('P'+(m.importance||3)),
+          ...(Array.isArray(m.tags)?m.tags.slice(0,5).map(t=>tag('#'+t)):[]),
+        ].filter(Boolean)
       );
       smList.append(el('div',{class:'v3-row'},
         el('div',{class:'v3-row-info'},badges,el('p',{class:'v3-row-desc'},m.content)),
@@ -281,7 +286,7 @@ async function renderMemoriesPage(page,data,ctx){
 
   page.append(
     ctx.toolbar(smSearch,smScope,button('清除筛选',()=>{smSearch.value='';smScope.value='';loadStructured();}),smAddBtn),
-    el('div',{class:'wb-memory-meta-row'},counts,el('span',{class:'wb-note'},'基于 SQLite WAL + FTS5 结构化存储，所有对话共享；AI 可通过 memory_search / memory_upsert 直接检索与维护。')),
+    el('div',{class:'wb-memory-meta-row'},counts,el('span',{class:'wb-note'},'基于 SQLite WAL + FTS5 持久存储，所有对话共享；AI 可通过 memory_search / memory_upsert 检索与维护。')),
     smFeedback,
     el('section',{class:'v3-section wb-structured-memories'},smList)
   );
