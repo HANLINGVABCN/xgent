@@ -9,72 +9,175 @@ function markdown(node,text,placeholder='暂无内容'){
 
 function sameDocument(ctx,kind,path){return ctx.state.detailDocument?.kind===kind&&ctx.state.detailDocument?.path===path;}
 
-function openMemoryDialog(ctx,{item=null,defaultScope='global',onSaved}){
+function openMemoryEditor(ctx,{item=null,defaultScope='global',onSaved}){
   const isEdit=Boolean(item);
+  const title=isEdit?('编辑记忆 · '+(item.key||item.id)):'新增长期记忆';
+  const box=el('div',{class:'knowledge-editor-content'});
+  if(!ctx.detail(title,box))return;
+  ctx.state.detailDocument={kind:'memories',path:isEdit?item.id:'__new__'};
+  ctx.state.detailDirty=false;
+
   const scopeOpts=[
     {value:'global',label:'global（全局）'},
     {value:'project',label:'project（项目）'},
     {value:'ephemeral',label:'ephemeral（临时）'},
   ];
   const impOpts=[
-    {value:'5',label:'5 · 核心最高'},
-    {value:'4',label:'4 · 高'},
-    {value:'3',label:'3 · 标准'},
-    {value:'2',label:'2 · 较低'},
-    {value:'1',label:'1 · 低'},
+    {value:'5',label:'P5 · 核心最高'},
+    {value:'4',label:'P4 · 高'},
+    {value:'3',label:'P3 · 标准'},
+    {value:'2',label:'P2 · 较低'},
+    {value:'1',label:'P1 · 低'},
   ];
-  const keyField=isEdit?null:field('稳定键名（可选）','key','','text','例如 persona_neko；同键名将自动覆盖更新，留空则自动生成 ID。');
-  const contentField=field('记忆内容','content',item?.content||'','textarea','填写需要 AI 长期记住的规则、人设、偏好或环境信息。');
-  const ta=contentField.querySelector('textarea');
-  if(ta)ta.rows=6;
-  const scopeField=select('作用域','scope',scopeOpts,item?.scope||defaultScope||'global');
-  const impField=select('重要度','importance',impOpts,String(item?.importance||(isEdit?3:5)));
-  const tagsField=field('标签（逗号分隔，可选）','tags',(item?.tags||[]).join(', '),'text','例如：人设, 规则, 运维');
-  const pinField=check('置顶为核心热记忆（开启预算裁剪时优先常驻）','pinned',isEdit?Boolean(item.pinned):true);
-  const form=el('form',{},
+
+  let baseline={
+    key:item?.key||'',
+    content:item?.content||'',
+    scope:item?.scope||defaultScope||'global',
+    importance:String(item?.importance||(isEdit?3:5)),
+    tags:(item?.tags||[]).join(', '),
+    pinned:isEdit?Boolean(item.pinned):true,
+  };
+  let previewMode=false,dirty=false,currentId=item?.id||null;
+
+  const status=el('span',{class:'wb-note',role:'status'},isEdit?'已保存':'未保存');
+  const error=el('div',{'aria-live':'polite'});
+  const keyField=isEdit?null:field('稳定键名（可选）','key',baseline.key,'text','例如 persona_neko；同键名将自动更新，留空自动生成 ID。');
+  const scopeField=select('作用域','scope',scopeOpts,baseline.scope);
+  const impField=select('重要度','importance',impOpts,baseline.importance);
+  const tagsField=field('标签（逗号分隔，可选）','tags',baseline.tags,'text','例如：人设, 规则, 运维');
+  const pinField=check('置顶为核心热记忆','pinned',baseline.pinned);
+  const contentInput=el('textarea',{class:'knowledge-source knowledge-memory-text','aria-label':'记忆内容',rows:14,placeholder:'输入需要 AI 长期记住的内容（支持多行与 Markdown）…',spellcheck:'false'});
+  contentInput.value=baseline.content;
+  const previewPane=el('div',{class:'knowledge-markdown bubble',hidden:true});
+
+  const keyInp=keyField?.querySelector('input');
+  const scopeSel=scopeField.querySelector('select');
+  const impSel=impField.querySelector('select');
+  const tagsInp=tagsField.querySelector('input');
+  const pinInp=pinField.querySelector('input');
+
+  const snapshot=()=>({
+    key:keyInp?keyInp.value.trim():baseline.key,
+    content:contentInput.value,
+    scope:scopeSel.value,
+    importance:impSel.value,
+    tags:tagsInp.value,
+    pinned:Boolean(pinInp.checked),
+  });
+
+  const updateDirty=()=>{
+    const cur=snapshot();
+    dirty=!currentId
+      ? Boolean(cur.content.trim())
+      : (cur.content!==baseline.content||cur.scope!==baseline.scope||cur.importance!==baseline.importance||cur.tags!==baseline.tags||cur.pinned!==baseline.pinned);
+    ctx.state.detailDirty=dirty;
+    saveBtn.disabled=!dirty||ctx.state.detailSaving;
+    status.textContent=dirty?'有未保存修改':(currentId?'已保存':'未保存');
+  };
+
+  [keyInp,scopeSel,impSel,tagsInp,pinInp,contentInput].filter(Boolean).forEach(node=>{
+    node.addEventListener('input',updateDirty);
+    node.addEventListener('change',updateDirty);
+  });
+
+  const toggleBtn=button('预览',()=>{
+    previewMode=!previewMode;
+    contentInput.hidden=previewMode;
+    previewPane.hidden=!previewMode;
+    toggleBtn.textContent=previewMode?'编辑内容':'预览';
+    if(previewMode)markdown(previewPane,contentInput.value,'暂无内容');
+    else contentInput.focus();
+  });
+
+  const saveBtn=button(isEdit?'保存修改':'保存记忆',async()=>{
+    if(ctx.state.detailSaving)return;
+    const cur=snapshot();
+    const content=cur.content.trim();
+    if(!content){error.replaceChildren(message('记忆内容不能为空'));contentInput.focus();return;}
+    const tags=cur.tags.split(/[,，\s]+/).map(s=>s.trim()).filter(Boolean);
+    const importance=Math.max(1,Math.min(5,Number(cur.importance)||3));
+    const controls=[keyInp,scopeSel,impSel,tagsInp,pinInp,contentInput,toggleBtn,saveBtn].filter(Boolean);
+    ctx.state.detailSaving=true;
+    controls.forEach(c=>{c.disabled=true;});
+    saveBtn.textContent='保存中…';
+    error.replaceChildren();
+    try{
+      let savedItem;
+      if(currentId){
+        const res=await wb('memories/structured_update',{data:{
+          id:currentId,
+          content,
+          scope:cur.scope,
+          tags,
+          pinned:cur.pinned,
+          importance,
+        }});
+        savedItem=res.item;
+      }else{
+        const res=await wb('memories/structured_upsert',{data:{
+          key:cur.key||null,
+          content,
+          scope:cur.scope,
+          tags,
+          pinned:cur.pinned,
+          importance,
+        }});
+        savedItem=res.item;
+        currentId=savedItem.id;
+        ctx.state.detailDocument={kind:'memories',path:currentId};
+        if(keyField)keyField.hidden=true;
+      }
+      baseline={
+        key:savedItem.key||'',
+        content:savedItem.content||'',
+        scope:savedItem.scope||'global',
+        importance:String(savedItem.importance||3),
+        tags:(savedItem.tags||[]).join(', '),
+        pinned:Boolean(savedItem.pinned),
+      };
+      contentInput.value=baseline.content;
+      tagsInp.value=baseline.tags;
+      scopeSel.value=baseline.scope;
+      impSel.value=baseline.importance;
+      pinInp.checked=baseline.pinned;
+      if(previewMode)markdown(previewPane,baseline.content,'暂无内容');
+      dirty=false;
+      ctx.state.detailDirty=false;
+      status.textContent='已保存，后续对话立即生效';
+      await onSaved?.(savedItem);
+    }catch(exc){
+      error.replaceChildren(message(exc.message||'保存记忆失败'));
+    }finally{
+      ctx.state.detailSaving=false;
+      controls.forEach(c=>{c.disabled=false;});
+      saveBtn.textContent=currentId?'保存修改':'保存记忆';
+      saveBtn.disabled=!dirty;
+    }
+  },'primary');
+  saveBtn.disabled=true;
+
+  const metaGrid=el('div',{class:'v3-two-col'},scopeField,impField);
+  box.replaceChildren(
+    el('div',{class:'knowledge-editor-toolbar'},
+      toggleBtn,
+      currentId&&baseline.key?tag('key:'+baseline.key):null,
+      saveBtn,
+      status
+    ),
+    error,
+    el('p',{class:'wb-note'},'长期记忆基于 SQLite WAL + FTS5 持久存储，所有对话共享；保存后立即生效。'),
     keyField,
-    contentField,
-    scopeField,
-    impField,
+    metaGrid,
     tagsField,
     pinField,
-    el('div',{class:'wb-actions'},
-      button('取消',()=>ctx.closeDialog()),
-      el('button',{type:'submit',class:'wb-btn primary'},isEdit?'保存修改':'保存记忆'))
+    el('section',{class:'knowledge-section'},
+      el('header',{},el('h3',{},'记忆正文')),
+      contentInput,
+      previewPane
+    )
   );
-  ctx.dirtyForm?.(form);
-  form.onsubmit=e=>{
-    e.preventDefault();
-    ctx.submit(form,async d=>{
-      const content=String(d.content||'').trim();
-      if(!content)throw new Error('请输入记忆内容');
-      const tags=String(d.tags||'').split(/[,，\s]+/).map(s=>s.trim()).filter(Boolean);
-      const importance=Math.max(1,Math.min(5,Number(d.importance)||3));
-      if(isEdit){
-        await wb('memories/structured_update',{data:{
-          id:item.id,
-          content,
-          scope:d.scope||'global',
-          tags,
-          pinned:Boolean(d.pinned),
-          importance,
-        }});
-      }else{
-        await wb('memories/structured_upsert',{data:{
-          key:String(d.key||'').trim()||null,
-          content,
-          scope:d.scope||'global',
-          tags,
-          pinned:Boolean(d.pinned),
-          importance,
-        }});
-      }
-      ctx.state.dirty=false;
-      ctx.closeDialog();
-      await onSaved?.(isEdit?'记忆已更新':'记忆已保存到 FTS5 记忆库');
-    });
-  };
-  ctx.dialog(isEdit?`编辑记忆${item.key?' · '+item.key:''}`:'新增长期记忆',form);
+  requestAnimationFrame(()=>contentInput.focus());
 }
 
 function openCreateSkillDialog(ctx,{onCreated}){
@@ -116,10 +219,10 @@ async function renderMemoriesPage(page,data,ctx){
   const smList=el('div',{class:'v3-sheet'});
 
   const smAddBtn=button('新增记忆',()=>{
-    openMemoryDialog(ctx,{
+    openMemoryEditor(ctx,{
       defaultScope:smScope.value||'global',
-      onSaved:async msg=>{
-        smFeedback.replaceChildren(message(msg,'success'));
+      onSaved:async()=>{
+        smFeedback.replaceChildren(message('记忆已保存到 FTS5 记忆库','success'));
         await loadStructured();
       },
     });
@@ -138,17 +241,18 @@ async function renderMemoriesPage(page,data,ctx){
         await wb('memories/structured_update',{data:{id:m.id,pinned:!m.pinned}});
         await loadStructured();
       });
-      const editBtn=button('编辑',()=>{
-        openMemoryDialog(ctx,{
+      const editBtn=button('查看 / 编辑',()=>{
+        openMemoryEditor(ctx,{
           item:m,
-          onSaved:async msg=>{
-            smFeedback.replaceChildren(message(msg,'success'));
+          onSaved:async()=>{
+            smFeedback.replaceChildren(message('记忆已更新','success'));
             await loadStructured();
           },
         });
       });
       const delBtn=button('删除',()=>ctx.confirmAction('删除长期记忆',`永久删除记忆「${m.key||m.id}」？此操作不可撤销。`,async()=>{
         await wb('memories/structured_delete',{data:{id:m.id,confirm:true}});
+        if(sameDocument(ctx,'memories',m.id))ctx.closeDetail(true);
         smFeedback.replaceChildren(message('记忆已删除','success'));
       },null,()=>loadStructured()),'danger');
       const badges=el('div',{class:'wb-actions'},
