@@ -86,7 +86,9 @@ export async function knowledgePage(page,data,kind,ctx){
     finally{createStandard.disabled=false;}
   }):null;
   page.append(ctx.toolbar(search,...(skillMode?[states,sources]:[]),sort,button('清除筛选',()=>{search.value='';states.value='';sources.value='';applyFilters();}),...(createStandard?[createStandard]:[]),create),
-    el('div',{class:'wb-memory-meta-row'},counts,el('span',{class:'wb-note'},skillMode?'同时兼容传统 .md 技能与标准 <目录>/SKILL.md 技能包；新建私有技能默认关闭。':'原有 memory/*.txt 文件保持原样完整共享；下方同时支持管理结构化 FTS5 长期记忆。')),feedback,grid,noMatch);
+    el('div',{class:'wb-memory-meta-row'},counts,el('span',{class:'wb-note'},skillMode?'首选标准 <目录>/SKILL.md 技能包（同时兼容旧 .md）；新建私有技能默认关闭。':'结构化 SQLite + FTS5 记忆引擎已启用，支持置顶热记忆与按需检索；下方同时兼容传统 .txt 记忆文件。')),feedback);
+  const legacyGridHost=el('div',{},grid,noMatch);
+  if(skillMode)page.append(legacyGridHost);
   for(const item of items){
     const card=el('section',{class:'wb-card wb-skill-card knowledge-card',[skillMode?'data-skill-path':'data-memory-path']:item.path});
     const name=el('h3',{},item.name),badge=el('span'),result=el('div',{'aria-live':'polite'}),pathText=el('p',{class:'wb-skill-path',title:item.path},item.path);
@@ -141,7 +143,7 @@ export async function knowledgePage(page,data,kind,ctx){
 
   if(!skillMode){
     const structHost=el('section',{class:'v3-section wb-structured-memories'});
-    const smSearch=el('input',{type:'search',placeholder:'FTS5 检索结构化记忆（含自动同步的 .txt 记忆）…','aria-label':'检索结构化记忆'});
+    const smSearch=el('input',{type:'search',placeholder:'FTS5 全文检索长期记忆（按关键词 / key / 标签）…','aria-label':'检索结构化记忆'});
     const smScope=el('select',{'aria-label':'作用域筛选'},
       el('option',{value:''},'全部作用域'),
       el('option',{value:'global'},'global（全局）'),
@@ -153,12 +155,14 @@ export async function knowledgePage(page,data,kind,ctx){
       const key=prompt('可选稳定键名（同 key 自动覆盖更新，可留空）：')||'';
       const content=prompt('输入记忆内容：');
       if(!content||!content.trim())return;
+      const tagsRaw=prompt('可选标签（逗号分隔，例如 人设,规则,运维，可留空）：')||'';
+      const tags=tagsRaw.split(/[,，\s]+/).map(s=>s.trim()).filter(Boolean);
       try{
-        await wb('memories/structured_upsert',{data:{key:key.trim()||null,content:content.trim(),scope:smScope.value||'global',pinned:true}});
+        await wb('memories/structured_upsert',{data:{key:key.trim()||null,content:content.trim(),scope:smScope.value||'global',tags,pinned:true}});
         smFeedback.replaceChildren(message('结构化记忆已保存','success'));
         await loadStructured();
       }catch(e){smFeedback.replaceChildren(message(e.message));}
-    });
+    },'primary');
     const loadStructured=async()=>{
       try{
         const res=await wb('memories/structured'+query({q:smSearch.value.trim(),scope:smScope.value}));
@@ -174,6 +178,20 @@ export async function knowledgePage(page,data,kind,ctx){
             await wb('memories/structured_update',{data:{id:m.id,pinned:!m.pinned}});
             await loadStructured();
           });
+          const editBtn=isLegacy?null:button('编辑',async()=>{
+            const nextContent=prompt('修改记忆内容（留空取消）：',m.content);
+            if(nextContent===null||!nextContent.trim())return;
+            const nextTagsRaw=prompt('修改标签（逗号分隔）：',(m.tags||[]).join(','));
+            const nextImpRaw=prompt('重要度（1-5，5 最高）：',String(m.importance||3));
+            const payload={id:m.id,content:nextContent.trim()};
+            if(nextTagsRaw!==null)payload.tags=nextTagsRaw.split(/[,，\s]+/).map(s=>s.trim()).filter(Boolean);
+            if(nextImpRaw!==null&&/^[1-5]$/.test(nextImpRaw.trim()))payload.importance=Number(nextImpRaw.trim());
+            try{
+              await wb('memories/structured_update',{data:payload});
+              smFeedback.replaceChildren(message('结构化记忆已更新','success'));
+              await loadStructured();
+            }catch(e){smFeedback.replaceChildren(message(e.message));}
+          });
           const delBtn=isLegacy?null:button('删除',()=>ctx.confirmAction('删除结构化记忆',`删除记忆「${m.key||m.id}」？`,async()=>{
             await wb('memories/structured_delete',{data:{id:m.id,confirm:true}});
             await loadStructured();
@@ -181,12 +199,14 @@ export async function knowledgePage(page,data,kind,ctx){
           const badges=el('div',{class:'wb-actions'},
             tag(m.scope),
             m.key?tag('key:'+m.key):null,
-            m.pinned?tag('置顶'):null,
+            m.pinned?tag('置顶热记忆'):tag('按需检索'),
+            tag('P'+(m.importance||3)),
+            ...(Array.isArray(m.tags)?m.tags.slice(0,5).map(t=>tag('#'+t)):[]),
             isLegacy?tag('同步自 '+m.source_file):null
           );
           smList.append(el('div',{class:'v3-row'},
             el('div',{class:'v3-row-info'},badges,el('p',{class:'v3-row-desc'},m.content)),
-            el('div',{class:'v3-row-ctl is-auto'},el('div',{class:'wb-actions'},pinBtn,delBtn))));
+            el('div',{class:'v3-row-ctl is-auto'},el('div',{class:'wb-actions'},pinBtn,editBtn,delBtn))));
         }
       }catch(e){smFeedback.replaceChildren(message('读取结构化记忆索引失败：'+e.message));}
     };
@@ -194,13 +214,18 @@ export async function knowledgePage(page,data,kind,ctx){
     smScope.onchange=()=>loadStructured();
     structHost.append(
       el('div',{class:'v3-section-head'},
-        el('h2',{},'结构化记忆索引（SQLite + FTS5）'),
-        el('p',{},'自动双向索引上方所有 memory/*.txt 文件（原文件零改动），同时展示与管理 AI 通过 memory_upsert 保存的结构化记忆。')),
+        el('h2',{},'结构化长期记忆（SQLite + FTS5）'),
+        el('p',{},'支持置顶热记忆（核心人设/红线）、按需 FTS5 检索记忆、标签与重要度分级；可被 AI 通过 memory_search / memory_upsert 直接维护。')),
       ctx.toolbar(smSearch,smScope,smAddBtn),
       smFeedback,
       smList
     );
     page.append(structHost);
+    if(items.length>0){
+      page.append(el('section',{class:'v3-section'},
+        el('div',{class:'v3-section-head'},el('h2',{},'传统纯文本记忆文件（memory/*.txt）'),el('p',{},'仍保留的旧版 .txt 文件会自动双向同步到上方 FTS5 索引。')),
+        legacyGridHost));
+    }
     loadStructured();
   }
 }
@@ -210,12 +235,13 @@ export async function documentEditor(item,kind,ctx,{isNew=false,onSaved=null}={}
   if(!ctx.detail('管理'+noun+' · '+item.name,box))return;
   ctx.state.detailDocument={kind,path:item.path};
   const signal=ctx.state.detailRequest.signal;
-  let doc,sourceMode=false,sourceDraft='',parts,sectionsChanged=false,dirty=false;
+  let doc,sourceMode=false,sourceDraft='',parts,sectionsChanged=false,dirty=false,isStandardSkill=false;
   let summaryInput,bodyInput,sourceInput,save,status,sourceButton;
-  function currentSource(){return kind==='skills'&&sectionsChanged?composeSkillText(summaryInput.value,bodyInput.value):sourceMode?sourceInput.value:sourceDraft;}
+  function currentSource(){return kind==='skills'&&!isStandardSkill&&sectionsChanged?composeSkillText(summaryInput.value,bodyInput.value):sourceMode||isStandardSkill?sourceInput.value:sourceDraft;}
   function changed(){dirty=currentSource()!==doc.content;ctx.state.detailDirty=dirty;save.disabled=!dirty||ctx.state.detailSaving;status.textContent=dirty?'有未保存修改':'已保存';}
   function build(data){
-    doc=data;sourceDraft=data.content;parts=kind==='skills'?splitSkillText(sourceDraft):{body:sourceDraft};sectionsChanged=false;sourceMode=false;dirty=false;
+    doc=data;sourceDraft=data.content;isStandardSkill=kind==='skills'&&(doc.format==='standard'||String(doc.path||'').endsWith('/SKILL.md'));
+    parts=kind==='skills'&&!isStandardSkill?splitSkillText(sourceDraft):{summary:'',body:sourceDraft};sectionsChanged=false;sourceMode=isStandardSkill;dirty=false;
     ctx.state.detailDirty=false;ctx.state.detailDocument={kind,path:doc.path};
     status=el('span',{class:'wb-note',role:'status'},'已保存');
     const error=el('div',{'aria-live':'polite'}),content=el('div',{class:'knowledge-editor-content'});
@@ -232,29 +258,32 @@ export async function documentEditor(item,kind,ctx,{isNew=false,onSaved=null}={}
       const section=el('section',{class:'knowledge-section'},el('header',{},el('h3',{},title),allowEmpty?el('span',{class:'wb-note'},'可留空'):null,toggle),preview,input);
       sections.push(section);return section;
     }
-    if(kind==='skills')content.append(section('技能简介',summaryInput,false),section('正文',bodyInput,true));
+    if(kind==='skills'&&!isStandardSkill)content.append(section('技能简介',summaryInput,false),section('正文',bodyInput,true));
+    else if(kind==='skills'&&isStandardSkill){content.hidden=true;}
     else{bodyInput.hidden=false;bodyInput.classList.add('knowledge-memory-text');bodyInput.oninput=()=>{sourceDraft=bodyInput.value;changed();};content.append(el('section',{class:'knowledge-section'},el('h3',{},'记忆内容'),bodyInput));}
-    sourceButton=button('源码',()=>{
+    sourceButton=button(isStandardSkill?'YAML / Markdown 源码':'源码',()=>{
+      if(isStandardSkill)return;
       if(!sourceMode){sourceDraft=currentSource();sourceInput.value=sourceDraft;sectionsChanged=false;content.hidden=true;sourceInput.hidden=false;sourceMode=true;sourceButton.textContent='分块管理';sourceInput.focus();}
       else{sourceDraft=sourceInput.value;parts=splitSkillText(sourceDraft);summaryInput.value=parts.summary;bodyInput.value=parts.body;sectionsChanged=false;content.hidden=false;sourceInput.hidden=true;sourceMode=false;sourceButton.textContent='源码';sections.forEach((section,i)=>markdown(section.querySelector('.knowledge-markdown'),i?bodyInput.value:summaryInput.value,i?'可留空':'暂无简介'));}
       changed();
-    });sourceInput.hidden=true;
+    });sourceInput.hidden=!isStandardSkill;
+    if(isStandardSkill)sourceButton.disabled=true;
     save=button('保存修改',async()=>{
       if(ctx.state.detailSaving)return;
       const content=currentSource();ctx.state.detailSaving=true;save.disabled=true;sourceButton.disabled=true;save.textContent='保存中…';const locked=[summaryInput,bodyInput,sourceInput,reload,...sections.flatMap(section=>Array.from(section.querySelectorAll('button')))];locked.forEach(control=>control.disabled=true);error.replaceChildren();
       try{
         const result=await wb(kind+'/update',{data:{path:doc.path,revision:doc.revision,content},signal});
         doc=result.item;sourceDraft=doc.content;sourceInput.value=sourceDraft;sectionsChanged=false;
-        const latest=splitSkillText(sourceDraft);summaryInput.value=latest.summary;bodyInput.value=kind==='skills'?latest.body:sourceDraft;
+        if(!isStandardSkill){const latest=splitSkillText(sourceDraft);summaryInput.value=latest.summary;bodyInput.value=kind==='skills'?latest.body:sourceDraft;}
         dirty=false;ctx.state.detailDirty=false;status.textContent='已保存，后续对话生效';
         Object.assign(item,doc);if(onSaved)onSaved(doc);
       }catch(exc){if(exc.name!=='AbortError')error.replaceChildren(message(exc.message),button('重新读取',load));}
-      finally{ctx.state.detailSaving=false;sourceButton.disabled=false;save.textContent='保存修改';locked.forEach(control=>control.disabled=false);save.disabled=!dirty;}
+      finally{ctx.state.detailSaving=false;sourceButton.disabled=isStandardSkill;save.textContent='保存修改';locked.forEach(control=>control.disabled=false);save.disabled=!dirty;}
     },'primary');save.disabled=true;
     const reload=button('重新读取',load);
-    box.replaceChildren(el('div',{class:'knowledge-editor-toolbar'},...(kind==='skills'?[sourceButton,tag(doc.state)]:[]),save,reload,status),error,
-      el('p',{class:'wb-skill-path'},doc.path),...(kind==='skills'&&doc.source==='public'?[el('p',{class:'wb-note'},'公共技能的修改可能随代码更新被覆盖；自定义内容建议保存在新建的私有技能中。')]:[]),el('p',{class:'wb-note'},kind==='skills'?'简介会写入技能索引；正文按需读取。源码模式显示完整纯文本，切换视图不会丢失草稿。':'手工记忆为所有对话共享。内容可留空，保存后供后续对话使用。'),content,sourceInput);
-    if(isNew){isNew=false;if(kind==='skills'){summaryInput.hidden=false;sections[0].querySelector('.knowledge-markdown').hidden=true;sections[0].querySelector('button').textContent='预览技能简介';summaryInput.focus();}else bodyInput.focus();}
+    box.replaceChildren(el('div',{class:'knowledge-editor-toolbar'},...(kind==='skills'?[sourceButton,tag(doc.state),...(isStandardSkill?[tag('SKILL.md')]:[])]:[]),save,reload,status),error,
+      el('p',{class:'wb-skill-path'},doc.path),...(kind==='skills'&&doc.source==='public'?[el('p',{class:'wb-note'},'公共技能的修改可能随代码更新被覆盖；自定义内容建议保存在新建的私有技能中。')]:[]),el('p',{class:'wb-note'},isStandardSkill?'标准 SKILL.md 技能包：顶部 --- YAML frontmatter --- 中的 description 字段会自动进入技能索引，正文与 scripts/ 按需由 load_skill 或 /skill 加载。':kind==='skills'?'简介会写入技能索引；正文按需读取。源码模式显示完整纯文本，切换视图不会丢失草稿。':'手工记忆为所有对话共享。内容可留空，保存后供后续对话使用。'),content,sourceInput);
+    if(isNew){isNew=false;if(isStandardSkill){sourceInput.focus();}else if(kind==='skills'){summaryInput.hidden=false;sections[0].querySelector('.knowledge-markdown').hidden=true;sections[0].querySelector('button').textContent='预览技能简介';summaryInput.focus();}else bodyInput.focus();}
   }
   async function load(){
     if(ctx.state.detailSaving)return;

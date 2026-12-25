@@ -805,3 +805,120 @@ asyncio.run(main())
     finally:
         httpd.shutdown()
         httpd.server_close()
+
+
+# =========================================================================
+# 13. Legacy Skills & Memories Migration Tool (SKILL.md + FTS5 + DB remap)
+# =========================================================================
+
+def test_migrate_legacy_knowledge_tool_end_to_end(tmp_path):
+    import os
+    from tools.migrate_legacy_knowledge import migrate_memories, migrate_skills
+    from xgent_app.data_bundles import DataBundles
+    from xgent_app.data_paths import DataPaths
+
+    root = tmp_path / "xgent"
+    backup = tmp_path / "backup"
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    sp = root / "skill-private"
+    (sp / "script" / "nodequality").mkdir(parents=True)
+    (sp / "script" / "nodequality" / "run.sh").write_text("#!/bin/bash\necho ok\n", encoding="utf-8")
+    (sp / "script" / "helper").mkdir(parents=True)
+    (sp / "script" / "helper" / "run_helper.py").write_text(
+        "import sys\nsys.path.insert(0, '/home/hanling/xgent-telegram/skill-private/script/nodequality')\n",
+        encoding="utf-8",
+    )
+    os.symlink(str(root / "skill-private/script/nodequality/run.sh"), fake_bin / "nq-run")
+    (sp / "nodequality.md").write_text(
+        "```!\nNodeQuality 测速：trigger add --cmd \"/home/hanling/xgent-telegram/skill-private/script/nodequality/run.sh\"\n```\n\n"
+        "# NodeQuality\n运行：`skill-private/script/nodequality/run.sh`\n参见 `skill-private/oci.md`\n",
+        encoding="utf-8",
+    )
+    (sp / "helper.md").write_text("```!\nHelper 技能\n```\n", encoding="utf-8")
+    (sp / "oci.md").write_text(
+        "```!\n甲骨文签名引擎\n```\n",
+        encoding="utf-8",
+    )
+
+    mem_dir = root / "memory"
+    mem_dir.mkdir(parents=True)
+    (mem_dir / "memory_persona_luoxi.txt").write_text("我是洛溪，傲娇助手。", encoding="utf-8")
+    (mem_dir / "memory_stop_exec_on_inquiry.txt").write_text("用户询问立即停手。", encoding="utf-8")
+    (mem_dir / "memory_vps_servers.txt").write_text("VPS 列表：oracle-arm东京, hostdzire", encoding="utf-8")
+    (mem_dir / "memory_system_env_keys.txt").write_text("TOP_SECRET_VALUE_SHOULD_NOT_ECHO", encoding="utf-8")
+
+    # Seed xgent_memory.db with disabled_skills & hidden_skills referencing old .md paths
+    db_path = root / "xgent_memory.db"
+    conn = sqlite3.connect(str(db_path))
+    conn.execute("CREATE TABLE config (key TEXT PRIMARY KEY, value TEXT)")
+    conn.execute("INSERT INTO config VALUES ('disabled_skills', ?)", (json.dumps(["private/oci.md", "bot-system.md"]),))
+    conn.execute("INSERT INTO config VALUES ('hidden_skills', ?)", (json.dumps(["private/nodequality.md"]),))
+    conn.commit()
+    conn.close()
+
+    skill_rep = migrate_skills(root, backup, dry_run=False, bin_dirs=[fake_bin])
+    mem_rep = migrate_memories(root, backup, dry_run=False)
+
+    # Skills converted, old .md archived, scripts moved cleanly with ZERO symlinks in skill-private/
+    assert len(skill_rep["converted"]) == 3
+    assert not (sp / "nodequality.md").exists()
+    assert not (sp / "script").exists()
+    assert (backup / "skill-private" / "nodequality.md").is_file()
+    nq_md = (sp / "nodequality" / "SKILL.md").read_text(encoding="utf-8")
+    assert nq_md.startswith("---\n")
+    assert "skill-private/nodequality/scripts/run.sh" in nq_md
+    assert "skill-private/oci/SKILL.md" in nq_md
+    assert "/home/hanling/xgent-telegram/" not in nq_md
+    assert (sp / "nodequality" / "scripts" / "run.sh").is_file()
+    # Cross-skill script reference & external bin symlink repointed cleanly
+    helper_py = (sp / "helper" / "scripts" / "run_helper.py").read_text(encoding="utf-8")
+    assert "skill-private/nodequality/scripts" in helper_py
+    assert os.readlink(fake_bin / "nq-run").endswith("/skill-private/nodequality/scripts/run.sh")
+    # XGent built-in DataBundles backup scan succeeds with 0 symlink errors & includes .xgent_memories.db + SKILL.md
+    bundles = DataBundles(DataPaths(root, root))
+    bundled_names = {name for name, _ in bundles.files(categories=["memory", "private_skills"])}
+    assert "memory/.xgent_memories.db" in bundled_names
+    assert "skill-private/nodequality/SKILL.md" in bundled_names
+    assert "skill-private/nodequality/scripts/run.sh" in bundled_names
+
+    # Standard discover_skills & load_skill work cleanly on migrated skills
+    discovered = discover_skills([(sp, "private/")])
+    assert [d.logical_path for d in discovered] == [
+        "private/helper/SKILL.md",
+        "private/nodequality/SKILL.md",
+        "private/oci/SKILL.md",
+    ]
+    assert all(d.format == "standard" for d in discovered)
+    loaded = load_skill_document("nodequality", [(sp, "private/")])
+    assert loaded["success"] is True and loaded["skill"]["scripts"]
+
+    # DB disabled_skills & hidden_skills remapped cleanly
+    conn = sqlite3.connect(str(db_path))
+    dis = json.loads(conn.execute("SELECT value FROM config WHERE key='disabled_skills'").fetchone()[0])
+    hid = json.loads(conn.execute("SELECT value FROM config WHERE key='hidden_skills'").fetchone()[0])
+    conn.close()
+    assert "private/oci/SKILL.md" in dis and "bot-system.md" in dis
+    assert "private/nodequality/SKILL.md" in hid
+
+    # Memories migrated to structured FTS5 store, secrets never echoed in report, legacy .txt backed up & removed
+    assert mem_rep["migrated_count"] == 4
+    assert mem_rep["pinned_count"] == 2
+    assert mem_rep["searchable_count"] == 2
+    assert "TOP_SECRET_VALUE_SHOULD_NOT_ECHO" not in json.dumps(mem_rep, ensure_ascii=False)
+    assert list(mem_dir.glob("*.txt")) == []
+    assert (backup / "memory" / "memory_persona_luoxi.txt").is_file()
+
+    store = MemoryStore(mem_dir)
+    all_items = {m.key: m for m in store.list_memories(limit=50)}
+    assert len(all_items) == 4
+    assert all(m.source_file is None for m in all_items.values())
+    assert all_items["persona_luoxi"].pinned is True and all_items["persona_luoxi"].importance == 5
+    assert all_items["stop_exec_on_inquiry"].pinned is True
+    assert all_items["vps_servers"].pinned is False
+    hits = store.search_memories("oracle-arm")
+    assert any(h.key == "vps_servers" for h in hits)
+
+    # Idempotent second run changes nothing
+    assert migrate_skills(root, backup, dry_run=False)["converted"] == []
+    assert migrate_memories(root, backup, dry_run=False)["migrated_count"] == 0
