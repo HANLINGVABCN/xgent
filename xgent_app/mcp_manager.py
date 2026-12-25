@@ -616,7 +616,7 @@ class McpManager:
         token_type = str(oauth_sec.get("token_type") or "Bearer").strip() or "Bearer"
 
         if not access_token and not refresh_token:
-            raise McpUnauthorizedError(f"MCP 服务器「{name}」尚未完成 OAuth 登录授权，请先点击「登录授权」。")
+            raise McpUnauthorizedError(f"MCP 服务器「{name}」尚未登录，请先点击「登录」。")
 
         expiring = isinstance(expires_at, (int, float)) and expires_at <= time.time() + OAUTH_REFRESH_LEEWAY_SECONDS
         if force_refresh or not access_token or expiring:
@@ -639,7 +639,7 @@ class McpManager:
                 )
             resource = str(pub_oauth.get("resource") or oauth_sec.get("resource") or "").strip()
             if not (refresh_token and token_endpoint and client_id):
-                raise McpUnauthorizedError(f"MCP 服务器「{name}」的 OAuth 授权已过期，请点击「重新授权」登录。")
+                raise McpUnauthorizedError(f"MCP 服务器「{name}」登录已过期，请点击「重新登录」。")
             try:
                 refreshed = await refresh_access_token(
                     token_endpoint=token_endpoint,
@@ -675,6 +675,134 @@ class McpManager:
         hydrated["headers"] = headers
         return hydrated
 
+    @staticmethod
+    def _allocate_unique_server_name(base_name: str, existing_names: Mapping[str, Any]) -> str:
+        if base_name not in existing_names:
+            return base_name
+        idx = 2
+        while f"{base_name}-{idx}" in existing_names:
+            idx += 1
+        return f"{base_name}-{idx}"
+
+    @staticmethod
+    def _find_cached_dcr(
+        servers: Mapping[str, Mapping[str, Any]],
+        *,
+        issuer: str,
+        redirect_uri: str,
+    ) -> Optional[Tuple[str, str, str]]:
+        for cfg in servers.values():
+            sec_oauth = cfg.get("oauth_secret") if isinstance(cfg.get("oauth_secret"), Mapping) else {}
+            if (
+                sec_oauth.get("registered_client_id")
+                and sec_oauth.get("registered_issuer") == issuer
+                and sec_oauth.get("registered_redirect_uri") == redirect_uri
+            ):
+                cid = str(sec_oauth["registered_client_id"])
+                csec = str(sec_oauth.get("registered_client_secret") or "")
+                method = str(
+                    sec_oauth.get("registered_token_auth_method")
+                    or ("client_secret_post" if csec else "none")
+                )
+                return cid, csec, method
+        return None
+
+    async def start_catalog_oauth(
+        self,
+        connector_id: str,
+        redirect_uri: str,
+        *,
+        name: Optional[str] = None,
+        db: Any = None,
+    ) -> Dict[str, Any]:
+        """Start OAuth login for a catalog connector WITHOUT saving a half-baked server before login succeeds."""
+        tpl = get_connector_template(connector_id)
+        if tpl is None:
+            raise McpConfigError(f"未找到对应的 MCP 快捷连接器：{connector_id}")
+        if tpl.get("auth_mode") != "oauth":
+            raise McpConfigError(f"连接器「{tpl['title']}」无需登录，直接点击「一键添加」即可。")
+
+        servers = await self.load_servers(db)
+        if len(servers) >= MCP_MAX_SERVERS:
+            raise McpConfigError(f"最多配置 {MCP_MAX_SERVERS} 个 MCP 服务器。")
+        desired = str(name or "").strip() or tpl["name"]
+        target_name = self._allocate_unique_server_name(desired, servers)
+
+        meta = await discover_oauth_metadata(tpl["url"], client=self._oauth_http_client)
+        supported_methods = list(meta.get("token_endpoint_auth_methods_supported") or [])
+        cached = self._find_cached_dcr(servers, issuer=meta["issuer"], redirect_uri=redirect_uri)
+        if cached is not None:
+            client_id, client_secret, auth_method = cached
+        elif meta.get("registration_endpoint"):
+            reg = await register_dynamic_client(
+                meta["registration_endpoint"],
+                redirect_uri,
+                auth_methods_supported=supported_methods,
+                client=self._oauth_http_client,
+            )
+            client_id = reg["client_id"]
+            client_secret = reg["client_secret"]
+            auth_method = reg["token_endpoint_auth_method"]
+        else:
+            raise McpOAuthError(
+                "该服务暂未开放自动注册登录。请点击右上角「添加 MCP 服务器」，"
+                "选择「浏览器登录」并展开「自定义应用凭据」填写 Client ID / Client Secret 后登录。"
+            )
+
+        code_verifier, code_challenge = generate_pkce()
+        state = secrets.token_urlsafe(32)
+        scope_str = " ".join(meta.get("scopes") or [])
+        now = time.time()
+        flow = PendingOAuthFlow(
+            state=state,
+            server_name=target_name,
+            code_verifier=code_verifier,
+            redirect_uri=redirect_uri,
+            client_id=client_id,
+            client_secret=client_secret,
+            token_endpoint=meta["token_endpoint"],
+            token_endpoint_auth_method=auth_method,
+            authorization_endpoint=meta["authorization_endpoint"],
+            issuer=meta["issuer"],
+            resource=str(meta.get("resource") or ""),
+            scope=scope_str,
+            created_at=now,
+            expires_at=now + OAUTH_FLOW_TTL_SECONDS,
+            create_server={
+                "base_name": desired,
+                "transport": tpl["transport"],
+                "url": tpl["url"],
+                "auth_mode": "oauth",
+                "enabled": True,
+                "timeout": MCP_DEFAULT_TIMEOUT,
+            },
+            dcr_secret={
+                "registered_client_id": client_id,
+                "registered_client_secret": client_secret,
+                "registered_token_auth_method": auth_method,
+                "registered_issuer": meta["issuer"],
+                "registered_redirect_uri": redirect_uri,
+            },
+        )
+        get_oauth_flow_store().put(flow)
+        authorize_url = build_authorize_url(
+            meta["authorization_endpoint"],
+            client_id=client_id,
+            redirect_uri=redirect_uri,
+            state=state,
+            code_challenge=code_challenge,
+            scope=scope_str,
+            resource=flow.resource,
+        )
+        return {
+            "ok": True,
+            "server": target_name,
+            "pending_create": True,
+            "authorize_url": authorize_url,
+            "redirect_uri": redirect_uri,
+            "issuer": meta["issuer"],
+        }
+
     async def start_oauth(
         self,
         name: str,
@@ -688,7 +816,7 @@ class McpManager:
             raise McpConfigError(f"MCP 服务器不存在：{target}")
         cfg = servers[target]
         if cfg.get("transport") not in {"streamable_http", "sse"}:
-            raise McpConfigError("仅远程 HTTP / SSE 类型的 MCP 服务器支持 OAuth 浏览器登录。")
+            raise McpConfigError("仅远程 HTTP / SSE 类型的 MCP 服务器支持浏览器登录。")
 
         pub_oauth = cfg.get("oauth") if isinstance(cfg.get("oauth"), Mapping) else {}
         sec_oauth = dict(cfg.get("oauth_secret") or {}) if isinstance(cfg.get("oauth_secret"), Mapping) else {}
@@ -748,9 +876,8 @@ class McpManager:
             )
         else:
             raise McpOAuthError(
-                "该 MCP 服务的授权服务器未开放动态客户端注册（DCR）。"
-                "请先在该服务后台创建 OAuth 应用（回调地址填表单中的 Redirect URI），"
-                "并在编辑表单的「自定义 OAuth 应用凭据」中填入 Client ID / Client Secret 后重试。"
+                "该服务暂未开放自动注册登录。请在编辑表单中展开「自定义应用凭据」，"
+                "把回调地址填入该服务开发者后台，并填入 Client ID / Client Secret 后重试。"
             )
 
         if cfg.get("auth_mode") != "oauth":
@@ -803,7 +930,7 @@ class McpManager:
         state = str(params.get("state") or "").strip()
         flow = get_oauth_flow_store().pop(state)
         if flow is None:
-            raise McpOAuthError("OAuth 授权状态无效或已过期，请返回 XGent 重新点击「登录授权」。")
+            raise McpOAuthError("登录状态无效或已过期，请返回 XGent 重新点击「登录」。")
         err_code = str(params.get("error") or "").strip()
         if err_code:
             err_desc = str(params.get("error_description") or "").strip()
@@ -811,32 +938,63 @@ class McpManager:
             raise McpOAuthError(f"授权未通过（{err_code}）{detail}。")
         code = str(params.get("code") or "").strip()
         if not code:
-            raise McpOAuthError("OAuth 回调缺少授权码 code。")
+            raise McpOAuthError("登录回调缺少授权码 code。")
 
         token_bundle = await exchange_authorization_code(flow, code, client=self._oauth_http_client)
-        await self._persist_oauth_secret_patch(
-            flow.server_name,
-            {
-                "access_token": token_bundle["access_token"],
-                "refresh_token": token_bundle["refresh_token"],
-                "token_type": token_bundle["token_type"],
-                "expires_at": token_bundle["expires_at"],
-                "authorized_at": token_bundle["authorized_at"],
-                "scope": token_bundle.get("scope") or flow.scope,
-                "token_endpoint": flow.token_endpoint,
-                "token_endpoint_auth_method": flow.token_endpoint_auth_method,
-                "issuer": flow.issuer,
-                "resource": flow.resource,
-            },
-            ensure_oauth_mode=True,
-            db=db,
-        )
+        token_patch: Dict[str, Any] = {
+            "access_token": token_bundle["access_token"],
+            "refresh_token": token_bundle["refresh_token"],
+            "token_type": token_bundle["token_type"],
+            "expires_at": token_bundle["expires_at"],
+            "authorized_at": token_bundle["authorized_at"],
+            "scope": token_bundle.get("scope") or flow.scope,
+            "token_endpoint": flow.token_endpoint,
+            "token_endpoint_auth_method": flow.token_endpoint_auth_method,
+            "issuer": flow.issuer,
+            "resource": flow.resource,
+        }
+        if flow.dcr_secret:
+            for k, v in flow.dcr_secret.items():
+                if v is not None and v != "":
+                    token_patch[k] = v
+
+        target_name = flow.server_name
+        if flow.create_server is not None:
+            # Deferred creation from Quick Connector Catalog: only persisted AFTER login succeeds!
+            async with self._config_lock:
+                public_map, secret_map = await self._read_raw_store(db)
+                if len(public_map) >= MCP_MAX_SERVERS:
+                    raise McpOAuthError(f"已达到 MCP 服务器数量上限（{MCP_MAX_SERVERS}）。")
+                base = str(flow.create_server.get("base_name") or target_name)
+                if target_name in public_map:
+                    target_name = self._allocate_unique_server_name(base, public_map)
+                norm_name, pub_entry, sec_entry = normalize_server_entry(
+                    target_name,
+                    flow.create_server,
+                )
+                target_name = norm_name
+                oauth_sec = dict(sec_entry.get("oauth") or {})
+                for k, v in token_patch.items():
+                    if v is not None and v != "":
+                        oauth_sec[k] = v
+                sec_entry["oauth"] = oauth_sec
+                public_map[target_name] = pub_entry
+                secret_map[target_name] = sec_entry
+                await self._write_raw_store(public_map, secret_map, db)
+        else:
+            await self._persist_oauth_secret_patch(
+                target_name,
+                token_patch,
+                ensure_oauth_mode=True,
+                db=db,
+            )
+
         await self.load_servers(db)
-        refresh_res = await self.refresh_server(flow.server_name, db=db)
+        refresh_res = await self.refresh_server(target_name, db=db)
         srv_view = refresh_res.get("server") or {}
         return {
             "ok": True,
-            "server": flow.server_name,
+            "server": target_name,
             "connected": bool(refresh_res.get("ok")),
             "tool_count": srv_view.get("tool_count") if refresh_res.get("ok") else None,
             "connect_error": refresh_res.get("error"),

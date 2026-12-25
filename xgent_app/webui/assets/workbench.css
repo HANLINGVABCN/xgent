@@ -890,7 +890,7 @@ body.wb-detail-open { grid-template-columns:var(--sidebar) minmax(0,1fr) var(--d
 .wb-mcp-card-feedback, .wb-mcp-catalog-feedback { margin:6px 0; }
 .wb-mcp-auth-mode-block { display:flex; flex-direction:column; gap:3px; margin:2px 0; }
 .wb-mcp-oauth-box { display:flex; flex-direction:column; gap:8px; padding:10px 11px; border:1px solid var(--line); border-radius:9px; background:color-mix(in srgb,var(--surface-2) 65%,var(--surface)); }
-.wb-mcp-oauth-box[hidden] { display:none!important; }
+.wb-mcp-oauth-box[hidden], .wb-mcp-headers-wrap[hidden] { display:none!important; }
 .wb-mcp-oauth-box>.wb-note { margin:0!important; }
 .wb-mcp-redirect-row { display:flex; align-items:center; flex-wrap:wrap; gap:6px; }
 .wb-mcp-redirect-code { flex:1 1 180px; min-width:0; padding:4px 8px; border-radius:6px; border:1px solid var(--line); background:var(--surface); font:11px/1.4 var(--mono); color:var(--text); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }

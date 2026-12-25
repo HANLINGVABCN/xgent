@@ -36,7 +36,7 @@ MCP_CONNECTOR_CATALOG: Tuple[Dict[str, Any], ...] = (
         "transport": "streamable_http",
         "url": "https://mcp.cloudflare.com/mcp",
         "auth_mode": "oauth",
-        "auth_badge": "一键 OAuth 登录",
+        "auth_badge": "浏览器登录",
         "supports_dcr": True,
         "icon": "CF",
         "accent": "#f38020",
@@ -60,11 +60,11 @@ MCP_CONNECTOR_CATALOG: Tuple[Dict[str, Any], ...] = (
         "name": "github",
         "title": "GitHub",
         "category": "开发协作",
-        "description": "官方 GitHub Remote MCP：仓库、Issue、PR、Actions、代码检索；支持 OAuth 登录或 PAT 请求头。",
+        "description": "官方 GitHub Remote MCP：仓库、Issue、PR、Actions 与代码检索。",
         "transport": "streamable_http",
         "url": "https://api.githubcopilot.com/mcp/",
         "auth_mode": "oauth",
-        "auth_badge": "OAuth / Token",
+        "auth_badge": "浏览器登录",
         "supports_dcr": True,
         "icon": "GH",
         "accent": "#24292f",
@@ -78,7 +78,7 @@ MCP_CONNECTOR_CATALOG: Tuple[Dict[str, Any], ...] = (
         "transport": "streamable_http",
         "url": "https://mcp.vercel.com",
         "auth_mode": "oauth",
-        "auth_badge": "一键 OAuth 登录",
+        "auth_badge": "浏览器登录",
         "supports_dcr": True,
         "icon": "VC",
         "accent": "#111111",
@@ -92,7 +92,7 @@ MCP_CONNECTOR_CATALOG: Tuple[Dict[str, Any], ...] = (
         "transport": "streamable_http",
         "url": "https://mcp.supabase.com/mcp",
         "auth_mode": "oauth",
-        "auth_badge": "一键 OAuth 登录",
+        "auth_badge": "浏览器登录",
         "supports_dcr": True,
         "icon": "SB",
         "accent": "#3ecf8e",
@@ -106,7 +106,7 @@ MCP_CONNECTOR_CATALOG: Tuple[Dict[str, Any], ...] = (
         "transport": "streamable_http",
         "url": "https://mcp.notion.com/mcp",
         "auth_mode": "oauth",
-        "auth_badge": "一键 OAuth 登录",
+        "auth_badge": "浏览器登录",
         "supports_dcr": True,
         "icon": "NT",
         "accent": "#1f2937",
@@ -120,7 +120,7 @@ MCP_CONNECTOR_CATALOG: Tuple[Dict[str, Any], ...] = (
         "transport": "streamable_http",
         "url": "https://mcp.linear.app/mcp",
         "auth_mode": "oauth",
-        "auth_badge": "一键 OAuth 登录",
+        "auth_badge": "浏览器登录",
         "supports_dcr": True,
         "icon": "LN",
         "accent": "#5e6ad2",
@@ -134,7 +134,7 @@ MCP_CONNECTOR_CATALOG: Tuple[Dict[str, Any], ...] = (
         "transport": "streamable_http",
         "url": "https://mcp.sentry.dev/mcp",
         "auth_mode": "oauth",
-        "auth_badge": "一键 OAuth 登录",
+        "auth_badge": "浏览器登录",
         "supports_dcr": True,
         "icon": "ST",
         "accent": "#362d59",
@@ -148,7 +148,7 @@ MCP_CONNECTOR_CATALOG: Tuple[Dict[str, Any], ...] = (
         "transport": "streamable_http",
         "url": "https://mcp.figma.com/mcp",
         "auth_mode": "oauth",
-        "auth_badge": "一键 OAuth 登录",
+        "auth_badge": "浏览器登录",
         "supports_dcr": True,
         "icon": "FG",
         "accent": "#a259ff",
@@ -200,6 +200,8 @@ class PendingOAuthFlow:
     scope: str
     created_at: float
     expires_at: float
+    create_server: Optional[Dict[str, Any]] = None
+    dcr_secret: Optional[Dict[str, Any]] = None
 
 
 class McpOAuthFlowStore:
@@ -242,19 +244,27 @@ def get_connector_template(connector_id: str) -> Optional[Dict[str, Any]]:
 
 
 def list_connector_catalog(configured_servers: Mapping[str, Mapping[str, Any]]) -> List[Dict[str, Any]]:
-    by_url: Dict[str, str] = {}
-    for sname, cfg in configured_servers.items():
+    by_url: Dict[str, List[str]] = {}
+    for sname in sorted(configured_servers):
+        cfg = configured_servers[sname]
         url = str(cfg.get("url") or "").strip().rstrip("/").lower()
-        if url and url not in by_url:
-            by_url[url] = sname
+        if url:
+            by_url.setdefault(url, []).append(sname)
     result: List[Dict[str, Any]] = []
     for item in MCP_CONNECTOR_CATALOG:
         norm_url = item["url"].rstrip("/").lower()
-        matched_name = item["name"] if item["name"] in configured_servers else by_url.get(norm_url)
+        matched: List[str] = []
+        if item["name"] in configured_servers:
+            matched.append(item["name"])
+        for sname in by_url.get(norm_url, ()):
+            if sname not in matched:
+                matched.append(sname)
         result.append({
             **item,
-            "installed": matched_name is not None,
-            "installed_name": matched_name,
+            "installed": bool(matched),
+            "installed_name": matched[0] if matched else None,
+            "installed_names": matched,
+            "installed_count": len(matched),
         })
     return result
 

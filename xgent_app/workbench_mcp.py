@@ -199,8 +199,9 @@ class WorkbenchMcpMixin:
         from .mcp_config import McpConfigError
         from .mcp_oauth import McpOAuthError, compute_oauth_redirect_uri
         name = str(data.get('name') or '').strip()
-        if not name:
-            raise WorkbenchError('缺少 MCP 服务器名称。', 400)
+        connector_id = str(data.get('connector_id') or '').strip()
+        if not name and not connector_id:
+            raise WorkbenchError('缺少 MCP 服务器名称或快捷连接器 ID。', 400)
         origin = str(data.get('origin') or '').strip()
         request_origin = str(data.get('_request_origin') or '').strip()
         if origin and request_origin:
@@ -210,10 +211,21 @@ class WorkbenchMcpMixin:
         try:
             redirect_uri = compute_oauth_redirect_uri(origin, request_origin)
             mgr = self._mcp_manager()
-            res = await mgr.start_oauth(name, redirect_uri, db=await self.db())
+            if connector_id:
+                res = await mgr.start_catalog_oauth(
+                    connector_id,
+                    redirect_uri,
+                    name=name or None,
+                    db=await self.db(),
+                )
+            else:
+                res = await mgr.start_oauth(name, redirect_uri, db=await self.db())
         except (McpConfigError, McpOAuthError) as exc:
             raise WorkbenchError(self.ns['redact_sensitive_text'](str(exc)), 400) from None
-        await self.ns['GlobalRecorder'].record_system_op('发起 MCP OAuth 登录授权', {'name': name})
+        await self.ns['GlobalRecorder'].record_system_op(
+            '发起 MCP 浏览器登录',
+            {'name': res.get('server') or name, 'connector': connector_id or None},
+        )
         return res
 
     async def oauth_mcp_callback(self, data):

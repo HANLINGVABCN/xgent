@@ -594,3 +594,123 @@ def test_workbench_oauth_and_catalog_endpoints():
             mm._GLOBAL_MANAGER = old_global
 
     asyncio.run(scenario())
+
+
+def test_catalog_oauth_deferred_creation_cancel_and_multi_account():
+    """Starting OAuth from catalog must NOT write any server to DB until callback succeeds, and supports multi-account."""
+    async def scenario():
+        db = _MemoryConfigDB()
+        dcr_calls = 0
+        code_to_token = {
+            "code_acct_1": "tok_acct_one_111111",
+            "code_acct_2": "tok_acct_two_222222",
+        }
+        valid_tokens = set(code_to_token.values())
+
+        def handler(req: httpx.Request) -> httpx.Response:
+            nonlocal dcr_calls
+            path = req.url.path
+            if path == "/.well-known/oauth-protected-resource/mcp":
+                return httpx.Response(200, json={
+                    "resource": "https://mcp.cloudflare.com/mcp",
+                    "authorization_servers": ["https://mcp.cloudflare.com"],
+                })
+            if path == "/.well-known/oauth-authorization-server":
+                return httpx.Response(200, json={
+                    "issuer": "https://mcp.cloudflare.com",
+                    "authorization_endpoint": "https://mcp.cloudflare.com/oauth/authorize",
+                    "token_endpoint": "https://mcp.cloudflare.com/oauth/token",
+                    "registration_endpoint": "https://mcp.cloudflare.com/register",
+                    "token_endpoint_auth_methods_supported": ["none"],
+                    "code_challenge_methods_supported": ["S256"],
+                })
+            if path == "/register":
+                dcr_calls += 1
+                return httpx.Response(201, json={"client_id": "cf_multi_client", "token_endpoint_auth_method": "none"})
+            if path == "/oauth/token":
+                form = parse_qs(req.content.decode("utf-8"))
+                code = form.get("code", [""])[0]
+                tok = code_to_token[code]
+                return httpx.Response(200, json={"access_token": tok, "token_type": "Bearer", "expires_in": 3600})
+            if path == "/mcp":
+                auth = req.headers.get("authorization", "")
+                tok = auth[7:] if auth.startswith("Bearer ") else ""
+                if tok not in valid_tokens:
+                    return httpx.Response(401)
+                rpc = json.loads(req.content.decode("utf-8"))
+                m, rid = rpc.get("method"), rpc.get("id")
+                if m == "initialize":
+                    return httpx.Response(200, json={"jsonrpc": "2.0", "id": rid, "result": {
+                        "protocolVersion": "2025-03-26", "capabilities": {}, "serverInfo": {"name": "cf", "version": "1"}
+                    }})
+                if m == "notifications/initialized":
+                    return httpx.Response(202)
+                if m == "tools/list":
+                    return httpx.Response(200, json={"jsonrpc": "2.0", "id": rid, "result": {
+                        "tools": [{"name": "whoami", "description": "Account check", "inputSchema": {"type": "object", "properties": {}}}]
+                    }})
+                if m == "tools/call":
+                    return httpx.Response(200, json={"jsonrpc": "2.0", "id": rid, "result": {
+                        "content": [{"type": "text", "text": f"account={tok}"}], "isError": False
+                    }})
+            return httpx.Response(404)
+
+        mock_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+
+        def transport_factory(server_cfg, *, on_tools_changed=None):
+            return StreamableHttpMcpTransport(
+                url=server_cfg["url"],
+                headers=server_cfg.get("headers") or {},
+                on_tools_changed=on_tools_changed,
+                http_client=mock_client,
+            )
+
+        mgr = McpManager(
+            db_provider=lambda: asyncio.sleep(0, result=db),
+            transport_factory=transport_factory,
+            oauth_http_client=mock_client,
+        )
+        redirect_uri = f"https://botchat.hanling.me{OAUTH_CALLBACK_PATH}"
+        try:
+            # 1. Start catalog OAuth and abandon (cancel) -> ZERO servers in DB!
+            cancelled = await mgr.start_catalog_oauth("cloudflare", redirect_uri, db=db)
+            assert cancelled["pending_create"] is True
+            assert cancelled["server"] == "cloudflare"
+            assert (await mgr.list_status(db=db))["items"] == []
+
+            # 2. Start & complete 1st account -> atomically creates 'cloudflare' connected!
+            s1 = await mgr.start_catalog_oauth("cloudflare", redirect_uri, db=db)
+            st1 = parse_qs(urlsplit(s1["authorize_url"]).query)["state"][0]
+            assert (await mgr.list_status(db=db))["items"] == []
+            done1 = await mgr.complete_oauth_callback({"code": "code_acct_1", "state": st1}, db=db)
+            assert done1["server"] == "cloudflare"
+            assert done1["connected"] is True
+            assert done1["tool_count"] == 1
+
+            # 3. Start 2nd account -> reuses cached DCR, allocates 'cloudflare-2', still 1 server until callback!
+            dcr_before_second = dcr_calls
+            s2 = await mgr.start_catalog_oauth("cloudflare", redirect_uri, db=db)
+            assert dcr_calls == dcr_before_second
+            assert s2["server"] == "cloudflare-2"
+            assert len((await mgr.list_status(db=db))["items"]) == 1
+
+            st2 = parse_qs(urlsplit(s2["authorize_url"]).query)["state"][0]
+            done2 = await mgr.complete_oauth_callback({"code": "code_acct_2", "state": st2}, db=db)
+            assert done2["server"] == "cloudflare-2"
+            assert done2["connected"] is True
+
+            # 4. Catalog reflects 2 installed accounts, and each account sends its own isolated token!
+            catalog = list_connector_catalog(mgr._last_servers)
+            cf_cat = next(c for c in catalog if c["id"] == "cloudflare")
+            assert cf_cat["installed_count"] == 2
+            assert cf_cat["installed_names"] == ["cloudflare", "cloudflare-2"]
+
+            r1 = await mgr.call_tool("cloudflare", "whoami", {}, db=db)
+            r2 = await mgr.call_tool("cloudflare-2", "whoami", {}, db=db)
+            assert r1["result"]["content"][0]["text"] == "account=tok_acct_one_111111"
+            assert r2["result"]["content"][0]["text"] == "account=tok_acct_two_222222"
+        finally:
+            await mgr.close_all()
+            await mock_client.aclose()
+
+    asyncio.run(scenario())

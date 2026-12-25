@@ -357,21 +357,22 @@ def test_mcp_catalog_and_oauth_browser_flow(browser_context, workspace_url):
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth + 1")
         page.set_viewport_size({"width": 1440, "height": 900})
 
-        # 2. Quick-add Cloudflare ("仅添加") -> card appears with OAuth 待登录
+        # 2. Catalog OAuth card shows single clean "登录连接" button (no "仅添加" or raw URL clutter)
         cf_cat = catalog.locator('.wb-mcp-catalog-card[data-connector-id="cloudflare"]')
-        cf_cat.get_by_role("button", name="仅添加", exact=True).click()
-        cf_card = page.locator(".wb-mcp-list .wb-card").filter(has=page.get_by_role("heading", name="cloudflare", exact=True))
-        expect(cf_card).to_be_visible(timeout=10000)
-        expect(cf_card).to_contain_text("OAuth 待登录")
-        expect(cf_cat.get_by_role("button", name="登录授权", exact=True)).to_be_visible()
+        expect(cf_cat.get_by_role("button", name="登录连接", exact=True)).to_be_visible()
+        expect(cf_cat.get_by_role("button", name="仅添加", exact=True)).to_have_count(0)
 
-        # 3. Create custom OAuth remote MCP server via Form -> test Redirect URI + full real popup OAuth login!
+        # 3. Create custom OAuth remote MCP server via Form -> verify slim UI (headers hidden, Redirect URI tucked in collapsible details)
         page.get_by_role("button", name="添加 MCP 服务器", exact=True).click()
         dlg = page.locator("#wb-dialog")
         expect(dlg).to_be_visible()
         dlg.locator('input[name="name"]').fill("mock-oauth-cloud")
         dlg.locator('input[name="url"]').fill(f"{mock_base}/mcp")
         dlg.locator('[data-auth-mode="oauth"]').click()
+        expect(dlg.locator(".wb-mcp-headers-wrap")).to_be_hidden()
+        expect(dlg.locator(".wb-mcp-redirect-code")).to_be_hidden()
+        dlg.locator(".wb-mcp-oauth-box summary").click()
+        expect(dlg.locator(".wb-mcp-redirect-code")).to_be_visible()
         expect(dlg.locator(".wb-mcp-redirect-code")).to_contain_text("/api/workbench/mcp/oauth/callback")
         dlg.get_by_role("button", name="保存配置", exact=True).click()
         expect(dlg).to_be_hidden()
@@ -380,13 +381,13 @@ def test_mcp_catalog_and_oauth_browser_flow(browser_context, workspace_url):
             has=page.get_by_role("heading", name="mock-oauth-cloud", exact=True)
         )
         expect(oauth_card).to_be_visible()
-        expect(oauth_card).to_contain_text("OAuth 待登录")
+        expect(oauth_card).to_contain_text("未登录")
 
-        # Click 登录授权 -> popup opens -> redirects through mock OAuth provider -> hits real callback -> postMessage -> auto-connects!
+        # Click 登录 -> popup opens -> redirects through mock OAuth provider -> hits real callback -> postMessage -> auto-connects!
         with page.expect_popup() as popup_info:
-            oauth_card.get_by_role("button", name="登录授权", exact=True).click()
+            oauth_card.get_by_role("button", name="登录", exact=True).click()
         popup = popup_info.value
-        expect(oauth_card).to_contain_text("OAuth 已登录", timeout=15000)
+        expect(oauth_card).to_contain_text("已登录", timeout=15000)
         expect(oauth_card).to_contain_text("已连接", timeout=15000)
         expect(oauth_card).to_contain_text("启用 1 / 1 个工具", timeout=15000)
         assert state_bag["dcr_count"] == 1
@@ -394,18 +395,17 @@ def test_mcp_catalog_and_oauth_browser_flow(browser_context, workspace_url):
         if not popup.is_closed():
             popup.close()
 
-        # 4. Logout clears OAuth token cleanly
+        # 4. Logout clears login cleanly
         oauth_card.get_by_role("button", name="退出登录", exact=True).click()
         expect(dlg).to_be_visible()
         dlg.get_by_role("button", name="确认操作", exact=True).click()
-        expect(oauth_card).to_contain_text("OAuth 待登录", timeout=10000)
+        expect(oauth_card).to_contain_text("未登录", timeout=10000)
 
         # Clean up servers created in this test so module-scoped workspace stays clean
-        for sname in ("mock-oauth-cloud", "cloudflare"):
-            browser_context.request.post(
-                workspace_url["url"] + "/api/workbench/mcp/delete",
-                data={"name": sname, "confirm": True},
-            )
+        browser_context.request.post(
+            workspace_url["url"] + "/api/workbench/mcp/delete",
+            data={"name": "mock-oauth-cloud", "confirm": True},
+        )
 
         assert not errors, f"Unexpected JS errors: {errors}"
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth + 1")
