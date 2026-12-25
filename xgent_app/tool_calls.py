@@ -47,12 +47,13 @@ TOOL_NAMES = {
     'recall_history': 'recall_history', 'load_skill': 'load_skill', 'browse_web': 'browse_web',
     'mcp_search': 'mcp_search_tools', 'mcp_call': 'mcp_call_tool',
     'spawn_subagent': 'spawn_subagent', 'subagent_status': 'check_subagent',
-    'subagent_cancel': 'cancel_subagent',
+    'subagent_cancel': 'cancel_subagent', 'subagent_delete': 'delete_subagent',
 }
 SCALAR_FIELDS = {'run': 'command', 'shell': 'command', 'read': 'path', 'grep': 'query', 'intel': 'request',
                  'search': 'query', 'sendfile': 'path', 'over': 'message', 'stdin': 'input',
                  'load_skill': 'name', 'memory_delete': 'identifier',
-                 'subagent_status': 'request_id', 'subagent_cancel': 'request_id'}
+                 'subagent_status': 'request_id', 'subagent_cancel': 'request_id',
+                 'subagent_delete': 'conversation_id'}
 TOOLS = {}
 
 
@@ -175,6 +176,10 @@ _tool('subagent_cancel', '中止正在运行或排队中的子智能体任务，
       {'request_id': _text('要中止的 spawn_subagent 任务 request_id'),
        'reason': _text('可选中止原因说明')},
       ['request_id'])
+_tool('subagent_delete', '删除当前父对话名下的子智能体对话（仅限本父对话所属子对话，绝不删除父对话或其他无关会话；支持按 conversation_id 单删，或传 completed_only=true 批量清理已结束子对话）。',
+      {'conversation_id': _text('要删除的子对话 ID（需属于当前父对话；会同时停掉其未完成任务与回调）'),
+       'completed_only': {'type': 'boolean', 'description': '设为 true 时批量删除当前父对话下所有已结束/空闲的子对话，自动跳过运行中或排队中的子智能体'}},
+      [])
 
 
 def _active_mcp_tools(session=None):
@@ -338,7 +343,7 @@ def operation(call, session=None):
             block['body'] = str(args['query'])
     elif kind in {'memory_search', 'memory_upsert', 'memory_delete', 'recall_history',
                   'load_skill', 'browse_web', 'mcp_search', 'mcp_call',
-                  'spawn_subagent', 'subagent_status', 'subagent_cancel'}:
+                  'spawn_subagent', 'subagent_status', 'subagent_cancel', 'subagent_delete'}:
         block['structured_args'] = copy.deepcopy(args)
         if not block['body']:
             block['body'] = json.dumps(args, ensure_ascii=False)

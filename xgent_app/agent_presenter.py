@@ -150,6 +150,7 @@ def build_standard_operation_presentation(
         "spawn_subagent": build_subagent_presentation,
         "subagent_status": build_subagent_presentation,
         "subagent_cancel": build_subagent_presentation,
+        "subagent_delete": build_subagent_presentation,
     }
     builder = builders.get(str(result.get("kind") or ""))
     detailed = builder(result) if builder is not None else None

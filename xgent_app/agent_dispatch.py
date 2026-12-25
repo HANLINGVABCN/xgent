@@ -44,7 +44,7 @@ STANDARD_PROTOCOL_TYPES = frozenset({
     "read", "edit", "grep", "run", "search", "fetch", "intel", "mcp",
     "memory_search", "memory_upsert", "memory_delete", "recall_history",
     "load_skill", "browse_web", "mcp_search", "mcp_call",
-    "spawn_subagent", "subagent_status", "subagent_cancel",
+    "spawn_subagent", "subagent_status", "subagent_cancel", "subagent_delete",
 })
 
 # intel 结果回灌上限：分析输出通常很短，但 map/find-ref 在大仓库可能偏大。
@@ -316,8 +316,8 @@ async def _dispatch_inner(
             )
         return normalize_mcp_result(raw_result)
 
-    if block_type in {"spawn_subagent", "subagent_status", "subagent_cancel"}:
-        from xgent_app.child_conversations import build_subagent_callback_task
+    if block_type in {"spawn_subagent", "subagent_status", "subagent_cancel", "subagent_delete"}:
+        from xgent_app.child_conversations import build_subagent_callback_task, descendant_ids
         from xgent_app.conversations import current_scope, get_conversations
         scope = current_scope(required=False)
         if scope is None:
@@ -408,6 +408,97 @@ async def _dispatch_inner(
                     f"原因: {reason}"
                 )
                 return normalize_subagent_result({"success": True, "job": dict(cancelled), "output": out}, kind="subagent_cancel")
+
+            if block_type == "subagent_delete":
+                target_cid = str((args.get("conversation_id") if has_structured else block.get("body")) or "").strip()
+                completed_only = bool(args.get("completed_only"))
+                if not target_cid and not completed_only:
+                    return failed_result(
+                        block_type,
+                        "[delete_subagent结果] 请指定 conversation_id（删除单个子对话）或传 completed_only=true（批量清理已结束子对话）。",
+                    )
+                delete_fn = rt.get("delete_conversation")
+                cancel_trigger = rt.get("cancel_trigger")
+
+                async def _delete_one_child(cid: str) -> dict:
+                    if callable(delete_fn):
+                        return await delete_fn(cid)
+                    info = await db.conversation_delete_info(cid)
+                    await db.begin_conversation_delete(cid)
+                    conn = await db._get_conn()
+                    desc = await descendant_ids(conn, cid)
+                    for sub_id in reversed(desc):
+                        await db.finish_conversation_delete(sub_id)
+                    if callable(cancel_trigger):
+                        for t in await db.list_trigger_tasks(active_only=False):
+                            if t.get("conversation_id") == cid:
+                                with contextlib.suppress(Exception):
+                                    await cancel_trigger(t["id"])
+                    await db.finish_conversation_delete(cid)
+                    with contextlib.suppress(Exception):
+                        await manager.poll_once()
+                    return {"ok": True, "deleting": False, "deleted_conversation_ids": info["conversation_ids"]}
+
+                if target_cid:
+                    child = await db.get_session(target_cid)
+                    if not child or child.get("deleting") or child.get("owner_conversation_id") != scope.conversation_id:
+                        return failed_result(
+                            block_type,
+                            f"[delete_subagent结果] 拒绝删除：目标 {target_cid} 不是当前父对话名下的可用子对话。",
+                        )
+                    child_name = child.get("name") or target_cid
+                    del_res = await _delete_one_child(target_cid)
+                    deleted_ids = list(del_res.get("deleted_conversation_ids") or [target_cid])
+                    out = (
+                        f"[delete_subagent结果] 已删除子智能体对话\n"
+                        f"名称: {child_name}\n"
+                        f"子对话 ID: {target_cid}\n"
+                        f"清理会话数: {len(deleted_ids)}"
+                        + ("（后台正在收尾停止任务）" if del_res.get("deleting") else "")
+                    )
+                    return normalize_subagent_result(
+                        {"success": True, "deleted_conversation_ids": deleted_ids, "output": out},
+                        kind="subagent_delete",
+                    )
+
+                children = await db.list_child_conversations(scope.conversation_id, limit=100)
+                active_statuses = {"running", "pending", "queued", "waiting_form"}
+                deleted_items = []
+                skipped_active = []
+                for item in children:
+                    cid = item["conversation_id"]
+                    is_active = bool(item.get("running")) or item.get("latest_status") in active_statuses
+                    if is_active:
+                        skipped_active.append(item)
+                        continue
+                    del_res = await _delete_one_child(cid)
+                    deleted_items.append({
+                        "conversation_id": cid,
+                        "name": item["name"],
+                        "deleted_conversation_ids": list(del_res.get("deleted_conversation_ids") or [cid]),
+                    })
+                if not deleted_items:
+                    out = (
+                        f"[delete_subagent结果] 没有可清理的已结束子对话"
+                        f"（跳过运行中/排队中 {len(skipped_active)} 个）。"
+                    )
+                else:
+                    lines = [
+                        f"[delete_subagent结果] 已批量清理 {len(deleted_items)} 个已结束子智能体"
+                        f"（跳过运行中/排队中 {len(skipped_active)} 个）："
+                    ]
+                    for entry in deleted_items:
+                        lines.append(f"- {entry['name']} ({entry['conversation_id']})")
+                    out = "\n".join(lines)
+                return normalize_subagent_result(
+                    {
+                        "success": True,
+                        "deleted": deleted_items,
+                        "skipped_active": len(skipped_active),
+                        "output": out,
+                    },
+                    kind="subagent_delete",
+                )
 
             req_id = str((args.get("request_id") if has_structured else block.get("body")) or "").strip()
             conv_id = str(args.get("conversation_id") or "").strip()

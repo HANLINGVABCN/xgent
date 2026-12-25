@@ -151,7 +151,7 @@ def test_all_existing_tools_have_provider_definitions():
         'edit_file', 'ask_user',
         'memory_search', 'memory_upsert', 'memory_delete', 'recall_history',
         'load_skill', 'browse_web', 'mcp_search_tools', 'mcp_call_tool',
-        'spawn_subagent', 'check_subagent', 'cancel_subagent',
+        'spawn_subagent', 'check_subagent', 'cancel_subagent', 'delete_subagent',
     }
     assert {item['function']['name'] for item in definitions('openai')} == expected
     assert {item['name'] for item in definitions('claude')} == expected

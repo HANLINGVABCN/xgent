@@ -285,13 +285,25 @@ class ChildConversationStore:
                 (parent_id, cid),
             )
             running = runs.get(cid)
+            if running:
+                effective_status = 'running'
+            elif latest_job and latest_job['status'] == 'queued':
+                try:
+                    live = await self.conversation_job_result(latest_job['id'], parent_id, include_content=False)
+                    effective_status = live.get('status') or latest_job['status']
+                except Exception:
+                    effective_status = latest_job['status']
+            elif latest_job:
+                effective_status = latest_job['status']
+            else:
+                effective_status = 'idle'
             items.append({
                 'conversation_id': cid,
                 'name': child.get('name') or cid,
                 'running': bool(running),
                 'active_run_id': running.get('run_id') if isinstance(running, dict) else None,
                 'latest_request_id': latest_job['id'] if latest_job else None,
-                'latest_status': 'running' if running else (latest_job['status'] if latest_job else 'idle'),
+                'latest_status': effective_status,
                 'role': (latest_job.get('role') if latest_job else None) or 'subagent',
                 'trigger_task_id': latest_job['trigger_task_id'] if latest_job else None,
                 'updated_at': child.get('last_active'),

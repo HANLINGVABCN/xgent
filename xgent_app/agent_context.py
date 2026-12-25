@@ -282,8 +282,8 @@ def build_browse_context_message(notice: str) -> AgentMessage:
 def build_subagent_context_message(notice: str) -> AgentMessage:
     return build_context_message(
         notice,
-        "说明: 这是子代理任务的真实派发/状态/中止回执。开启自动回传的任务会在完成或失败后自动推送回主对话，无需高频空轮询；"
-        "如需追问可调用 spawn_subagent 并传入 conversation_id，如需查询最新消息或列表用 check_subagent，如需中止用 cancel_subagent。",
+        "说明: 这是子代理任务的真实派发/状态/中止/删除回执。开启自动回传的任务会在完成或失败后自动推送回主对话，无需高频空轮询；"
+        "如需追问可调用 spawn_subagent 并传入 conversation_id，查状态/最新消息/列表用 check_subagent，中止用 cancel_subagent，清理已结束子对话用 delete_subagent。",
     )
 
 

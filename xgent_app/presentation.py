@@ -34,7 +34,7 @@ LABELS = {
     'sendfile': ('📎', '发送文件'), 'media': ('🖼️', '生成媒体'),
     'ask': ('📝', '需要你的输入'), 'mcp': ('🔌', 'MCP 工具'),
     'spawn_subagent': ('🤖', '派发子智能体'), 'subagent_status': ('📡', '查看子智能体'),
-    'subagent_cancel': ('🛑', '中止子智能体'),
+    'subagent_cancel': ('🛑', '中止子智能体'), 'subagent_delete': ('🗑️', '删除子智能体'),
 }
 _STATUS_RE = re.compile(r'Agent\s*第\s*\d+\s*轮')
 

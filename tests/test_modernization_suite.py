@@ -886,7 +886,7 @@ asyncio.run(main())
     assert res["status_ok"] is True
     assert res["mcp_tool_count"] == 1
     assert res["mcp_param_props"] == ["host"]
-    assert res["builtin_count"] == 27
+    assert res["builtin_count"] == 28
 
     # 3. Verify memories route, page-cache invalidation, tools categories, and chat.js syntax + ordering in Chromium
     from playwright.sync_api import sync_playwright
@@ -1428,11 +1428,55 @@ async def main():
             t_after = await db.get_trigger_task(s5["job"]["trigger_task_id"])
             assert t_after and t_after["status"] == "cancelled"
 
+            # 6. delete_subagent: strict ownership enforcement + single delete + completed_only bulk cleanup
+            rt["delete_conversation"] = bot.delete_conversation
+            # 6a. Refuses deleting parent itself or unrelated root conversation
+            del_parent = await dispatch_standard_protocol(
+                {"type": "subagent_delete", "body": "", "structured_args": {"conversation_id": parent_scope.conversation_id}},
+                executor=bot.AgentExecutor, provider_api_format="openai",
+                stop_event_factory=lambda: None, logger=logging.getLogger("t"),
+                subagent_runtime=rt,
+            )
+            assert del_parent["success"] is False
+            del_global = await dispatch_standard_protocol(
+                {"type": "subagent_delete", "body": "", "structured_args": {"conversation_id": "global_memory"}},
+                executor=bot.AgentExecutor, provider_api_format="openai",
+                stop_event_factory=lambda: None, logger=logging.getLogger("t"),
+                subagent_runtime=rt,
+            )
+            assert del_global["success"] is False
+
+            # 6b. Single delete removes worker_blocked (s4) cleanly while keeping siblings
+            del_one = await dispatch_standard_protocol(
+                {"type": "subagent_delete", "body": "", "structured_args": {"conversation_id": s4["job"]["conversation_id"]}},
+                executor=bot.AgentExecutor, provider_api_format="openai",
+                stop_event_factory=lambda: None, logger=logging.getLogger("t"),
+                subagent_runtime=rt,
+            )
+            assert del_one["success"] is True, del_one
+            assert await db.get_session(s4["job"]["conversation_id"]) is None
+            assert await db.get_session(beta_cid) is not None
+
+            # 6c. completed_only=True deletes completed/cancelled (beta + s5) while sparing pending (worker_alpha has pending s2)
+            del_bulk = await dispatch_standard_protocol(
+                {"type": "subagent_delete", "body": "", "structured_args": {"completed_only": True}},
+                executor=bot.AgentExecutor, provider_api_format="openai",
+                stop_event_factory=lambda: None, logger=logging.getLogger("t"),
+                subagent_runtime=rt,
+            )
+            assert del_bulk["success"] is True, del_bulk
+            deleted_cids = {d["conversation_id"] for d in del_bulk["deleted"]}
+            assert beta_cid in deleted_cids and s5["job"]["conversation_id"] in deleted_cids, del_bulk
+            assert child_cid not in deleted_cids and del_bulk["skipped_active"] == 1, del_bulk
+            assert await db.get_session(child_cid) is not None
+
         print(json.dumps({
             "ok": True,
             "activated_count": len(activated),
             "cancelled_count": len(cancelled_triggers),
             "delivery_failed_alert": "[子智能体失败/未汇报回执]" in captured_deliveries[0],
+            "bulk_deleted_count": len(deleted_cids),
+            "bulk_skipped_active": del_bulk["skipped_active"],
         }))
     finally:
         await db.close()
@@ -1443,3 +1487,5 @@ asyncio.run(main())
     assert res["activated_count"] == 3
     assert res["cancelled_count"] == 1
     assert res["delivery_failed_alert"] is True
+    assert res["bulk_deleted_count"] == 2
+    assert res["bulk_skipped_active"] == 1

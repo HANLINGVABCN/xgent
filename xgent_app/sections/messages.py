@@ -1041,6 +1041,7 @@ async def _process_conversation_inner(update: Update, context: ContextTypes.DEFA
                                 if SelfTriggerManager._scheduler is not None else None
                             ),
                             'cancel_trigger': SelfTriggerManager.cancel,
+                            'delete_conversation': delete_conversation,
                         }
                         if wave_items:
                             prefetched_operations.update(
@@ -1212,6 +1213,7 @@ async def _process_conversation_inner(update: Update, context: ContextTypes.DEFA
                                     if SelfTriggerManager._scheduler is not None else None
                                 ),
                                 'cancel_trigger': SelfTriggerManager.cancel,
+                                'delete_conversation': delete_conversation,
                             },
                         )
                     if standard_operation is not None:
