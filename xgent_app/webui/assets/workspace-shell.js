@@ -130,3 +130,194 @@ window.addEventListener('hashchange', hideTooltip);
   });
   syncInstallButton();
 })();
+
+// Standard touch pull-to-refresh for standalone PWA and mobile web.
+(function initPullToRefresh() {
+  const shell = $('wb-shell');
+  if (!shell) return;
+  const ENGAGE_DY = 10;
+  const MAX_PULL = 104;
+  const DAMP_K = 165;
+  const THRESHOLD = 52;
+  const spinner = el('span', {class: 'ptr-spinner'}, icon('M20 12a8 8 0 1 1-2.34-5.66L20 8.7M20 4v4.7h-4.7', 'ptr-icon'));
+  const indicator = el('div', {id: 'ptr-indicator', class: 'ptr-indicator', 'aria-hidden': 'true'}, spinner);
+  const header = $('header');
+  if (header && header.parentElement === shell) header.after(indicator);
+  else shell.prepend(indicator);
+
+  let state = 'idle'; // idle | armed | pulling | cancelled | refreshing
+  let startX = 0;
+  let startY = 0;
+  let pullDist = 0;
+  let wasReady = false;
+  let pullCtx = null;
+  let reloadTimer = null;
+  let safetyTimer = null;
+
+  function hasSelection() {
+    try { return Boolean(window.getSelection?.()?.toString().trim()); } catch { return false; }
+  }
+
+  function hasBlockingOverlay() {
+    if (document.querySelector('dialog[open]')) return true;
+    if (document.body.classList.contains('conv-drawer-open')) return true;
+    if ($('lightbox')?.classList.contains('open')) return true;
+    if ($('terminal-modal')?.classList.contains('open')) return true;
+    if ($('settings')?.classList.contains('open')) return true;
+    if ($('drop-overlay')?.classList.contains('active')) return true;
+    if ($('workspace-menu') && !$('workspace-menu').hidden) return true;
+    if ($('conversation-item-menu') && !$('conversation-item-menu').hidden) return true;
+    if ($('composer-options-popover') && !$('composer-options-popover').hidden) return true;
+    if ($('composer-commands') && !$('composer-commands').hidden) return true;
+    if ($('cmd-suggest') && !$('cmd-suggest').classList.contains('hidden')) return true;
+    if (window.visualViewport && Math.abs(window.visualViewport.scale - 1) > 0.03) return true;
+    if (hasSelection()) return true;
+    return false;
+  }
+
+  function isHistoryLoadingTop() {
+    const wbChat = $('wb-chat');
+    return Boolean(wbChat?.classList.contains('history-top') && !wbChat.classList.contains('history-error'));
+  }
+
+  function canStartPull(target) {
+    if (!shell.contains(target)) return null;
+    if (target.closest('#wb-shell > footer, #wb-detail, #search-bar, input, textarea, select, [contenteditable="true"]')) return null;
+    for (let node = target; node && node !== shell && node !== document.body; node = node.parentElement) {
+      const style = getComputedStyle(node);
+      if (style.touchAction === 'none') return null;
+      if (node.scrollTop > 1 && /auto|scroll|overlay/.test(style.overflowY)) return null;
+    }
+    if (target.closest('#header')) return {fromHeader: true, scroller: null};
+    const page = document.body.dataset.page || 'chat';
+    if (page === 'chat') {
+      if (!target.closest('#wb-chat')) return null;
+      if (isHistoryLoadingTop()) return null;
+      const log = $('log');
+      if (log && log.scrollTop > 1) return null;
+      return {fromHeader: false, scroller: log};
+    }
+    if (!target.closest('#wb-page')) return null;
+    const content = $('settings-content');
+    if (target.closest('#settings-navigation')) return {fromHeader: false, scroller: null};
+    if (content && content.scrollTop > 1) return null;
+    return {fromHeader: false, scroller: content};
+  }
+
+  function renderPull(dist, ready) {
+    const progress = Math.min(1, dist / THRESHOLD);
+    const y = -40 + dist;
+    const opacity = Math.min(1, Math.max(0, (dist - 6) / 26));
+    const scale = ready ? 1.04 : 0.76 + 0.24 * progress;
+    indicator.style.transform = `translate(-50%, ${y.toFixed(1)}px) scale(${scale.toFixed(3)})`;
+    indicator.style.opacity = opacity.toFixed(3);
+    spinner.style.transform = `rotate(${Math.round(dist * 4.2)}deg)`;
+    indicator.classList.toggle('is-ready', ready);
+  }
+
+  function resetPull() {
+    clearTimeout(reloadTimer);
+    clearTimeout(safetyTimer);
+    state = 'idle';
+    pullDist = 0;
+    wasReady = false;
+    pullCtx = null;
+    indicator.classList.remove('is-ready', 'is-refreshing');
+    indicator.classList.add('is-settling');
+    indicator.style.transform = '';
+    indicator.style.opacity = '';
+    spinner.style.transform = '';
+  }
+
+  shell.addEventListener('touchstart', event => {
+    if (state === 'refreshing') return;
+    if (event.touches.length !== 1 || hasBlockingOverlay()) {
+      if (state === 'pulling') resetPull();
+      else state = 'idle';
+      return;
+    }
+    const target = event.target instanceof Element ? event.target : event.target?.parentElement;
+    const ctx = target ? canStartPull(target) : null;
+    if (!ctx) {
+      state = 'idle';
+      return;
+    }
+    const touch = event.touches[0];
+    startX = touch.clientX;
+    startY = touch.clientY;
+    pullDist = 0;
+    wasReady = false;
+    pullCtx = ctx;
+    state = 'armed';
+  }, {passive: true});
+
+  shell.addEventListener('touchmove', event => {
+    if (state === 'idle' || state === 'cancelled' || state === 'refreshing') return;
+    if (event.touches.length !== 1 || hasSelection()) {
+      if (state === 'pulling') resetPull();
+      state = 'cancelled';
+      return;
+    }
+    const touch = event.touches[0];
+    const dx = touch.clientX - startX;
+    const dy = touch.clientY - startY;
+
+    if (state === 'armed') {
+      if (!pullCtx.fromHeader && pullCtx.scroller && pullCtx.scroller.scrollTop > 1) {
+        state = 'cancelled';
+        return;
+      }
+      if (dy < -4) {
+        state = 'cancelled';
+        return;
+      }
+      if (Math.abs(dx) > 8 && Math.abs(dx) >= Math.max(0, dy)) {
+        state = 'cancelled';
+        return;
+      }
+      if (dy < ENGAGE_DY) return;
+      if (!pullCtx.fromHeader && (document.body.dataset.page || 'chat') === 'chat' && isHistoryLoadingTop()) {
+        state = 'cancelled';
+        return;
+      }
+      state = 'pulling';
+      indicator.classList.remove('is-settling');
+    }
+
+    const effectiveDy = Math.max(0, dy - ENGAGE_DY);
+    if (effectiveDy > 0 && event.cancelable) event.preventDefault();
+    pullDist = MAX_PULL * (1 - Math.exp(-effectiveDy / DAMP_K));
+    const ready = pullDist >= THRESHOLD;
+    if (ready && !wasReady) {
+      wasReady = true;
+      try { navigator.vibrate?.(10); } catch {}
+    } else if (!ready && wasReady) {
+      wasReady = false;
+    }
+    renderPull(pullDist, ready);
+  }, {passive: false});
+
+  shell.addEventListener('touchend', () => {
+    if (state !== 'pulling') {
+      if (state !== 'refreshing') state = 'idle';
+      return;
+    }
+    if (pullDist >= THRESHOLD) {
+      state = 'refreshing';
+      indicator.classList.add('is-settling', 'is-refreshing');
+      indicator.classList.remove('is-ready');
+      indicator.style.transform = '';
+      indicator.style.opacity = '';
+      spinner.style.transform = '';
+      reloadTimer = setTimeout(() => { window.location.reload(); }, 120);
+      safetyTimer = setTimeout(resetPull, 6000);
+      return;
+    }
+    resetPull();
+  }, {passive: true});
+
+  shell.addEventListener('touchcancel', () => {
+    if (state === 'pulling') resetPull();
+    else if (state !== 'refreshing') state = 'idle';
+  }, {passive: true});
+})();

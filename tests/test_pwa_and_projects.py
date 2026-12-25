@@ -10,7 +10,7 @@ import urllib.request
 from PIL import Image
 
 from tests.test_external_sync import SectionsProbeMixin
-from tests.test_workbench_browser import workspace_url  # noqa: F401
+from tests.test_workbench_browser import browser_context, ready, workspace_url  # noqa: F401
 from xgent_app.web_pwa import (
     PWA_ICON_SPECS,
     SW_SCRIPT,
@@ -272,3 +272,118 @@ def test_pwa_http_endpoints_serve_public_manifest_sw_and_icons(workspace_url):
         assert 'rel="manifest"' in page_html
         assert 'rel="apple-touch-icon"' in page_html
         assert 'name="apple-mobile-web-app-capable" content="yes"' in page_html
+
+
+def _cdp_touch_drag(cdp, x0: float, y0: float, x1: float, y1: float, steps: int = 8, release: bool = True):
+    cdp.send("Input.dispatchTouchEvent", {
+        "type": "touchStart",
+        "touchPoints": [{"x": x0, "y": y0, "id": 1}],
+    })
+    for idx in range(1, steps + 1):
+        ratio = idx / steps
+        cdp.send("Input.dispatchTouchEvent", {
+            "type": "touchMove",
+            "touchPoints": [{"x": x0 + (x1 - x0) * ratio, "y": y0 + (y1 - y0) * ratio, "id": 1}],
+        })
+    if release:
+        cdp.send("Input.dispatchTouchEvent", {
+            "type": "touchEnd",
+            "touchPoints": [],
+        })
+
+
+def test_pull_to_refresh_mobile_touch_behavior(browser_context, workspace_url):
+    base = workspace_url["url"]
+    created = browser_context.request.post(base + "/api/workbench/conversations/create", data={"name": "PTR Test"})
+    assert created.ok
+    cid = created.json()["conversation_id"]
+
+    page = browser_context.new_page()
+    page.set_viewport_size({"width": 390, "height": 844})
+    cdp = browser_context.new_cdp_session(page)
+    cdp.send("Emulation.setTouchEmulationEnabled", {"enabled": True, "maxTouchPoints": 5})
+
+    page.goto(base + "/#/chat?conversation=" + cid)
+    page.wait_for_function('document.getElementById("ptr-indicator") !== null && document.getElementById("composer-model")?.disabled === false')
+    page.evaluate("window.__ptrAlive = 1")
+
+    # 1. Short pull (< threshold) shows indicator during drag, snaps back on release without reloading.
+    _cdp_touch_drag(cdp, 195, 220, 195, 275, steps=6, release=False)
+    mid_state = page.evaluate("""() => {
+      const el = document.getElementById('ptr-indicator');
+      return { opacity: parseFloat(getComputedStyle(el).opacity), ready: el.classList.contains('is-ready') };
+    }""")
+    assert mid_state["opacity"] > 0.1
+    assert mid_state["ready"] is False
+    cdp.send("Input.dispatchTouchEvent", {"type": "touchEnd", "touchPoints": []})
+    page.wait_for_timeout(260)
+    assert page.evaluate("window.__ptrAlive") == 1
+    assert page.evaluate("document.getElementById('ptr-indicator').classList.contains('is-refreshing')") is False
+
+    # 2. Horizontal swipe disarms pull-to-refresh cleanly.
+    _cdp_touch_drag(cdp, 100, 260, 260, 280, steps=6, release=False)
+    assert page.evaluate("parseFloat(getComputedStyle(document.getElementById('ptr-indicator')).opacity)") < 0.05
+    cdp.send("Input.dispatchTouchEvent", {"type": "touchEnd", "touchPoints": []})
+    assert page.evaluate("window.__ptrAlive") == 1
+
+    # 3. Mid-scroll (log.scrollTop > 0) does NOT trigger pull-to-refresh.
+    page.evaluate("""() => {
+      const log = document.getElementById('log');
+      const spacer = document.createElement('div');
+      spacer.id = 'ptr-test-spacer';
+      spacer.style.height = '2400px';
+      log.append(spacer);
+      log.scrollTop = 400;
+    }""")
+    _cdp_touch_drag(cdp, 195, 240, 195, 440, steps=8, release=False)
+    assert page.evaluate("document.getElementById('ptr-indicator').classList.contains('is-ready')") is False
+    cdp.send("Input.dispatchTouchEvent", {"type": "touchEnd", "touchPoints": []})
+    page.wait_for_timeout(220)
+    assert page.evaluate("window.__ptrAlive") == 1
+
+    # 4. history-top (older messages pending) is respected and NOT hijacked.
+    page.evaluate("""() => {
+      document.getElementById('log').scrollTop = 0;
+      document.getElementById('wb-chat').classList.add('history-top');
+    }""")
+    _cdp_touch_drag(cdp, 195, 220, 195, 420, steps=8, release=False)
+    assert page.evaluate("document.getElementById('ptr-indicator').classList.contains('is-ready')") is False
+    cdp.send("Input.dispatchTouchEvent", {"type": "touchEnd", "touchPoints": []})
+    assert page.evaluate("window.__ptrAlive") == 1
+
+    # 5. Header pull still works even when log is scrolled mid-way.
+    page.evaluate("""() => {
+      document.getElementById('wb-chat').classList.remove('history-top');
+      document.getElementById('log').scrollTop = 400;
+    }""")
+    _cdp_touch_drag(cdp, 195, 22, 195, 200, steps=8, release=False)
+    assert page.evaluate("document.getElementById('ptr-indicator').classList.contains('is-ready')") is True
+    # Drag back up to cancel without reloading.
+    cdp.send("Input.dispatchTouchEvent", {"type": "touchMove", "touchPoints": [{"x": 195, "y": 30, "id": 1}]})
+    assert page.evaluate("document.getElementById('ptr-indicator').classList.contains('is-ready')") is False
+    cdp.send("Input.dispatchTouchEvent", {"type": "touchEnd", "touchPoints": []})
+    page.wait_for_timeout(200)
+    assert page.evaluate("window.__ptrAlive") == 1
+
+    # 6. Full downward pull at scrollTop === 0 triggers real page reload.
+    page.evaluate("""() => {
+      document.getElementById('ptr-test-spacer')?.remove();
+      document.getElementById('log').scrollTop = 0;
+    }""")
+    _cdp_touch_drag(cdp, 195, 220, 195, 400, steps=8, release=False)
+    assert page.evaluate("document.getElementById('ptr-indicator').classList.contains('is-ready')") is True
+    with page.expect_navigation(wait_until="load", timeout=10000):
+        cdp.send("Input.dispatchTouchEvent", {"type": "touchEnd", "touchPoints": []})
+    page.wait_for_function('document.getElementById("ptr-indicator") !== null')
+    assert page.evaluate("window.__ptrAlive") is None
+
+    # 7. Pull-to-refresh also works on the settings page at scrollTop === 0.
+    ready(page, base, "settings")
+    page.evaluate("window.__ptrSettingsAlive = 1")
+    _cdp_touch_drag(cdp, 195, 220, 195, 410, steps=8, release=False)
+    assert page.evaluate("document.getElementById('ptr-indicator').classList.contains('is-ready')") is True
+    with page.expect_navigation(wait_until="load", timeout=10000):
+        cdp.send("Input.dispatchTouchEvent", {"type": "touchEnd", "touchPoints": []})
+    page.wait_for_function('document.getElementById("ptr-indicator") !== null')
+    assert page.evaluate("window.__ptrSettingsAlive") is None
+    page.close()
