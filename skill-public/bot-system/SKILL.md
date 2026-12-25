@@ -1,7 +1,9 @@
-```!
-XGent 的提示词结构、Telegram/Web/CLI 共用回复流程、工具结果留存、附件与压缩机制说明。
-用于定位提示词拼接、当前工具接口、记忆与更新规则；实际调用方式以本次请求提供的工具定义和执行说明为准。
-```
+---
+name: "bot-system"
+description: "XGent 的提示词结构、Telegram/Web/CLI 共用回复流程、工具结果留存、附件与压缩机制说明。 用于定位提示词拼接、当前工具接口、记忆与更新规则；实际调用方式以本次请求提供的工具定义和执行说明为准。 这里写简洁的用途和关键规则，可以有多行。"
+triggers: ["bot-system", "系统说明", "提示词结构", "架构"]
+version: "1.0.0"
+---
 
 # XGent 系统说明
 
@@ -48,7 +50,7 @@ XGent 是 Telegram、Web 和 CLI/TUI 共用对话核心、模型配置与数据�
 
 1. `assistant_prompt`。
 2. `global_prompt_addon`。
-3. `【用户记忆】`：`memory/` 下全部非空记忆文件，详见第 8 节。
+3. `【用户记忆】`：来自 `memory/.xgent_memories.db` 的 SQLite + FTS5 结构化记忆，详见第 8 节。
 4. `agent_prompt_addon`。
 5. 当前运行目录、技能目录和上传目录的绝对路径说明。
 6. 技能索引：名字、绝对路径，以及启用技能的简介。
@@ -58,15 +60,17 @@ XGent 是 Telegram、Web 和 CLI/TUI 共用对话核心、模型配置与数据�
 
 代码主要位于 `xgent_app/sections/services.py`；文件读取及缓存由 `xgent_app/sections/core.py` 的 `PromptFileManager` 管理。
 
-技能来自 `skill-public/`、`skill-private/`，并兼容旧 `skill/` 目录。简介扫描会合并文件中全部有效且闭合的 `!` 围栏块，不限于文件开头；其他代码围栏内的示例不作为简介。建议将主要简介放在开头：
+技能统一来自 `skill-public/<名称>/SKILL.md` 与 `skill-private/<名称>/SKILL.md`（配套脚本位于同目录 `scripts/`）。技能简介由文件顶部 YAML frontmatter 的 `description` 字段提供：
 
-````text
-```!
-这里写简洁的用途和关键规则，可以有多行。
+```yaml
+---
+name: "my-skill"
+description: "这里写简洁的用途和关键规则。"
+version: "1.0.0"
+---
 ```
-````
 
-技能三种状态：启用时注入简介；普通关闭只保留名字和路径，可在有权限时按需读取；彻底隐藏时不列入索引。关闭或隐藏不删除文件，也不清除已进入对话历史的内容。正文不自动注入，但 read-x 回传的正文遵循工具结果留存规则。
+技能三种状态：启用时注入 `description`；普通关闭只保留名字和路径，可在有权限时通过 `load_skill` 或文件读取工具按需读取；彻底隐藏时不列入索引。关闭或隐藏不删除文件，也不清除已进入对话历史的内容。正文不自动注入，回传的正文遵循工具结果留存规则。
 
 ## 4. 回复与执行循环
 
@@ -114,7 +118,7 @@ XGent 是 Telegram、Web 和 CLI/TUI 共用对话核心、模型配置与数据�
 
 执行格式以 `prompts/agent_addon.txt` 和 `xgent_app/protocols.py` 为准：`*-x` 围栏、顶格 BEGIN/END、相同且唯一的标记。标记推荐 10–32 位 ASCII 字母、数字、下划线；后端容错不代表可以省略完整格式。
 
-- `run-x`：一次性命令；`shell-x`：交互或长驻会话；`stdin-x:会话ID`：输入或捕获输出；`shellkill-x:会话ID`：关闭会话。会话 ID 必须来自系统回传。stdin 宏语法按技能索引中的真实绝对路径读取 `stdin-syntax.md`。
+- `run-x`：一次性命令；`shell-x`：交互或长驻会话；`stdin-x:会话ID`：输入或捕获输出；`shellkill-x:会话ID`：关闭会话。会话 ID 必须来自系统回传。stdin 宏语法按技能索引中的真实绝对路径读取 `skill-public/stdin-syntax/SKILL.md`。
 - `read-x`：正文写绝对路径及可选行段；`grep-x`：结构化定位；`intel-x`：代码符号与语义分析。
 - `edit-x:/绝对路径`：用 `<<OLD` / `<<NEW` 精确替换，必要时使用匹配后缀；不是整文件覆盖。
 - `file-x:/绝对路径`：新建或已授权整体重写；`file-x:base64:/绝对路径`：按 base64 字节写入。正文可包含普通 Markdown 围栏，仍由外层 BEGIN/END 定界，不使用旧 heredoc 文件协议。
@@ -122,7 +126,7 @@ XGent 是 Telegram、Web 和 CLI/TUI 共用对话核心、模型配置与数据�
 - `search-x` / `fetch-x`：检索或抓取网页；`media-x`：调用默认媒体模型，参考文件和任务需在该请求中明确提供；`ask-x`：用户表单，私密答案只返回变量就绪信息。
 - `over-x`：可选免回传收尾。只允许同条回复中的 run-x、edit-x、shellkill-x、file-x（含 base64 形式）全部成功时省略下一次模型调用。收尾语即使失败也可能已经发出，只能预写中性说明或之前已核验的事实；不能代替必要验证。
 
-后台 trigger 是**命令行工具，不是独立协议**：由 run-x 调用 `trigger add --cmd ... --task ...`、`trigger show`、`trigger kill <id>`、`trigger kill-all`。调度参数为 `--after` / `--at` / `--cron` 三选一；`--repeat` 必须搭配 `--when`，`--tz` 指定时区。命令无时长上限，同一任务不重叠运行，不同任务之间没有全局并发上限。登记成功不等于任务完成，实际结果由后台投递。详情按技能索引读取 `trigger-x-protocol.md`。
+后台 trigger 是**命令行工具，不是独立协议**：由 run-x 调用 `trigger add --cmd ... --task ...`、`trigger show`、`trigger kill <id>`、`trigger kill-all`。调度参数为 `--after` / `--at` / `--cron` 三选一；`--repeat` 必须搭配 `--when`，`--tz` 指定时区。命令无时长上限，同一任务不重叠运行，不同任务之间没有全局并发上限。登记成功不等于任务完成，实际结果由后台投递。详情按技能索引读取 `skill-public/trigger-x-protocol/SKILL.md`。
 
 以下只是格式示例；实际使用前替换路径和参数，讲解时不要把示例当作应执行的指令：
 
@@ -153,18 +157,17 @@ YQ==
 
 更新前选择本地定制内容的处理方式：
 
-- 保留：跳过 `prompts/`、`skill-public/` 和旧 `skill/`，服务器上的旧说明也会保留，需手动合并需要的修改。
+- 保留：跳过 `prompts/` 和 `skill-public/`，服务器上的旧说明也会保留，需手动合并需要的修改。
 - 覆盖并备份：先备份上述目录到 `xgent_storage/update_backups/custom_时间戳/`，再覆盖为仓库版本。
 - `skill-private/` 始终不覆盖。数据库、运行存储、日志、虚拟环境及 Git 目录也不由代码更新覆盖。
 
 提示词与技能文件更新后按各自读取逻辑生效；压缩提示词启动迁移只针对与旧内置默认内容完全相同的文件，不会自动覆盖用户自定义版本。
 
-## 8. 用户记忆（memory）
+## 8. 用户记忆（SQLite + FTS5）
 
-用户记忆独立于对话历史和工具结果留存，是正常聊天的常驻提示词层。
+用户记忆独立于对话历史和工具结果留存，统一存储在 `memory/.xgent_memories.db`（SQLite WAL + FTS5 全文检索）。
 
-- 项目根目录 `memory/` 下每条记忆一个 `.txt` 文件，按文件名排序。菜单创建的文件名形如 `memory_YYYYMMDD_HHMMSS_<随机>.txt`。
-- 每轮正常聊天实时读取全部非空记忆并组成 `【用户记忆】` 段，位于全局追加提示词之后、Agent 提示词之前；与技能正文按需读取不同。Agent 关闭仍加载用户记忆，压缩请求不额外加载它。
-- 对话历史窗口、对话压缩和清空不会自动删除记忆文件；不要把普通工具结果留存误称为写入长期记忆。
-- “记忆”菜单支持添加、查看、删除、清空和文件导入；添加进入 `BotState.SET_MEMORY`，可以多条输入拼成一条，发送 `cancel` 取消。
-- 代码入口：`list_memory_files()`、`read_memory_file()`、`save_memory_file()`、`delete_memory_file()`、`clear_all_memory()`、`build_memory_prompt_section()`；菜单与回调包含 `get_memory_menu()`、`build_memory_menu_text()`、`get_memory_delete_keyboard()`、`menu_memory`、`act_add_memory`、`act_confirm_memory`、`act_list_memory`、`act_delete_memory_menu:`、`act_delete_memory:`、`confirm_clear_user_memory`、`do_clear_user_memory`。
+- 每条记忆包含 `id`、可选稳定 `key`、`scope`（`global`/`project`/`ephemeral`）、`tags`、`pinned`、`importance`（1–5）与可选过期时间。
+- 正常聊天按设置注入 `【用户记忆】` 段（默认全量注入，可选在设置中开启热记忆预算裁剪）；Agent 可通过 `memory_search` / `memory_upsert` / `memory_delete` 与 `recall_history` 精确维护与检索。Agent 关闭仍加载用户记忆，压缩请求不额外加载它。
+- 对话历史窗口、对话压缩和清空不会自动删除长期记忆；不要把普通工具结果留存误称为写入长期记忆。
+- Telegram「记忆」菜单与 Web「记忆」页均直接操作 `MemoryStore`（支持添加、查看、搜索、置顶、编辑、删除与清空）。

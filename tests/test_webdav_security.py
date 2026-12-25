@@ -8,7 +8,7 @@ from unittest.mock import Mock
 
 import pytest
 
-SERVER = Path(__file__).resolve().parents[1] / "skill-public/script/webdav-filemanager/server.py"
+SERVER = Path(__file__).resolve().parents[1] / "skill-public/webdav-filemanager/scripts/server.py"
 
 
 @pytest.fixture

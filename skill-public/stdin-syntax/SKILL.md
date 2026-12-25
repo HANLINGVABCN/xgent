@@ -1,6 +1,9 @@
-```!
-交互终端输入的完整语法参考。普通文本直接写；明确控制前缀包括 `key:`、`line:`、`paste:`、`wait:`、`raw:`、`hex:`、`base64:`、`bytes:`、`keys:`、`repeat:`。如遇复杂按键或终端问题，请先 read 本文档全文。
-```
+---
+name: "stdin-syntax"
+description: "交互终端输入的完整语法参考。普通文本直接写；明确控制前缀包括 `key:`、`line:`、`paste:`、`wait:`、`raw:`、`hex:`、`base64:`、`bytes:`、`keys:`、`repeat:`。如遇复杂按键或终端问题，请先 read 本文档全文。"
+triggers: ["stdin-syntax", "stdin", "终端按键", "paste"]
+version: "1.0.0"
+---
 
 # stdin 语法大全
 

@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
-SERVER = ROOT / "skill-public/script/webdav-filemanager/server.py"
+SERVER = ROOT / "skill-public/webdav-filemanager/scripts/server.py"
 
 
 @pytest.fixture

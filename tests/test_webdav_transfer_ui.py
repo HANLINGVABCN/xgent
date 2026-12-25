@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
-HTML = (ROOT / "skill-public/script/webdav-filemanager/index.html").read_text(encoding="utf-8")
+HTML = (ROOT / "skill-public/webdav-filemanager/scripts/index.html").read_text(encoding="utf-8")
 
 
 def helper(start, end):

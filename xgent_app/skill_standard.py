@@ -1,13 +1,9 @@
-"""Open Agent Skills (``<skill>/SKILL.md``) standard support + legacy bridge.
+"""Open Agent Skills (``<skill>/SKILL.md``) standard discovery & loader.
 
-Supports BOTH:
-1. Industry-standard self-contained skill directories:
-   ``<root>/<skill-slug>/SKILL.md`` with YAML frontmatter (``name``, ``description``,
-   ``allowed-tools`` / ``allowed_tools``, ``triggers``, ``version``) plus co-located
-   ``scripts/`` and ``references/`` subdirectories.
-2. Legacy XGent flat files:
-   ``<root>/<skill>.md`` (or ``.markdown`` / ``.txt``) with `` ```! `` summary fences
-   and sibling ``<root>/script/<skill>/`` directories.
+All XGent skills use the standard self-contained package layout:
+``<root>/<skill-slug>/SKILL.md`` with YAML frontmatter (``name``, ``description``,
+``allowed-tools`` / ``allowed_tools``, ``triggers``, ``version``) plus co-located
+``scripts/`` and ``references/`` subdirectories.
 """
 
 from __future__ import annotations
@@ -24,7 +20,6 @@ except ImportError:  # pragma: no cover
     yaml = None
 
 STANDARD_SKILL_FILENAME = "SKILL.md"
-LEGACY_SKILL_EXTENSIONS = frozenset({".md", ".markdown", ".txt"})
 _FRONTMATTER_RE = re.compile(r"\A\ufeff?---[ \t]*\r?\n(.*?)\r?\n---[ \t]*(?:\r?\n|\Z)", re.DOTALL)
 
 
@@ -40,7 +35,7 @@ def _read_text(path: Path) -> str:
 
 
 def parse_skill_frontmatter(text: str) -> Tuple[Dict[str, Any], str]:
-    """Parse optional YAML frontmatter from a ``SKILL.md`` document.
+    """Parse YAML frontmatter from a ``SKILL.md`` document.
 
     Returns ``(metadata_dict, markdown_body)``. Never raises on malformed YAML.
     """
@@ -63,37 +58,6 @@ def parse_skill_frontmatter(text: str) -> Tuple[Dict[str, Any], str]:
                 k, v = line.split(":", 1)
                 meta[k.strip()] = v.strip().strip('"').strip("'")
     return meta, body
-
-
-def extract_legacy_summary(text: str) -> str:
-    """Extract all complete `` ```! `` summary blocks from a legacy skill file."""
-    blocks: List[str] = []
-    fence_len = 0
-    capture = False
-    body_lines: List[str] = []
-    for line in (text or "").splitlines():
-        stripped = line.strip()
-        if fence_len:
-            if re.match(rf"^`{{{fence_len},}}\s*$", stripped):
-                if capture:
-                    body = "\n".join(body_lines).strip()
-                    if body:
-                        blocks.append(body)
-                fence_len = 0
-                capture = False
-                body_lines = []
-            elif capture:
-                body_lines.append(line)
-            continue
-        m = re.match(r"^(?P<fence>`{3,})(?P<info>[^`]*)$", stripped)
-        if not m:
-            continue
-        fence_len = len(m.group("fence"))
-        info = m.group("info").strip()
-        tag = info.split(None, 1)[0] if info else ""
-        capture = tag == "!"
-        body_lines = []
-    return " ".join("\n\n".join(blocks).split())
 
 
 def _as_str_list(val: Any) -> List[str]:
@@ -124,8 +88,8 @@ class SkillDescriptor:
     logical_path: str
     name: str
     description: str
-    source: str  # 'public' | 'private' | 'legacy'
-    format: str  # 'standard' | 'legacy'
+    source: str  # 'public' | 'private'
+    format: str  # 'standard'
     abs_path: str
     root_dir: str
     allowed_tools: List[str] = field(default_factory=list)
@@ -151,7 +115,7 @@ class SkillDescriptor:
 
 
 def discover_skills(skill_dirs: Sequence[Tuple[str | Path, str]]) -> List[SkillDescriptor]:
-    """Discover both standard ``<slug>/SKILL.md`` bundles and legacy root files.
+    """Discover standard ``<slug>/SKILL.md`` bundles across skill directories.
 
     ``skill_dirs`` is a sequence of ``(directory_path, prefix)`` pairs such as
     ``[(skill_public, ''), (skill_private, 'private/')]``.
@@ -170,68 +134,44 @@ def discover_skills(skill_dirs: Sequence[Tuple[str | Path, str]]) -> List[SkillD
             continue
 
         for entry in entries:
-            if entry.name.startswith("."):
+            if entry.name.startswith(".") or not entry.is_dir():
                 continue
-            # 1. Standard directory bundle: <base>/<slug>/SKILL.md
-            if entry.is_dir() and entry.name != "script":
-                skill_md = entry / STANDARD_SKILL_FILENAME
-                if not skill_md.is_file():
-                    continue
-                logical = f"{prefix}{entry.name}/{STANDARD_SKILL_FILENAME}"
-                if logical in seen_logical:
-                    continue
-                seen_logical.add(logical)
-                raw = _read_text(skill_md)
-                meta, body = parse_skill_frontmatter(raw)
-                name = str(meta.get("name") or entry.name).strip()
-                desc = str(meta.get("description") or "").strip()
-                if not desc:
-                    desc = extract_legacy_summary(raw) or (body.splitlines()[0][:180] if body else "无简介")
-                allowed = _as_str_list(meta.get("allowed-tools") or meta.get("allowed_tools"))
-                triggers = _as_str_list(meta.get("triggers"))
-                version = str(meta.get("version") or "").strip()
-                descriptors.append(
-                    SkillDescriptor(
-                        logical_path=logical,
-                        name=name,
-                        description=" ".join(desc.split()),
-                        source=source,
-                        format="standard",
-                        abs_path=str(skill_md.resolve()),
-                        root_dir=str(entry.resolve()),
-                        allowed_tools=allowed,
-                        triggers=triggers,
-                        version=version,
-                        scripts=_list_subfiles(entry / "scripts"),
-                        references=_list_subfiles(entry / "references"),
-                    )
+            skill_md = entry / STANDARD_SKILL_FILENAME
+            if not skill_md.is_file():
+                continue
+            logical = f"{prefix}{entry.name}/{STANDARD_SKILL_FILENAME}"
+            if logical in seen_logical:
+                continue
+            seen_logical.add(logical)
+            raw = _read_text(skill_md)
+            meta, body = parse_skill_frontmatter(raw)
+            name = str(meta.get("name") or entry.name).strip()
+            desc = str(meta.get("description") or "").strip()
+            if not desc:
+                first_line = next(
+                    (ln.strip() for ln in body.splitlines() if ln.strip() and not ln.strip().startswith("#")),
+                    "",
                 )
-            # 2. Legacy flat file: <base>/<name>.md
-            elif entry.is_file() and entry.suffix.lower() in LEGACY_SKILL_EXTENSIONS:
-                logical = f"{prefix}{entry.name}"
-                if logical in seen_logical:
-                    continue
-                seen_logical.add(logical)
-                raw = _read_text(entry)
-                meta, _ = parse_skill_frontmatter(raw)
-                summary = extract_legacy_summary(raw) or str(meta.get("description") or "").strip() or "无简介"
-                name = str(meta.get("name") or entry.stem).strip()
-                descriptors.append(
-                    SkillDescriptor(
-                        logical_path=logical,
-                        name=name,
-                        description=" ".join(summary.split()),
-                        source=source,
-                        format="legacy",
-                        abs_path=str(entry.resolve()),
-                        root_dir=str(base.resolve()),
-                        allowed_tools=_as_str_list(meta.get("allowed-tools") or meta.get("allowed_tools")),
-                        triggers=_as_str_list(meta.get("triggers")),
-                        version=str(meta.get("version") or "").strip(),
-                        scripts=_list_subfiles(base / "script" / entry.stem),
-                        references=[],
-                    )
+                desc = first_line[:180] if first_line else "无简介"
+            allowed = _as_str_list(meta.get("allowed-tools") or meta.get("allowed_tools"))
+            triggers = _as_str_list(meta.get("triggers"))
+            version = str(meta.get("version") or "").strip()
+            descriptors.append(
+                SkillDescriptor(
+                    logical_path=logical,
+                    name=name,
+                    description=" ".join(desc.split()),
+                    source=source,
+                    format="standard",
+                    abs_path=str(skill_md.resolve()),
+                    root_dir=str(entry.resolve()),
+                    allowed_tools=allowed,
+                    triggers=triggers,
+                    version=version,
+                    scripts=_list_subfiles(entry / "scripts"),
+                    references=_list_subfiles(entry / "references"),
                 )
+            )
 
     descriptors.sort(key=lambda d: d.logical_path.casefold())
     return descriptors
@@ -258,7 +198,6 @@ def load_skill_document(
         candidates = {
             s.logical_path.casefold(),
             s.name.casefold(),
-            Path(s.logical_path).stem.casefold(),
             s.logical_path.removeprefix("private/").casefold(),
             s.logical_path.removesuffix(f"/{STANDARD_SKILL_FILENAME}").casefold(),
             s.logical_path.removeprefix("private/").removesuffix(f"/{STANDARD_SKILL_FILENAME}").casefold(),
@@ -286,11 +225,9 @@ def load_skill_document(
 
 
 __all__ = [
-    "LEGACY_SKILL_EXTENSIONS",
     "STANDARD_SKILL_FILENAME",
     "SkillDescriptor",
     "discover_skills",
-    "extract_legacy_summary",
     "load_skill_document",
     "parse_skill_frontmatter",
 ]

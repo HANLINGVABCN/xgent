@@ -95,8 +95,8 @@ from pathlib import Path
 from xgent_app.workbench import Workbench
 async def run():
     await ns['UserDataManager'].init()
-    root=Path(ns['SKILL_PUBLIC_DIR']);root.mkdir(exist_ok=True)
-    (root/'test.md').write_text('# Skill body',encoding='utf-8')
+    root=Path(ns['SKILL_PUBLIC_DIR'])/'test';root.mkdir(parents=True,exist_ok=True)
+    (root/'SKILL.md').write_text('---\nname: test\ndescription: Skill body\n---\n\n# Skill body',encoding='utf-8')
     w=Workbench(ns);boot=await w.bootstrap({});skills=await w.skills({})
     path=skills['items'][0]['path'];await w.skill_state({'path':path,'state':'hidden'})
     detail=await w.skills({'path':path})

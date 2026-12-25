@@ -308,7 +308,7 @@ UPDATE_SKIP_SUFFIXES = (
     ".pid",
     ".pyc",
 )
-UPDATE_LOCAL_CUSTOM_DIRS = ("prompts", "skill-public", "skill")
+UPDATE_LOCAL_CUSTOM_DIRS = ("prompts", "skill-public")
 UPDATE_BACKUP_DIR = str(DATA_PATHS.storage / 'update_backups')
 COMMAND_OUTPUT_DIR = str(DATA_PATHS.storage / 'command_outputs')
 _TRACE_LOG_OVERRIDE = (

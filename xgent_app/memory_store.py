@@ -1,11 +1,10 @@
 """Structured, FTS5-indexed long-term memory & episodic history recall for XGent.
 
-Replaces unbounded flat-file prompt dumping with:
-- SQLite + FTS5 trigram structured storage (with automatic LIKE fallback)
+Provides:
+- SQLite WAL + FTS5 trigram structured storage (with automatic LIKE fallback)
 - Conflict-resolving ADD / UPDATE / DELETE upserts (by key or high similarity)
 - Scoped memories (``global`` / ``project`` / ``ephemeral`` with optional TTL)
-- Token-budgeted Hot Core Memory injection to preserve LLM prompt caches
-- Transparent bridge to legacy ``memory/*.txt`` files for 100% backward compatibility
+- Optional token-budgeted Hot Core Memory injection to preserve LLM prompt caches
 - Read-only episodic recall over ``global_messages_fts`` / ``global_messages``
 """
 
@@ -14,7 +13,6 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-import os
 import re
 import sqlite3
 import time
@@ -65,16 +63,6 @@ def _jaccard_similarity(a: str, b: str) -> float:
     return len(ta & tb) / union if union else 0.0
 
 
-def _decode_text_file(path: Path) -> str:
-    raw = path.read_bytes()
-    for enc in ("utf-8", "gbk"):
-        try:
-            return raw.decode(enc)
-        except UnicodeDecodeError:
-            continue
-    return raw.decode("utf-8", errors="replace")
-
-
 @dataclass
 class MemoryItem:
     id: str
@@ -90,7 +78,6 @@ class MemoryItem:
     last_accessed_at: float = 0.0
     access_count: int = 0
     expires_at: Optional[float] = None
-    source_file: Optional[str] = None
     score: float = 0.0
 
     def to_dict(self) -> Dict[str, Any]:
@@ -108,7 +95,6 @@ class MemoryItem:
             "last_accessed_at": self.last_accessed_at,
             "access_count": self.access_count,
             "expires_at": self.expires_at,
-            "source_file": self.source_file,
             "score": round(self.score, 4),
         }
 
@@ -147,17 +133,12 @@ class MemoryStore:
                 updated_at REAL NOT NULL,
                 last_accessed_at REAL NOT NULL,
                 access_count INTEGER NOT NULL DEFAULT 0,
-                expires_at REAL,
-                source_file TEXT,
-                source_mtime REAL
+                expires_at REAL
             )
             """
         )
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_memories_scope_key ON memories(scope, mem_key)"
-        )
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_memories_source_file ON memories(source_file)"
         )
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_memories_pinned ON memories(pinned, importance, updated_at)"
@@ -220,7 +201,6 @@ class MemoryStore:
             last_accessed_at=float(row["last_accessed_at"]),
             access_count=int(row["access_count"]),
             expires_at=float(row["expires_at"]) if row["expires_at"] is not None else None,
-            source_file=row["source_file"],
             score=score,
         )
 
@@ -239,83 +219,6 @@ class MemoryStore:
             )
             conn.commit()
             return cur.rowcount or 0
-
-    def sync_legacy_txt_files(self) -> Dict[str, int]:
-        """Synchronize legacy ``memory/*.txt`` files into the structured store.
-
-        - New or modified ``.txt`` files are imported/updated as ``pinned=True``
-          global memories so existing behavior is 100% preserved.
-        - Removed ``.txt`` files have their bridged rows pruned automatically.
-        """
-        stats = {"imported": 0, "updated": 0, "removed": 0}
-        if not self.memory_dir.is_dir():
-            return stats
-        disk_files: Dict[str, Path] = {}
-        for entry in sorted(self.memory_dir.iterdir(), key=lambda p: p.name.casefold()):
-            if entry.name.startswith(".") or not entry.is_file() or entry.suffix.lower() != ".txt":
-                continue
-            disk_files[entry.name] = entry
-
-        now = time.time()
-        with self._connect() as conn:
-            existing = {
-                row["source_file"]: row
-                for row in conn.execute(
-                    "SELECT * FROM memories WHERE source_file IS NOT NULL"
-                ).fetchall()
-            }
-            # Remove deleted legacy files
-            for fname, row in existing.items():
-                if fname not in disk_files:
-                    self._delete_fts(conn, row["id"])
-                    conn.execute("DELETE FROM memories WHERE id = ?", (row["id"],))
-                    stats["removed"] += 1
-
-            # Import or refresh existing legacy files
-            for fname, path in disk_files.items():
-                try:
-                    mtime = path.stat().st_mtime
-                except OSError:
-                    continue
-                prev = existing.get(fname)
-                if prev is not None and prev["source_mtime"] is not None and abs(float(prev["source_mtime"]) - mtime) < 1e-6:
-                    continue
-                try:
-                    text = _decode_text_file(path).strip()
-                except OSError:
-                    continue
-                if not text:
-                    if prev is not None:
-                        self._delete_fts(conn, prev["id"])
-                        conn.execute("DELETE FROM memories WHERE id = ?", (prev["id"],))
-                        stats["removed"] += 1
-                    continue
-                chash = hashlib.sha256(text.encode("utf-8")).hexdigest()
-                mem_key = _normalize_key(path.stem)
-                if prev is not None:
-                    conn.execute(
-                        "UPDATE memories SET content=?, content_hash=?, mem_key=?, updated_at=?, source_mtime=? WHERE id=?",
-                        (text, chash, mem_key, now, mtime, prev["id"]),
-                    )
-                    self._sync_fts(conn, prev["id"], mem_key, ["legacy_file"], text)
-                    stats["updated"] += 1
-                else:
-                    mem_id = f"mem_{uuid.uuid4().hex[:12]}"
-                    tags = ["legacy_file"]
-                    conn.execute(
-                        """
-                        INSERT INTO memories(
-                            id, mem_key, content, content_hash, scope, tags_json,
-                            pinned, importance, confidence, created_at, updated_at,
-                            last_accessed_at, access_count, expires_at, source_file, source_mtime
-                        ) VALUES (?, ?, ?, ?, 'global', ?, 1, 4, 1.0, ?, ?, ?, 0, NULL, ?, ?)
-                        """,
-                        (mem_id, mem_key, text, chash, json.dumps(tags), mtime or now, now, now, fname, mtime),
-                    )
-                    self._sync_fts(conn, mem_id, mem_key, tags, text)
-                    stats["imported"] += 1
-            conn.commit()
-        return stats
 
     def upsert_memory(
         self,
@@ -428,8 +331,8 @@ class MemoryStore:
                 INSERT INTO memories(
                     id, mem_key, content, content_hash, scope, tags_json,
                     pinned, importance, confidence, created_at, updated_at,
-                    last_accessed_at, access_count, expires_at, source_file, source_mtime
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, NULL, NULL)
+                    last_accessed_at, access_count, expires_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
                 """,
                 (
                     mem_id,
@@ -453,7 +356,7 @@ class MemoryStore:
             return "added", self._row_to_item(row)
 
     def delete_memory(self, identifier: str) -> Optional[MemoryItem]:
-        """Delete a memory by ID or normalized key; removes bridged ``.txt`` file if any."""
+        """Delete a structured memory by ID or normalized key."""
         ident = str(identifier or "").strip()
         if not ident:
             return None
@@ -469,14 +372,20 @@ class MemoryStore:
             self._delete_fts(conn, row["id"])
             conn.execute("DELETE FROM memories WHERE id = ?", (row["id"],))
             conn.commit()
-        if item.source_file:
-            target = self.memory_dir / os.path.basename(item.source_file)
-            if target.is_file():
-                try:
-                    target.unlink()
-                except OSError:
-                    pass
         return item
+
+    def clear_all_memories(self) -> int:
+        """Delete all structured memories and reset the FTS5 index."""
+        with self._connect() as conn:
+            count = conn.execute("SELECT COUNT(*) FROM memories").fetchone()[0]
+            conn.execute("DELETE FROM memories")
+            if self._fts_available:
+                try:
+                    conn.execute("DELETE FROM memories_fts")
+                except sqlite3.OperationalError:
+                    pass
+            conn.commit()
+        return int(count or 0)
 
     def list_memories(
         self,
@@ -485,7 +394,6 @@ class MemoryStore:
         pinned_only: bool = False,
         limit: int = 100,
     ) -> List[MemoryItem]:
-        self.sync_legacy_txt_files()
         self.purge_expired()
         clauses = ["(expires_at IS NULL OR expires_at > ?)"]
         params: List[Any] = [time.time()]
@@ -513,7 +421,6 @@ class MemoryStore:
         touch: bool = True,
     ) -> List[MemoryItem]:
         """Hybrid FTS5 + lexical + recency/importance ranked memory search."""
-        self.sync_legacy_txt_files()
         now = time.time()
         self.purge_expired(now=now)
         q = str(query or "").strip()
@@ -665,10 +572,9 @@ class MemoryStore:
         budget_chars: int = DEFAULT_HOT_MEMORY_BUDGET_CHARS,
         budget_enabled: bool = True,
     ) -> str:
-        """Render the user memory section for system prompts.
+        """Render structured long-term memories for system prompts.
 
-        When ``budget_enabled`` is ``False``, ALL active memories (including every
-        legacy ``memory/*.txt`` file) are injected in full with zero truncation.
+        When ``budget_enabled`` is ``False``, all active memories are injected in full.
         When ``budget_enabled`` is ``True``, pinned and high-importance memories
         are included up to ``budget_chars`` and remaining entries point to ``memory_search``.
         """
@@ -681,11 +587,8 @@ class MemoryStore:
                 entry = item.content.strip()
                 if not entry:
                     continue
-                if item.source_file is None:
-                    prefix = f"[{item.scope}" + (f":{item.key}" if item.key else "") + "] "
-                    blocks.append(prefix + entry)
-                else:
-                    blocks.append(entry)
+                prefix = f"[{item.scope}" + (f":{item.key}" if item.key else "") + "] "
+                blocks.append(prefix + entry)
             if not blocks:
                 return ""
             return "\n\n【用户记忆】\n" + "\n---\n".join(blocks) + "\n"
@@ -700,7 +603,7 @@ class MemoryStore:
                 prefix += f":{item.key}"
             prefix += "] "
             entry = item.content.strip()
-            block = prefix + entry if item.source_file is None else entry
+            block = prefix + entry
             projected = used + len(block) + (5 if selected else 0)
             if selected and projected > budget:
                 omitted += 1

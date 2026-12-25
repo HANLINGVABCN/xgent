@@ -26,22 +26,18 @@ async def main():
     ns['PromptFileManager'].set('agent_prompt_addon', 'BASE_FENCE\n')
     ns['PromptFileManager'].set('agent_toolcall_addon', 'BASE_NATIVE\n')
     ns['PromptFileManager'].set('agent_disabled_addon', 'BASE_DISABLED\n')
-    tick = chr(96) * 3
-    for directory, filename, marker in (
-        ('skill-public', 'secret-skill.md', 'PRIVATE_SKILL'),
-        ('skill-private', 'local-skill.md', 'LOCAL_SKILL'),
-        ('skill', 'legacy-skill.md', 'LEGACY_SKILL'),
+    for directory, slug, marker in (
+        ('skill-public', 'secret-skill', 'PRIVATE_SKILL'),
+        ('skill-private', 'local-skill', 'LOCAL_SKILL'),
     ):
-        path = Path(directory) / filename
+        path = Path(directory) / slug / 'SKILL.md'
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(tick+'!\n'+marker+'\n'+tick+'\nSKILL_BODY', encoding='utf-8')
-    memory = Path(ns['MEMORY_DIR']) / 'memory_secret.txt'
-    memory.parent.mkdir(parents=True, exist_ok=True)
-    memory.write_text('PRIVATE_MEMORY', encoding='utf-8')
+        path.write_text('---\nname: ' + slug + '\ndescription: ' + marker + '\n---\n\nSKILL_BODY', encoding='utf-8')
+    ns['save_user_memory']('PRIVATE_MEMORY', key='secret_mem', pinned=True, importance=5)
     with bind_conversation(parent):
         await db.record_global_message(1, 1, 'user_text', 'user', 'PARENT_OWN_HISTORY')
         before = ns['build_conversation_system_prompt'](True)
-        assert all(marker in before for marker in ('PRIVATE_SKILL','LOCAL_SKILL','LEGACY_SKILL','PRIVATE_MEMORY'))
+        assert all(marker in before for marker in ('PRIVATE_SKILL','LOCAL_SKILL','PRIVATE_MEMORY'))
     for cid in (child, grandchild):
         scope = await manager.resolve(cid)
         assert scope.owner_conversation_id
@@ -59,8 +55,8 @@ async def main():
                         prompt = ns['build_conversation_system_prompt'](enabled, notification_only=notification)
                 assert 'BASE_PERSONA' in prompt and 'BASE_GLOBAL' in prompt and '【对话附件】' in prompt
                 assert all(marker not in prompt for marker in (
-                    'PRIVATE_SKILL','LOCAL_SKILL','LEGACY_SKILL','PRIVATE_MEMORY',
-                    'secret-skill.md','local-skill.md','legacy-skill.md',
+                    'PRIVATE_SKILL','LOCAL_SKILL','PRIVATE_MEMORY',
+                    'secret-skill/SKILL.md','local-skill/SKILL.md',
                     '【用户记忆】','【技能查阅】','skill 公有目录','skill 私有目录',
                 )), prompt
                 if enabled and not notification:
@@ -69,8 +65,8 @@ async def main():
                     assert 'BASE_DISABLED' in prompt
             assert ns['build_skill_prompt_section']() == '' and ns['build_memory_prompt_section']() == ''
             # These readers are unchanged: the task only removes automatic injection.
-            assert 'SKILL_BODY' in ns['read_skill_text'](str(Path('skill-public/secret-skill.md').resolve()))
-            assert ns['read_memory_file']('memory_secret.txt') == 'PRIVATE_MEMORY'
+            assert 'SKILL_BODY' in ns['read_skill_text'](str(Path('skill-public/secret-skill/SKILL.md').resolve()))
+            assert ns['get_memory_store']().get_memory('secret_mem').content == 'PRIVATE_MEMORY'
             history = await db.get_conversation_messages(10)
             assert 'CHILD_OWN_HISTORY' in json.dumps(history) and 'PARENT_OWN_HISTORY' not in json.dumps(history)
             saved = conversation_snapshot()

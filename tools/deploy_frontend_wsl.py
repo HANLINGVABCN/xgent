@@ -22,7 +22,7 @@ paths = ['AGENTS.md', 'README.md', 'docs', 'xgent_app/webui', 'xgent_app/web_ser
          'xgent_app/telegram_chat.py', 'xgent_app/agent_history.py',
          'xgent_app/sections/shell_triggers.py',
          'xgent_app/sections/commands.py', 'xgent_app/sections/runtime.py',
-         'skill-public/trigger-x-protocol.md',
+         'skill-public/trigger-x-protocol/SKILL.md',
          'xgent_app/web_access.py', 'xgent_app/sections/callbacks.py', 'xgent_app/sections/ui.py', 'xgent_app/data_parts.py',
          'xgent_app/visual_pages.py', 'xgent_app/tool_calls.py',
          'xgent_app/generated_media.py', 'xgent_app/reply_presentation.py', 'xgent_app/telegram_rich.py', 'xgent_app/web_display.py',

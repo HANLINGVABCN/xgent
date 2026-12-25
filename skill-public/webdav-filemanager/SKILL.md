@@ -1,18 +1,21 @@
-```!
-WebDAV网盘技能：一键部署网页网盘及WebDAV服务。安装: sudo bash skill-public/script/webdav-filemanager/install.sh install。日常更新: sudo bash skill-public/script/webdav-filemanager/install.sh update (注意：日常更新严禁用install，否则会覆盖账号)。卸载: 传参数 uninstall。默认端口 8989。网页上传同名文件不覆盖。详细功能、常见故障排查请先 read 本文档全文。
-```
+---
+name: "webdav-filemanager"
+description: "WebDAV网盘技能：一键部署网页网盘及WebDAV服务。安装: sudo bash skill-public/webdav-filemanager/scripts/install.sh install。日常更新: sudo bash skill-public/webdav-filemanager/scripts/install.sh update (注意：日常更新严禁用install，否则会覆盖账号)。卸载: 传参数 uninstall。默认端口 8989。网页上传同名文件不覆盖。详细功能、常见故障排查请先 read 本文档全文。"
+triggers: ["webdav", "网盘", "文件管理器"]
+version: "1.0.0"
+---
 
 # 服务器网盘 + WebDAV + HTTP 测速文件管理器
 
-本文是 XGent for Telegram 项目内置 skill 文档，用于指导 Agent 模式在服务器上使用 `skill-public/script/webdav-filemanager/install.sh` 搭建一个带网页文件管理界面、WebDAV 协议支持和 HTTP 测速能力的私有网盘。
+本文是 XGent for Telegram 项目内置 skill 文档，用于指导 Agent 模式在服务器上使用 `skill-public/webdav-filemanager/scripts/install.sh` 搭建一个带网页文件管理界面、WebDAV 协议支持和 HTTP 测速能力的私有网盘。
 
 ## 1. 文件位置
 
 ```text
-skill/webdav-filemanager.md
-skill-public/script/webdav-filemanager/install.sh
-skill-public/script/webdav-filemanager/server.py
-skill-public/script/webdav-filemanager/index.html
+skill-public/webdav-filemanager/SKILL.md
+skill-public/webdav-filemanager/scripts/install.sh
+skill-public/webdav-filemanager/scripts/server.py
+skill-public/webdav-filemanager/scripts/index.html
 ```
 
 其中：
@@ -20,7 +23,7 @@ skill-public/script/webdav-filemanager/index.html
 - `install.sh`：一键安装、重新安装、更新、卸载脚本。
 - `server.py`：零依赖 Python 文件管理服务器，提供 Web UI API、统一下载流、远程下载、文本读写、临时下载链接、链接访问统计、链接回收站、测速文件自动清理、网页登录认证、改账号/密码、WebDAV 协议和压缩/解压 API。
 - `index.html`：网页文件管理器前端界面，包含传输中心、文件/文件夹上传、后台上传/下载任务、文本编辑页、链接管理页、设置页、创建文件夹/测速文件/文本文件、右键生成下载链接、右键压缩/解压等功能。
-- `webdav-filemanager.md`：当前 skill 说明文件。
+- `skill-public/webdav-filemanager/SKILL.md`：当前 skill 说明文件。
 
 ## 2. 基本定位
 
@@ -61,14 +64,14 @@ skill-public/script/webdav-filemanager/index.html
 在项目根目录执行：
 
 ```bash
-chmod +x skill-public/script/webdav-filemanager/install.sh
-sudo bash skill-public/script/webdav-filemanager/install.sh install
+chmod +x skill-public/webdav-filemanager/scripts/install.sh
+sudo bash skill-public/webdav-filemanager/scripts/install.sh install
 ```
 
 如果当前已经是 `root` 用户，可以去掉 `sudo`：
 
 ```bash
-bash skill-public/script/webdav-filemanager/install.sh install
+bash skill-public/webdav-filemanager/scripts/install.sh install
 ```
 
 脚本会交互式询问：
@@ -107,7 +110,7 @@ WebDAV：    http://服务器IP:8989/dav/
 不带参数运行脚本会进入菜单：
 
 ```bash
-sudo bash skill-public/script/webdav-filemanager/install.sh
+sudo bash skill-public/webdav-filemanager/scripts/install.sh
 ```
 
 菜单选项：
@@ -129,7 +132,7 @@ sudo bash skill-public/script/webdav-filemanager/install.sh
 **Agent 执行建议**：
 
 - 首次部署：选择选项 1（安装）。
-- 程序更新：选择选项 2（更新），或直接使用命令 `sudo bash skill-public/script/webdav-filemanager/install.sh update`。
+- 程序更新：选择选项 2（更新），或直接使用命令 `sudo bash skill-public/webdav-filemanager/scripts/install.sh update`。
 - 用户明确要求卸载：选择选项 3（卸载）。
 - 用户要求"重新配置端口/账号/目录"：选择选项 1（重新安装）。
 
@@ -138,13 +141,13 @@ sudo bash skill-public/script/webdav-filemanager/install.sh
 当项目里的 `server.py` 或 `index.html` 有新版本时，**不需要重新走安装问答，不需要重新输入端口、账号、密码**。直接执行：
 
 ```bash
-sudo bash skill-public/script/webdav-filemanager/install.sh update
+sudo bash skill-public/webdav-filemanager/scripts/install.sh update
 ```
 
 或者通过菜单模式选择选项 2：
 
 ```bash
-sudo bash skill-public/script/webdav-filemanager/install.sh
+sudo bash skill-public/webdav-filemanager/scripts/install.sh
 # 然后输入 2 选择"更新程序"
 ```
 
@@ -245,7 +248,7 @@ sudo bash skill-public/script/webdav-filemanager/install.sh
 卸载命令：
 
 ```bash
-sudo bash skill-public/script/webdav-filemanager/install.sh uninstall
+sudo bash skill-public/webdav-filemanager/scripts/install.sh uninstall
 ```
 
 卸载脚本会全面清理程序侧内容，并保留网盘文件根目录。会删除：
@@ -331,7 +334,7 @@ cat /etc/systemd/system/webdav-filemanager.service
 如果不想安装任何服务，也可以直接运行：
 
 ```bash
-python3 skill-public/script/webdav-filemanager/server.py -H 127.0.0.1 -p 8989 -r /data/files -a admin:你的密码
+python3 skill-public/webdav-filemanager/scripts/server.py -H 127.0.0.1 -p 8989 -r /data/files -a admin:你的密码
 ```
 
 参数说明：
@@ -347,7 +350,7 @@ python3 skill-public/script/webdav-filemanager/server.py -H 127.0.0.1 -p 8989 -r
 
 ```bash
 mkdir -p /data/files
-python3 skill-public/script/webdav-filemanager/server.py \
+python3 skill-public/webdav-filemanager/scripts/server.py \
   -H 127.0.0.1 \
   -p 8989 \
   -r /data/files \
@@ -480,7 +483,7 @@ http://服务器IP:端口/dav/
 
 1. 确认当前环境是 Linux VPS / 服务器。
 2. 确认有 root 或 sudo 权限。
-3. 确认 `skill-public/script/webdav-filemanager/` 下存在 `install.sh`、`server.py`、`index.html`。
+3. 确认 `skill-public/webdav-filemanager/scripts/` 下存在 `install.sh`、`server.py`、`index.html`。
 4. 运行安装命令。
 5. 按用户要求填写进程管理方式、端口、账号、密码、文件根目录。
 6. 安装完成后检查服务状态。
@@ -491,8 +494,8 @@ http://服务器IP:端口/dav/
 
 ```bash
 ls -lah skill-public/script/webdav-filemanager
-chmod +x skill-public/script/webdav-filemanager/install.sh
-sudo bash skill-public/script/webdav-filemanager/install.sh install
+chmod +x skill-public/webdav-filemanager/scripts/install.sh
+sudo bash skill-public/webdav-filemanager/scripts/install.sh install
 pm2 show webdav-filemanager
 # 或者 systemctl status webdav-filemanager --no-pager
 ```
@@ -510,7 +513,7 @@ pm2 show webdav-filemanager
 ```bash
 cd "<项目根目录绝对路径>"
 git pull  # 如果需要从 git 仓库拉取最新代码
-sudo bash skill-public/script/webdav-filemanager/install.sh update
+sudo bash skill-public/webdav-filemanager/scripts/install.sh update
 pm2 show webdav-filemanager
 # 或者 systemctl status webdav-filemanager --no-pager
 ```
@@ -532,7 +535,7 @@ pm2 show webdav-filemanager
 当用户要求”更改端口”、”修改账号”、”换个目录”、”重新配置”时，使用 `install` 命令：
 
 ```bash
-sudo bash skill-public/script/webdav-filemanager/install.sh install
+sudo bash skill-public/webdav-filemanager/scripts/install.sh install
 ```
 
 这会重新询问所有配置项，但**不会删除网盘文件根目录**（例如 `/data/files`）。
@@ -542,7 +545,7 @@ sudo bash skill-public/script/webdav-filemanager/install.sh install
 当用户明确要求”卸载网盘”、”删除 WebDAV”、”移除程序”时，使用 `uninstall` 命令：
 
 ```bash
-sudo bash skill-public/script/webdav-filemanager/install.sh uninstall
+sudo bash skill-public/webdav-filemanager/scripts/install.sh uninstall
 ```
 
 卸载会删除程序和服务，但**不会删除网盘文件根目录**。如果用户要求”连文件一起删除”，需要额外确认后再执行：
@@ -649,7 +652,7 @@ systemctl restart webdav-filemanager
 也可以重新运行安装脚本重新配置：
 
 ```bash
-sudo bash skill-public/script/webdav-filemanager/install.sh install
+sudo bash skill-public/webdav-filemanager/scripts/install.sh install
 ```
 
 ### 12.5 WebDAV 客户端无法连接

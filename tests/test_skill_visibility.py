@@ -4,22 +4,26 @@ from tests.test_external_sync import SectionsProbeMixin
 
 
 class SkillVisibilityTests(SectionsProbeMixin, unittest.TestCase):
-    def test_only_root_documents_enter_skill_index_and_prompt(self):
+    def test_only_standard_skill_md_bundles_enter_skill_index_and_prompt(self):
         result = self.run_probe(self.SECTIONS_PREAMBLE + r'''
 from pathlib import Path
-for key in ('SKILL_PUBLIC_DIR', 'SKILL_PRIVATE_DIR', 'SKILL_LEGACY_DIR'):
-    root = Path(ns[key]);root.mkdir(exist_ok=True)
-    (root / 'root.MD').write_text('```!\nROOT SUMMARY\n```', encoding='utf-8')
-    (root / '.hidden.md').write_text('hidden', encoding='utf-8')
-    (root / 'fake.md').mkdir()
-    folder = root / 'script' / 'helper';folder.mkdir(parents=True)
+for key in ('SKILL_PUBLIC_DIR', 'SKILL_PRIVATE_DIR'):
+    root = Path(ns[key]); root.mkdir(exist_ok=True)
+    # Standard bundle enters index
+    pkg = root / 'root-skill'; pkg.mkdir(exist_ok=True)
+    (pkg / 'SKILL.md').write_text('---\nname: root-skill\ndescription: ROOT SUMMARY\n---\n\nBODY', encoding='utf-8')
+    # Legacy flat files & hidden folders are ignored
+    (root / 'legacy.md').write_text('```!\nLEGACY\n```', encoding='utf-8')
+    (root / '.hidden').mkdir(exist_ok=True)
+    (root / '.hidden' / 'SKILL.md').write_text('---\ndescription: hidden\n---', encoding='utf-8')
+    folder = pkg / 'scripts'; folder.mkdir(parents=True, exist_ok=True)
     (folder / '01-guide.md').write_text('AUXILIARY CONTENT', encoding='utf-8')
 files = ns['list_skill_files']()
 prompt = ns['build_skill_prompt_section']()
-print(json.dumps({'files': files, 'clean': '01-guide' not in prompt and '无简介' not in prompt,
+print(json.dumps({'files': files, 'clean': '01-guide' not in prompt and 'LEGACY' not in prompt and '无简介' not in prompt,
                   'aux_readable': ns['read_skill_text'](str(folder / '01-guide.md')) == 'AUXILIARY CONTENT'}))
 ''')
-        self.assertEqual(['private/root.MD', 'root.MD', 'root.MD'], result['files'])
+        self.assertEqual(['private/root-skill/SKILL.md', 'root-skill/SKILL.md'], result['files'])
         self.assertTrue(result['clean'] and result['aux_readable'])
 
     def test_state_change_is_atomic_and_preserves_other_skills(self):
@@ -33,26 +37,27 @@ async def main():
     db = await ns['BotMemoryDB'].get_instance()
     root = Path('skill-public')
     root.mkdir(exist_ok=True)
-    for name in ('one.md', 'two.md'):
-        (root / name).write_text('```!\nSUMMARY\n```', encoding='utf-8')
-    await asyncio.gather(ns['save_skill_state']('one.md', 'disabled'), ns['save_skill_state']('two.md', 'hidden'))
-    assert ns['get_skill_state']('one.md') == 'disabled'
-    assert ns['get_skill_state']('two.md') == 'hidden'
+    for slug in ('one', 'two'):
+        (root / slug).mkdir(exist_ok=True)
+        (root / slug / 'SKILL.md').write_text('---\nname: ' + slug + '\ndescription: SUMMARY\n---\n', encoding='utf-8')
+    await asyncio.gather(ns['save_skill_state']('one/SKILL.md', 'disabled'), ns['save_skill_state']('two/SKILL.md', 'hidden'))
+    assert ns['get_skill_state']('one/SKILL.md') == 'disabled'
+    assert ns['get_skill_state']('two/SKILL.md') == 'hidden'
     conn = await db._get_writer_conn()
     async def fail_after_first_write(sql, values):
         await conn.execute(sql, values[0])
         raise OSError('fixture write failure')
     with patch.object(conn, 'executemany', fail_after_first_write):
         try:
-            await ns['save_skill_state']('one.md', 'enabled')
+            await ns['save_skill_state']('one/SKILL.md', 'enabled')
         except OSError:
             pass
         else:
             raise AssertionError('write failure swallowed')
-    assert ns['get_skill_state']('one.md') == 'disabled'
-    assert await db.get_config_fresh('disabled_skills') == ['one.md']
-    assert await db.get_config_fresh('hidden_skills') == ['two.md']
-    for path, state in (('missing.md', 'enabled'), ('one.md', 'invalid')):
+    assert ns['get_skill_state']('one/SKILL.md') == 'disabled'
+    assert await db.get_config_fresh('disabled_skills') == ['one/SKILL.md']
+    assert await db.get_config_fresh('hidden_skills') == ['two/SKILL.md']
+    for path, state in (('missing/SKILL.md', 'enabled'), ('one/SKILL.md', 'invalid')):
         try:
             await ns['save_skill_state'](path, state)
         except ValueError:
@@ -60,8 +65,8 @@ async def main():
         else:
             raise AssertionError('invalid state accepted')
     await ns['UserDataManager']._load_from_db()
-    assert ns['get_skill_state']('one.md') == 'disabled'
-    assert ns['get_skill_state']('two.md') == 'hidden'
+    assert ns['get_skill_state']('one/SKILL.md') == 'disabled'
+    assert ns['get_skill_state']('two/SKILL.md') == 'hidden'
     await db.close()
     print(json.dumps({'atomic': True, 'restart': True, 'validation': True}))
 
@@ -82,11 +87,13 @@ async def main():
     public, private = Path('skill-public'), Path('skill-private')
     public.mkdir(exist_ok=True)
     private.mkdir(exist_ok=True)
-    long_name = '\u957f\u6587\u4ef6\u540d' * 12 + '.md'
-    files = ['first.md', long_name, 'private/local.md']
+    long_slug = '\u957f\u6587\u4ef6\u540d' * 12
+    long_name = long_slug + '/SKILL.md'
+    files = ['first/SKILL.md', long_name, 'private/local/SKILL.md']
     for index, relative in enumerate(files):
-        path = private / 'local.md' if relative.startswith('private/') else public / relative
-        path.write_text('```!\nSUMMARY-' + str(index) + '\n```\nPRIVATE-BODY', encoding='utf-8')
+        path = (private / 'local' / 'SKILL.md') if relative.startswith('private/') else (public / relative)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text('---\ndescription: SUMMARY-' + str(index) + '\n---\n\nPRIVATE-BODY', encoding='utf-8')
     full = ns['build_skill_prompt_section']()
     assert all(f'SUMMARY-{i}' in full for i in range(3)) and 'PRIVATE-BODY' not in full
     await ns['_web_write_setting']('disabled_skills', files)
@@ -114,7 +121,7 @@ async def main():
     for state in ('enabled', 'disabled', 'hidden', 'enabled'):
         keyboard = ns['get_skills_menu']().inline_keyboard
         callback = next(row[0].callback_data for row in keyboard[:-1]
-                        if long_name in ns['CallbackDataStore'].get(row[0].callback_data))
+                        if long_name.replace('/', '|') in ns['CallbackDataStore'].get(row[0].callback_data))
         update, context, _ = build_web_callback_objects(1, WebOutbox(), callback, 1)
         await ns['handle_button_click'](update, context)
         assert ns['get_skill_state'](long_name) == state

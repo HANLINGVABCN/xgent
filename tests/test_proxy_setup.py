@@ -9,7 +9,7 @@ import pytest
 
 
 ROOT = Path(__file__).resolve().parents[1]
-SCRIPT = ROOT / "skill-public/script/proxy-setup/proxy_setup.sh"
+SCRIPT = ROOT / "skill-public/proxy-setup/scripts/proxy_setup.sh"
 
 
 @pytest.fixture(scope="module")

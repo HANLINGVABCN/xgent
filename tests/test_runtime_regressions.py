@@ -99,9 +99,9 @@ class CICheckTests(unittest.TestCase):
     def test_compile_targets_and_shell_scripts_exist(self):
         workflow = yaml.safe_load((ROOT / '.github/workflows/tests.yml').read_text(encoding='utf-8'))
         commands = [s.get('run', '') for s in workflow['jobs']['test']['steps']]
-        compile_cmd = next(c for c in commands if 'compileall' in c and 'skill-public/script' in c)
-        self.assertIn('test -d skill-public/script', compile_cmd)
-        self.assertTrue((ROOT / 'skill-public/script').is_dir())
+        compile_cmd = next(c for c in commands if 'compileall' in c and 'skill-public' in c)
+        self.assertIn('test -d skill-public', compile_cmd)
+        self.assertTrue((ROOT / 'skill-public').is_dir())
         shell_cmd = next(c for c in commands if 'bash -n' in c)
         self.assertIn('bash -n "$script"', shell_cmd)
         self.assertIn('test -f "$script"', shell_cmd)

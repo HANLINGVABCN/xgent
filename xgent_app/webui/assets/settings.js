@@ -161,7 +161,7 @@ export async function settingsView({logout,boot,state,render,dialog,closeDialog,
       "auto_micro_compact":"默认关闭。开启后在接近上下文窗口 72% 时零模型开销折叠早期超大工具输出（保留原输出文件路径与近期轮次）。",
       "auto_full_compress":"默认关闭。开启后在接近模型窗口 85% 时自动静默摘要压缩上下文并续接；关闭时永不私自触发压缩。",
       "openai_prompt_cache":"默认关闭。开启后向 OpenAI Chat Completions 附加稳定 prompt_cache_key（不支持的代理会自动剥离重试）。",
-      "memory_budget_enabled":"默认关闭（全量注入全部已有 memory/*.txt 与结构化记忆，零丢失）。仅在记忆极多需省 Token 时手动开启上限裁剪。",
+      "memory_budget_enabled":"默认关闭（全量注入全部结构化长期记忆）。仅在记忆条数极多需省 Token 时手动开启上限裁剪。",
       "memory_hot_budget_chars":"仅在开启「热记忆字符上限裁剪」后生效（200–50000 字符），超出条目自动转为按需 memory_search 检索。",
       "auto_memory_extract":"默认关闭。开启后每轮对话结束将在后台静默提炼长期偏好写入结构化记忆（自动过滤密钥）。",
       "agent_mode":"允许 Agent 按现有权限执行工具。",
@@ -206,7 +206,7 @@ export async function settingsView({logout,boot,state,render,dialog,closeDialog,
         sheetSection('回复与上下文',null,...g1.map(s=>settingRow(s,settings,notes))),
         sheetSection('报错自动重试',null,...g2.map(s=>settingRow(s,settings,notes))),
         sheetSection('上下文压缩与缓存（默认关闭）','全部由你手动决定是否开启；关闭状态绝不会自动裁剪或自动压缩你的上下文。',...g3.map(s=>settingRow(s,settings,notes))),
-        sheetSection('长期记忆控制（默认全量保留）','原有 memory/*.txt 文件保持原样不改动，默认全量注入不裁剪；按需可开启上限或自动提炼。',...g4.map(s=>settingRow(s,settings,notes)),saveFoot),
+        sheetSection('长期记忆控制（默认全量保留）','基于 SQLite + FTS5 结构化存储，默认全量注入不裁剪；按需可开启热记忆上限或自动提炼。',...g4.map(s=>settingRow(s,settings,notes)),saveFoot),
         feedback
       );
     }

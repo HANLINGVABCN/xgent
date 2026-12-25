@@ -1,12 +1,9 @@
-```!
-后台助手：把独立任务发到当前对话下面的子对话，主对话继续处理；完成后 trigger 自动带回真实结果并唤醒父对话。不需要 Web 或 Telegram。
-从真实项目根目录，用当前模式的命令执行工具调用：
-- 派发：`python3 skill-public/script/background-assistant/background_assistant.py delegate --name '任务名' --message '任务正文和必要背景'`
-- 查看：`python3 xgent_conversation.py status --request-id 原请求ID`
-- 取消：`python3 xgent_conversation.py cancel --request-id 原请求ID`
-长任务把 `--message` 改为 `--message-file 'UTF-8文件路径'`；复用子对话加 `--conversation 子对话ID`；父对话默认从执行环境取得，手动指定加 `--parent 父对话ID`。重试派发复用原 `--request-id`，避免重复创建或执行。
-派发立即返回请求 ID、子对话 ID 和 trigger ID，只表示已登记。主对话继续工作，不轮询或睡眠等待；真正完成后由后台 trigger 回传，等待表单填写不算完成。按回传的实际状态、原始错误和文件路径处理结果。
-```
+---
+name: "background-assistant"
+description: "后台助手：把独立任务发到当前对话下面的子对话，主对话继续处理；完成后 trigger 自动带回真实结果并唤醒父对话。不需要 Web 或 Telegram。 从真实项目根目录，用当前模式的命令执行工具调用： - 派发：`python3 skill-public/background-assistant/scripts/background_assistant.py delegate --name '任务名' --message '任务正文和必要背景'` - 查看：`python3 xgent_conversation.py status --request-id 原请求ID` - 取消：`python3 xgent_conversation.py cancel --request-id 原请求ID` 长任务把 `--message` 改为 `--message-file 'UTF-8文件路径'`；复用子对话加 `--conversation 子对话ID`；父对话默认从执行环境取得，手动指定加 `--parent 父对话ID`。重试派发复用原 `--request-id`，避免重复创建或执行。 派发立即返回请求 ID、子对话 ID 和 trigger ID，只表示已登记。主对话继续工作，不轮询或睡眠等待；真正完成后由后台 trigger 回传，等待表单填写不算完成。按回传的实际状态、原始错误和文件路径处理结果。"
+triggers: ["background-assistant", "后台助手", "子对话", "delegate"]
+version: "1.0.0"
+---
 
 # 后台助手
 
@@ -49,19 +46,19 @@
 例如独立核对依赖：
 
 ```sh
-python3 skill-public/script/background-assistant/background_assistant.py delegate --name '依赖核对' --message '核对 requirements.txt 的依赖兼容性，列出真实检查结果、失败原文和需要修改的项。'
+python3 skill-public/background-assistant/scripts/background_assistant.py delegate --name '依赖核对' --message '核对 requirements.txt 的依赖兼容性，列出真实检查结果、失败原文和需要修改的项。'
 ```
 
 长任务先保存为 UTF-8 文件，再提交文件内容：
 
 ```sh
-python3 skill-public/script/background-assistant/background_assistant.py delegate --name '资料整理' --message-file 'workspace/task.txt' --request-id task-review-01
+python3 skill-public/background-assistant/scripts/background_assistant.py delegate --name '资料整理' --message-file 'workspace/task.txt' --request-id task-review-01
 ```
 
 向已存在的子对话继续提问：
 
 ```sh
-python3 skill-public/script/background-assistant/background_assistant.py delegate --conversation 子对话ID --message '根据刚才的结果继续核对这一项，并给出证据。'
+python3 skill-public/background-assistant/scripts/background_assistant.py delegate --conversation 子对话ID --message '根据刚才的结果继续核对这一项，并给出证据。'
 ```
 
 需要在同一父对话下安排多项独立工作时，分别调用 `delegate`，为每项工作保存自己的请求 ID。它们按主服务现有队列与运行规则处理，本技能没有额外建立另一套执行器。
@@ -147,7 +144,7 @@ python3 xgent_conversation.py cancel --request-id 实际请求ID
 
 ```sh
 python3 xgent_conversation.py list
-python3 skill-public/script/background-assistant/background_assistant.py delegate --help
+python3 skill-public/background-assistant/scripts/background_assistant.py delegate --help
 ```
 
 ## 子对话、通用命令与技能开关

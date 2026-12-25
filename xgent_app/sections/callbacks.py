@@ -712,40 +712,38 @@ async def _handle_memory_and_modes_callback(update: Update, context: ContextType
         if not buffer:
             await query.answer("⚠️ 还没有输入任何内容", show_alert=True)
             return
-        filename = save_memory_file(buffer)
+        item = save_user_memory(buffer, pinned=True, importance=4)
         UserDataManager.set('state', BotState.IDLE)
         UserDataManager.set('memory_buffer', "")
         await GlobalRecorder.record_system_op(
             "添加用户记忆",
-            {"filename": filename, "chars": len(buffer)}
+            {"id": item.id, "key": item.key, "chars": len(buffer)}
         )
         await query.message.reply_text(
-            f"✅ 已保存 1 条记忆（{len(buffer)} 字），已立即拼入 system prompt。",
+            f"✅ 已保存 1 条结构化记忆（{len(buffer)} 字），已写入 FTS5 记忆库并立即生效。",
             reply_markup=get_memory_menu()
         )
 
         # 记录到上下文，让 AI 知道用户添加了记忆
         await GlobalRecorder.record_system_message(
-            f"✅ 已成功添加 1 条用户记忆（{len(buffer)} 字）到 system prompt。",
+            f"✅ 已成功添加 1 条用户记忆（{len(buffer)} 字）到结构化记忆库。",
             query.message.chat.id
         )
 
     elif data == "act_list_memory":
-        files = list_memory_files()
-        if not files:
+        items = list_memory_items()
+        if not items:
             await query.answer("暂无记忆", show_alert=True)
             return
-        # 完整列出每条内容（每条之间用分隔线）
         lines = []
-        for idx, filename in enumerate(files, start=1):
-            content = read_memory_file(filename).strip()
-            lines.append(f"#{idx} [{filename}]\n{safe_text(content)}")
+        for idx, item in enumerate(items, start=1):
+            meta = f"{item.scope}{' · 置顶' if item.pinned else ''}{' · key:' + item.key if item.key else ''}"
+            lines.append(f"#{idx} [{meta}]\n{safe_text(item.content.strip())}")
         full_text = "\n\n━━━━━━━━\n\n".join(lines)
-        # Telegram 单条消息 4096 字符上限，超长则分段发送
         MAX_MSG = 3800
         chunks = [full_text[i:i + MAX_MSG] for i in range(0, len(full_text), MAX_MSG)] if full_text else ["（空）"]
         await query.message.reply_text(
-            f"📋 <b>全部记忆（共 {len(files)} 条）</b>",
+            f"📋 <b>全部结构化记忆（共 {len(items)} 条）</b>",
             parse_mode=constants.ParseMode.HTML
         )
         for chunk in chunks:
@@ -762,8 +760,8 @@ async def _handle_memory_and_modes_callback(update: Update, context: ContextType
     elif data.startswith("act_delete_memory_menu:"):
         page_str = data.split(":", 1)[1]
         page = int(page_str) if page_str.isdigit() else 1
-        files = list_memory_files()
-        if not files:
+        items = list_memory_items()
+        if not items:
             await query.answer("暂无记忆，无法删除", show_alert=True)
             return
         await query.message.edit_text(
@@ -773,25 +771,23 @@ async def _handle_memory_and_modes_callback(update: Update, context: ContextType
         )
 
     elif data.startswith("act_delete_memory:"):
-        filename = data.split(":", 1)[1]
-        ok = delete_memory_file(filename)
+        ident = data.split(":", 1)[1]
+        ok = delete_user_memory(ident)
         if ok:
             await GlobalRecorder.record_system_op(
                 "删除用户记忆",
-                {"filename": filename}
+                {"id": ident}
             )
-            await query.answer(f"已删除: {filename}", show_alert=False)
+            await query.answer(f"已删除: {ident}", show_alert=False)
 
-            # 记录到上下文
             await GlobalRecorder.record_system_message(
-                f"✅ 已成功删除 1 条用户记忆（文件：{filename}）。",
+                f"✅ 已成功删除 1 条结构化用户记忆（ID：{ident}）。",
                 query.message.chat.id
             )
         else:
-            await query.answer("删除失败：文件不存在", show_alert=True)
-        # 回到删除菜单或记忆主页
-        files = list_memory_files()
-        if not files:
+            await query.answer("删除失败：记忆不存在", show_alert=True)
+        items = list_memory_items()
+        if not items:
             await query.message.edit_text(
                 build_memory_menu_text("记忆管理（已无记忆）"),
                 reply_markup=get_memory_menu(),
@@ -805,8 +801,8 @@ async def _handle_memory_and_modes_callback(update: Update, context: ContextType
             )
 
     elif data == "confirm_clear_user_memory":
-        files = list_memory_files()
-        if not files:
+        items = list_memory_items()
+        if not items:
             await query.answer("暂无记忆", show_alert=True)
             return
         kb = InlineKeyboardMarkup([
@@ -814,8 +810,8 @@ async def _handle_memory_and_modes_callback(update: Update, context: ContextType
             [InlineKeyboardButton("🔙 返回", callback_data="menu_memory")]
         ])
         await query.message.edit_text(
-            f"⚠️ <b>确认清空全部 {len(files)} 条记忆？</b>\n\n"
-            "清空后不可恢复，且记忆会立即从 system prompt 移除。",
+            f"⚠️ <b>确认清空全部 {len(items)} 条结构化记忆？</b>\n\n"
+            "清空后不可恢复，且记忆会立即从记忆库和 system prompt 移除。",
             reply_markup=kb,
             parse_mode=constants.ParseMode.HTML
         )

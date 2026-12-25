@@ -19,8 +19,8 @@ def text(path):
 class PromptConsistencyTests(unittest.TestCase):
     def test_every_documented_executable_example_uses_the_current_parser(self):
         types = set()
-        for path in ("prompts/agent_addon.txt", "skill-public/bot-system.md",
-                     "skill-public/trigger-x-protocol.md"):
+        for path in ("prompts/agent_addon.txt", "skill-public/bot-system/SKILL.md",
+                     "skill-public/trigger-x-protocol/SKILL.md"):
             with self.subTest(path=path):
                 source = text(path)
                 examples = [line for line in source.splitlines()
@@ -34,7 +34,7 @@ class PromptConsistencyTests(unittest.TestCase):
                          "file", "file_base64", "sendfile", "media", "search", "fetch", "ask", "over"} <= types)
 
     def test_trigger_is_documented_as_cli_not_as_a_legacy_protocol(self):
-        source = text("skill-public/bot-system.md")
+        source = text("skill-public/bot-system/SKILL.md")
         for command in ("trigger add --cmd", "trigger show", "trigger kill <id>", "trigger kill-all"):
             self.assertIn(command, source)
         for obsolete in ("trigger:show", "trigger:kill:", "#@summary", "file:/path <<EOF"):
@@ -46,8 +46,8 @@ class PromptConsistencyTests(unittest.TestCase):
             self.assertEqual([], ProtocolParser.extract_protocol_blocks(legacy))
 
     def test_trigger_concurrency_description_is_consistent_in_prompt_and_skill_summary(self):
-        for path in ("prompts/agent_addon.txt", "skill-public/trigger-x-protocol.md",
-                     "skill-public/bot-system.md"):
+        for path in ("prompts/agent_addon.txt", "skill-public/trigger-x-protocol/SKILL.md",
+                     "skill-public/bot-system/SKILL.md"):
             with self.subTest(path=path):
                 source = text(path)
                 self.assertNotIn("有界并发", source)
@@ -60,34 +60,28 @@ class PromptConsistencyTests(unittest.TestCase):
         for clause in ("工具结果留存", "关闭只影响之后", "不删除已经留存", "实际回传", "历史", "最新版本"):
             self.assertIn(clause, source)
         self.assertIn("不等于把所有文件或命令日志全文", source)
-        loader = text("skill-public/skill-loader.md")
+        loader = text("skill-public/skill-loader/SKILL.md")
         self.assertIn("readx_persist_context", loader)
         self.assertIn("When enabled", loader)
         self.assertIn("When disabled", loader)
         self.assertIn("unread rest of the file", loader)
         self.assertNotIn("does not make its complete text persistent", loader)
-        creator = text("skill-public/skill-creator.md")
+        creator = text("skill-public/skill-creator/SKILL.md")
         self.assertIn("未读取的正文不会自动占用", creator)
         self.assertIn("开启工具结果留存", creator)
         self.assertIn("真实绝对路径", creator)
 
-    def test_summary_documentation_matches_scanning_multiple_nonleading_blocks(self):
-        source = text("xgent_app/sections/services.py")
-        module = ast.parse(source)
-        function = next(n for n in module.body if isinstance(n, ast.FunctionDef)
-                        and n.name == "extract_skill_summary_blocks")
-        env = {"re": re, "SKILL_SUMMARY_BLOCK_TAG": "!"}
-        exec(compile(ast.Module(body=[function], type_ignores=[]), "<skill-summary-parser>", "exec"), env)
-        summary = env["extract_skill_summary_blocks"](
-            "introduction\n```!\nFIRST\n```\nbody\n```!\nSECOND\n```\n"
-            "````text\n```!\nEXAMPLE-ONLY\n```\n````\n")
-        self.assertEqual("FIRST SECOND", summary)
-        creator = text("skill-public/skill-creator.md")
-        self.assertIn("全部有效且闭合", creator)
-        self.assertNotIn("只有文件最开头", creator)
+    def test_summary_documentation_matches_standard_skill_md_frontmatter(self):
+        from xgent_app.skill_standard import parse_skill_frontmatter
+        meta, body = parse_skill_frontmatter("---\nname: demo\ndescription: DEMO DESC\n---\n\n# Body\n")
+        self.assertEqual("DEMO DESC", meta["description"])
+        self.assertIn("# Body", body)
+        creator = text("skill-public/skill-creator/SKILL.md")
+        self.assertIn("YAML Frontmatter", creator)
+        self.assertNotIn("```!", creator)
 
     def test_system_guide_covers_file_priority_current_directories_and_compression(self):
-        source = text("skill-public/bot-system.md")
+        source = text("skill-public/bot-system/SKILL.md")
         for clause in ("文件优先", "非空内容", "回退", "不必重启", "skill-public/", "skill-private/",
                        "有效模型消息条数", "model_context", "readx_persist_context", "compression.txt",
                        "原生附件", "事务提交后替换原历史", "只增加系统失败提示", "当前压缩指令"):
@@ -111,8 +105,8 @@ class PromptConsistencyTests(unittest.TestCase):
         for channel in ("Telegram", "Web", "CLI/TUI"):
             self.assertIn(channel, global_prompt)
         self.assertNotIn("运行环境：Telegram 私人机器人", global_prompt)
-        memory = text("skill-public/memory.md")
-        for clause in ("当前模式的文件创建工具", "真实路径", "Agent 关闭时不得", "压缩请求不额外注入"):
+        memory = text("skill-public/memory/SKILL.md")
+        for clause in ("memory_upsert", "memory_search", "Agent 关闭时不得", "压缩请求不额外注入"):
             self.assertIn(clause, memory)
         self.assertNotIn('BEGIN/END 标记', memory)
 

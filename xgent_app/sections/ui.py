@@ -358,7 +358,8 @@ def get_skills_menu():
 
     rows = []
     for rel_path in skill_files:
-        label = os.path.splitext(os.path.basename(rel_path))[0]
+        parts = rel_path.strip("/").split("/")
+        label = parts[-2] if len(parts) >= 2 and parts[-1] == "SKILL.md" else os.path.splitext(parts[-1])[0]
         is_private = rel_path.startswith("private/")
         status_icon, state_label, next_state = states[get_skill_state(rel_path)]
         source_icon = "🔒" if is_private else "📦"
@@ -709,50 +710,49 @@ def get_memory_menu():
 
 
 def build_memory_menu_text(title: str = "记忆管理") -> str:
-    """记忆管理界面文案：显示条数 + 前 N 条预览。"""
-    files = list_memory_files()
+    """记忆管理界面文案：直接展示 SQLite + FTS5 结构化记忆。"""
+    items = list_memory_items()
+    pinned_count = sum(1 for item in items if item.pinned)
     preview_parts = []
-    for idx, filename in enumerate(files[:10], start=1):
-        content = read_memory_file(filename).strip()
-        # 单行预览，过长截断
-        one_line = ' '.join(content.split())
-        if len(one_line) > 50:
-            one_line = one_line[:50] + '…'
-        preview_parts.append(f"{idx}. {safe_text(one_line)}")
+    for idx, item in enumerate(items[:10], start=1):
+        label = f"[{'置顶' if item.pinned else '检索'}{':' + item.key if item.key else ''}] "
+        one_line = ' '.join(item.content.split())
+        if len(one_line) > 46:
+            one_line = one_line[:46] + '…'
+        preview_parts.append(f"{idx}. {safe_text(label + one_line)}")
     if not preview_parts:
         preview = "（暂无记忆）"
     else:
         preview = '\n'.join(preview_parts)
-        if len(files) > 10:
-            preview += f"\n... 还有 {len(files) - 10} 条"
+        if len(items) > 10:
+            preview += f"\n... 还有 {len(items) - 10} 条"
     return (
         f"🧠 <b>{safe_text(title)}</b>\n"
         "━━━━━━━━━━━━━━\n"
-        f"当前记忆: <b>{len(files)} 条</b>\n"
-        f"存储位置: <code>{safe_text(to_display_path(MEMORY_DIR))}</code>\n\n"
+        f"当前记忆: <b>{len(items)} 条</b>（置顶 {pinned_count} / 检索 {len(items) - pinned_count}）\n"
+        f"存储引擎: <code>SQLite + FTS5</code>\n\n"
         f"<pre>{preview}</pre>\n\n"
-        "每条记忆无长度限制，可分段发送（自动拼接为一条）后保存。\n"
-        "保存后立即拼入 system prompt，无需重启。"
+        "每条记忆无长度限制，可分段发送（自动拼接为一条）后写入结构化记忆库。\n"
+        "保存后立即生效，无需重启。"
     )
 
 
 def get_memory_delete_keyboard(page: int) -> InlineKeyboardMarkup:
     """单条删除分页键盘：每页 8 条，带翻页。"""
-    files = list_memory_files()
+    items = list_memory_items()
     PER_PAGE = 8
-    total_pages = max(1, math.ceil(len(files) / PER_PAGE))
+    total_pages = max(1, math.ceil(len(items) / PER_PAGE))
     page = max(1, min(page, total_pages))
-    page_files = files[(page - 1) * PER_PAGE: page * PER_PAGE]
+    page_items = items[(page - 1) * PER_PAGE: page * PER_PAGE]
     base_index = (page - 1) * PER_PAGE
     rows = []
-    for offset, filename in enumerate(page_files):
+    for offset, item in enumerate(page_items):
         idx = base_index + offset + 1
-        content = read_memory_file(filename).strip()
-        one_line = ' '.join(content.split())
+        prefix = f"{item.key}: " if item.key else ""
+        one_line = ' '.join((prefix + item.content).split())
         if len(one_line) > 40:
             one_line = one_line[:40] + '…'
-        # 文件名经 CallbackDataStore 处理，避免超长或特殊字符问题
-        cb = CallbackDataStore.store(f"act_delete_memory:{filename}")
+        cb = CallbackDataStore.store(f"act_delete_memory:{item.id}")
         rows.append([InlineKeyboardButton(f"🗑️ #{idx} {one_line}", callback_data=cb)])
     rows.append([
         InlineKeyboardButton("◀️", callback_data=f"act_delete_memory_menu:{max(1, page - 1)}"),

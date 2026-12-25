@@ -179,10 +179,11 @@ async def exercise(root):
 def test_shipped_skill_summaries_do_not_reintroduce_fence_only_instructions():
     result = run_in_app('''from pathlib import Path
 import re
-summary='\\n'.join(bot.extract_skill_summary_blocks(path.read_text(encoding='utf-8'))
-                  for path in (Path(bot.PROJECT_ROOT)/'skill-public').glob('*.md'))
+from xgent_app.skill_standard import parse_skill_frontmatter
+summary='\\n'.join(str(parse_skill_frontmatter(path.read_text(encoding='utf-8'))[0].get('description',''))
+                  for path in (Path(bot.PROJECT_ROOT)/'skill-public').glob('*/SKILL.md'))
 assert not re.search(r'\\b(?:run|shell|stdin|shellkill|read|grep|intel|edit|file|sendfile|media|ask|over)-x\\b',summary)
 assert 'BEGIN/END 标记' not in summary
-assert '用户明确要求“记住”' in summary and 'trigger' in summary
+assert 'memory_upsert' in summary and 'trigger' in summary
 print(json.dumps({'mode_neutral_summaries':True}))''')
     assert result['mode_neutral_summaries']

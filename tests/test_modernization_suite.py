@@ -64,11 +64,11 @@ from xgent_app.tool_calls import ToolSession, definitions, operation
 def test_memory_store_upsert_conflict_resolution_search_ttl_and_hot_budget(tmp_path):
     mem_dir = tmp_path / "memory"
     mem_dir.mkdir()
-    (mem_dir / "legacy_pref.txt").write_text("默认使用台湾家宽代理节点", encoding="utf-8")
+    # Flat .txt files are completely ignored now — pure SQLite + FTS5 store only
+    (mem_dir / "ignored_legacy.txt").write_text("不应被自动桥接的旧文本", encoding="utf-8")
 
     store = MemoryStore(mem_dir)
-    stats = store.sync_legacy_txt_files()
-    assert stats["imported"] == 1
+    assert store.list_memories() == []
 
     # Key-based conflict resolution: same key updates instead of duplicating
     act1, item1 = store.upsert_memory(
@@ -99,20 +99,18 @@ def test_memory_store_upsert_conflict_resolution_search_ttl_and_hot_budget(tmp_p
     purged = store.purge_expired(now=time.time() + 10.0)
     assert purged == 1
 
-    # FTS5 / hybrid ranked search finds both structured & bridged legacy txt memories
+    # FTS5 / hybrid ranked search finds structured memories cleanly
     hits = store.search_memories("cloudnium-lax")
     assert hits and hits[0].key == "build_node"
-    legacy_hits = store.search_memories("台湾家宽")
-    assert legacy_hits and legacy_hits[0].source_file == "legacy_pref.txt"
+    assert store.search_memories("不应被自动桥接") == []
 
-    # Hot budget disabled (DEFAULT): injects ALL memories with ZERO truncation (protects existing live instances)
+    # Hot budget disabled (DEFAULT): injects ALL structured memories with ZERO truncation
     for i in range(15):
         store.upsert_memory(f"长期项目约束记录编号_{i}：" + ("详细规范内容" * 30), key=f"rule_{i}", scope="project", importance=2)
     full_prompt = store.render_hot_memory_prompt(budget_chars=600, budget_enabled=False)
     assert "【用户记忆】" in full_prompt
     assert "memory_search" not in full_prompt
     assert "长期项目约束记录编号_14" in full_prompt
-    assert "默认使用台湾家宽代理节点" in full_prompt
 
     # Hot budget enabled (opt-in): strictly caps injected system prompt size
     hot = store.render_hot_memory_prompt(budget_chars=600, budget_enabled=True)
@@ -124,10 +122,12 @@ def test_memory_store_upsert_conflict_resolution_search_ttl_and_hot_budget(tmp_p
     upd = store.update_memory_meta("rule_0", pinned=True, importance=5, scope="global")
     assert upd is not None and upd.pinned is True and upd.importance == 5 and upd.scope == "global"
 
-    # Delete removes both structured entry and bridged legacy file
+    # Delete & clear_all work cleanly
     removed = store.delete_memory("build_node")
     assert removed is not None and removed.id == item1.id
     assert store.delete_memory("build_node") is None
+    assert store.clear_all_memories() >= 15
+    assert store.list_memories() == []
 
 
 def test_episodic_recall_conversation_history(tmp_path):
@@ -160,13 +160,13 @@ def test_episodic_recall_conversation_history(tmp_path):
 # 2. Open Agent Skills Standard (SKILL.md)
 # =========================================================================
 
-def test_standard_skill_md_and_legacy_coexistence(tmp_path):
+def test_standard_skill_md_only_discovery_and_load(tmp_path):
     pub = tmp_path / "skill-public"
     priv = tmp_path / "skill-private"
     pub.mkdir()
     priv.mkdir()
 
-    # Legacy flat skill
+    # Flat legacy .md files are completely ignored
     (pub / "legacy.md").write_text("```!\n传统技能简介\n```\n\n正文内容", encoding="utf-8")
 
     # Standard directory skill bundle
@@ -182,14 +182,14 @@ def test_standard_skill_md_and_legacy_coexistence(tmp_path):
 
     dirs = [(pub, ""), (priv, "private/")]
     found = discover_skills(dirs)
-    assert len(found) == 2
-    by_name = {s.name: s for s in found}
-    assert by_name["legacy"].format == "legacy"
-    assert by_name["cpa-updater"].format == "standard"
-    assert by_name["cpa-updater"].logical_path == "private/cpa-updater/SKILL.md"
-    assert by_name["cpa-updater"].allowed_tools == ["exec_command", "read_file"]
-    assert len(by_name["cpa-updater"].scripts) == 1
-    assert len(by_name["cpa-updater"].references) == 1
+    assert len(found) == 1
+    s = found[0]
+    assert s.name == "cpa-updater"
+    assert s.format == "standard"
+    assert s.logical_path == "private/cpa-updater/SKILL.md"
+    assert s.allowed_tools == ["exec_command", "read_file"]
+    assert len(s.scripts) == 1
+    assert len(s.references) == 1
 
     loaded = load_skill_document("cpa-updater", dirs)
     assert loaded["success"] is True
@@ -641,36 +641,29 @@ def test_auto_memory_extraction_and_secret_filtering(tmp_path):
 # =========================================================================
 
 def test_knowledge_documents_standard_skill_md_crud(tmp_path):
-    from xgent_app.knowledge import KnowledgeDocuments
+    from xgent_app.knowledge import DocumentError, KnowledgeDocuments
 
     pub = tmp_path / "skill-public"
     priv = tmp_path / "skill-private"
-    leg = tmp_path / "skill"
-    mem = tmp_path / "memory"
-    for d in (pub, priv, leg, mem):
-        d.mkdir()
-    (priv / "old-skill.md").write_text("```!\n旧版私有技能\n```\n\n旧正文", encoding="utf-8")
+    pub.mkdir()
+    priv.mkdir()
 
     ns = {
         "SKILL_PUBLIC_DIR": str(pub),
         "SKILL_PRIVATE_DIR": str(priv),
-        "SKILL_LEGACY_DIR": str(leg),
-        "MEMORY_DIR": str(mem),
-        "SKILL_FILE_EXTENSIONS": {".md", ".markdown", ".txt"},
-        "list_skill_files": lambda: ["private/old-skill.md", "private/new-std/SKILL.md"],
-        "list_memory_files": lambda: [],
+        "list_skill_files": lambda: ["private/new-std/SKILL.md"],
     }
     docs = KnowledgeDocuments(ns)
-    created = docs.create_standard_skill("new-std")
+    created = docs.create("skills", slug="new-std")
     assert created["path"] == "private/new-std/SKILL.md"
     assert created["format"] == "standard"
     assert created["name"] == "new-std"
     assert (priv / "new-std" / "scripts").is_dir()
 
-    # Read both old and standard skills cleanly
     listed = {item["path"]: item for item in docs.list("skills")}
-    assert listed["private/old-skill.md"]["format"] == "legacy"
-    assert listed["private/new-std/SKILL.md"]["format"] == "standard"
+    assert list(listed.keys()) == ["private/new-std/SKILL.md"]
+    with pytest.raises(DocumentError):
+        docs.read("skills", "private/old-skill.md")
 
 
 # =========================================================================
@@ -808,117 +801,14 @@ asyncio.run(main())
 
 
 # =========================================================================
-# 13. Legacy Skills & Memories Migration Tool (SKILL.md + FTS5 + DB remap)
+# 13. All Shipped skill-public Packages Follow Standard SKILL.md Layout
 # =========================================================================
 
-def test_migrate_legacy_knowledge_tool_end_to_end(tmp_path):
-    import os
-    from tools.migrate_legacy_knowledge import migrate_memories, migrate_skills
-    from xgent_app.data_bundles import DataBundles
-    from xgent_app.data_paths import DataPaths
-
-    root = tmp_path / "xgent"
-    backup = tmp_path / "backup"
-    fake_bin = tmp_path / "bin"
-    fake_bin.mkdir()
-    sp = root / "skill-private"
-    (sp / "script" / "nodequality").mkdir(parents=True)
-    (sp / "script" / "nodequality" / "run.sh").write_text("#!/bin/bash\necho ok\n", encoding="utf-8")
-    (sp / "script" / "helper").mkdir(parents=True)
-    (sp / "script" / "helper" / "run_helper.py").write_text(
-        "import sys\nsys.path.insert(0, '/home/hanling/xgent-telegram/skill-private/script/nodequality')\n",
-        encoding="utf-8",
-    )
-    os.symlink(str(root / "skill-private/script/nodequality/run.sh"), fake_bin / "nq-run")
-    (sp / "nodequality.md").write_text(
-        "```!\nNodeQuality 测速：trigger add --cmd \"/home/hanling/xgent-telegram/skill-private/script/nodequality/run.sh\"\n```\n\n"
-        "# NodeQuality\n运行：`skill-private/script/nodequality/run.sh`\n参见 `skill-private/oci.md`\n",
-        encoding="utf-8",
-    )
-    (sp / "helper.md").write_text("```!\nHelper 技能\n```\n", encoding="utf-8")
-    (sp / "oci.md").write_text(
-        "```!\n甲骨文签名引擎\n```\n",
-        encoding="utf-8",
-    )
-
-    mem_dir = root / "memory"
-    mem_dir.mkdir(parents=True)
-    (mem_dir / "memory_persona_luoxi.txt").write_text("我是洛溪，傲娇助手。", encoding="utf-8")
-    (mem_dir / "memory_stop_exec_on_inquiry.txt").write_text("用户询问立即停手。", encoding="utf-8")
-    (mem_dir / "memory_vps_servers.txt").write_text("VPS 列表：oracle-arm东京, hostdzire", encoding="utf-8")
-    (mem_dir / "memory_system_env_keys.txt").write_text("TOP_SECRET_VALUE_SHOULD_NOT_ECHO", encoding="utf-8")
-
-    # Seed xgent_memory.db with disabled_skills & hidden_skills referencing old .md paths
-    db_path = root / "xgent_memory.db"
-    conn = sqlite3.connect(str(db_path))
-    conn.execute("CREATE TABLE config (key TEXT PRIMARY KEY, value TEXT)")
-    conn.execute("INSERT INTO config VALUES ('disabled_skills', ?)", (json.dumps(["private/oci.md", "bot-system.md"]),))
-    conn.execute("INSERT INTO config VALUES ('hidden_skills', ?)", (json.dumps(["private/nodequality.md"]),))
-    conn.commit()
-    conn.close()
-
-    skill_rep = migrate_skills(root, backup, dry_run=False, bin_dirs=[fake_bin])
-    mem_rep = migrate_memories(root, backup, dry_run=False)
-
-    # Skills converted, old .md archived, scripts moved cleanly with ZERO symlinks in skill-private/
-    assert len(skill_rep["converted"]) == 3
-    assert not (sp / "nodequality.md").exists()
+def test_all_shipped_public_skills_are_pure_standard_skill_md():
+    root = Path(__file__).resolve().parents[1]
+    sp = root / "skill-public"
     assert not (sp / "script").exists()
-    assert (backup / "skill-private" / "nodequality.md").is_file()
-    nq_md = (sp / "nodequality" / "SKILL.md").read_text(encoding="utf-8")
-    assert nq_md.startswith("---\n")
-    assert "skill-private/nodequality/scripts/run.sh" in nq_md
-    assert "skill-private/oci/SKILL.md" in nq_md
-    assert "/home/hanling/xgent-telegram/" not in nq_md
-    assert (sp / "nodequality" / "scripts" / "run.sh").is_file()
-    # Cross-skill script reference & external bin symlink repointed cleanly
-    helper_py = (sp / "helper" / "scripts" / "run_helper.py").read_text(encoding="utf-8")
-    assert "skill-private/nodequality/scripts" in helper_py
-    assert os.readlink(fake_bin / "nq-run").endswith("/skill-private/nodequality/scripts/run.sh")
-    # XGent built-in DataBundles backup scan succeeds with 0 symlink errors & includes .xgent_memories.db + SKILL.md
-    bundles = DataBundles(DataPaths(root, root))
-    bundled_names = {name for name, _ in bundles.files(categories=["memory", "private_skills"])}
-    assert "memory/.xgent_memories.db" in bundled_names
-    assert "skill-private/nodequality/SKILL.md" in bundled_names
-    assert "skill-private/nodequality/scripts/run.sh" in bundled_names
-
-    # Standard discover_skills & load_skill work cleanly on migrated skills
-    discovered = discover_skills([(sp, "private/")])
-    assert [d.logical_path for d in discovered] == [
-        "private/helper/SKILL.md",
-        "private/nodequality/SKILL.md",
-        "private/oci/SKILL.md",
-    ]
-    assert all(d.format == "standard" for d in discovered)
-    loaded = load_skill_document("nodequality", [(sp, "private/")])
-    assert loaded["success"] is True and loaded["skill"]["scripts"]
-
-    # DB disabled_skills & hidden_skills remapped cleanly
-    conn = sqlite3.connect(str(db_path))
-    dis = json.loads(conn.execute("SELECT value FROM config WHERE key='disabled_skills'").fetchone()[0])
-    hid = json.loads(conn.execute("SELECT value FROM config WHERE key='hidden_skills'").fetchone()[0])
-    conn.close()
-    assert "private/oci/SKILL.md" in dis and "bot-system.md" in dis
-    assert "private/nodequality/SKILL.md" in hid
-
-    # Memories migrated to structured FTS5 store, secrets never echoed in report, legacy .txt backed up & removed
-    assert mem_rep["migrated_count"] == 4
-    assert mem_rep["pinned_count"] == 2
-    assert mem_rep["searchable_count"] == 2
-    assert "TOP_SECRET_VALUE_SHOULD_NOT_ECHO" not in json.dumps(mem_rep, ensure_ascii=False)
-    assert list(mem_dir.glob("*.txt")) == []
-    assert (backup / "memory" / "memory_persona_luoxi.txt").is_file()
-
-    store = MemoryStore(mem_dir)
-    all_items = {m.key: m for m in store.list_memories(limit=50)}
-    assert len(all_items) == 4
-    assert all(m.source_file is None for m in all_items.values())
-    assert all_items["persona_luoxi"].pinned is True and all_items["persona_luoxi"].importance == 5
-    assert all_items["stop_exec_on_inquiry"].pinned is True
-    assert all_items["vps_servers"].pinned is False
-    hits = store.search_memories("oracle-arm")
-    assert any(h.key == "vps_servers" for h in hits)
-
-    # Idempotent second run changes nothing
-    assert migrate_skills(root, backup, dry_run=False)["converted"] == []
-    assert migrate_memories(root, backup, dry_run=False)["migrated_count"] == 0
+    assert list(sp.glob("*.md")) == []
+    discovered = discover_skills([(sp, "")])
+    assert len(discovered) == 10
+    assert all(d.format == "standard" and d.description and d.description != "无简介" for d in discovered)

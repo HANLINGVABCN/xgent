@@ -28,14 +28,14 @@ bot_server.log
 bot_full_trace.log
 bot.pid
 
-# 用户记忆（每条一个文件，含用户私密事实/偏好，绝不上传）
-memory/
+# 用户长期记忆库（SQLite + FTS5，含用户私密事实/偏好，绝不上传）
+/memory/
 
 # 用户私有 skill（每个部署实例自定义，不进仓库、不被更新覆盖）
-skill-private/
+/skill-private/
 
 # 运行时工作区（用户生成文件、VPS配置等，不进仓库）
-workspace/
+/workspace/
 
 # Instance-local server assets and restored path metadata
 server_assets/

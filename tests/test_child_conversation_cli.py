@@ -22,11 +22,10 @@ class ChildConversationCliTests(unittest.TestCase):
             shutil.copytree(ROOT / name, self.root / name, ignore=shutil.ignore_patterns('__pycache__'))
         shutil.copy(ROOT / 'xgent_conversation.py', self.root)
         skill = self.root / 'skill-public'
-        shutil.copytree(ROOT / 'skill-public/script/background-assistant', skill / 'script/background-assistant')
-        shutil.copy(ROOT / 'skill-public/background-assistant.md', skill)
+        shutil.copytree(ROOT / 'skill-public/background-assistant', skill / 'background-assistant')
 
     def run_cli(self, *args, wrapper=False):
-        entry = self.root / ('skill-public/script/background-assistant/background_assistant.py' if wrapper else 'xgent_conversation.py')
+        entry = self.root / ('skill-public/background-assistant/scripts/background_assistant.py' if wrapper else 'xgent_conversation.py')
         process = subprocess.run([sys.executable, str(entry), *args], cwd=self.root,
             env={**os.environ, 'BOT_TOKEN': '', 'AUTHORIZED_USER_ID': '1', 'PYTHON_DOTENV_DISABLED': '1',
                  'PYTHONIOENCODING': 'utf-8', 'XGENT_CONVERSATION_ID': 'global_memory'},

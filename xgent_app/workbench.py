@@ -1,7 +1,7 @@
 """Application-facing workbench service; HTTP delegates here, not a second agent engine."""
 from __future__ import annotations
 import contextlib
-from xgent_app.knowledge import KnowledgeDocuments, DocumentError, document_operation, compose_skill_text, bump_knowledge_revision, update_skill_references, read_knowledge_state
+from xgent_app.knowledge import KnowledgeDocuments, DocumentError, document_operation, bump_knowledge_revision, update_skill_references, read_knowledge_state
 import asyncio
 import base64
 from collections import OrderedDict, defaultdict
@@ -381,7 +381,7 @@ class Workbench(
                           'usage': self.usage, 'usage/records': self.usage_records, 'usage/export': self.export_usage_csv,
                           'artifacts/preview': self.artifact_preview, 'artifacts/cover': self.artifact_cover, 'settings/blacklist': self.blacklist, 'settings': self.read_settings, 'system/logs': self.system_logs}
         else:
-            operations = {**{f'{kind}/{action}': self.document_action for kind in ('skills','memories') for action in ('create','update','rename','delete')},
+            operations = {**{f'skills/{action}': self.document_action for action in ('create', 'update', 'rename', 'delete')},
                           'skills/create_standard': self.create_standard_skill,
                           'memories/structured_upsert': self.structured_memory_upsert,
                           'memories/structured_update': self.structured_memory_update,
@@ -708,11 +708,8 @@ class Workbench(
         return {'items':[self._skill_record(item) for item in await asyncio.to_thread(store.list, 'skills')]}
 
     async def memories(self, data):
-        store = self._documents()
-        selected = str(data.get('path') or '')
-        if selected:
-            return await asyncio.to_thread(store.read, 'memories', selected)
-        return {'items':await asyncio.to_thread(store.list, 'memories'), 'shared':True}
+        result = await self.structured_memories(data)
+        return {**result, 'shared': True}
 
     def _memory_store(self):
         from .memory_store import MemoryStore
@@ -798,18 +795,15 @@ class Workbench(
         warning = None
         async with document_operation(db.db_path):
             if action == 'create':
-                item = await asyncio.to_thread(store.create, kind)
+                item = await asyncio.to_thread(store.create, kind, slug=str(data.get('slug') or '').strip())
                 try:
-                    if kind == 'skills':
-                        await self.ns['save_skill_state'](item['path'], 'disabled')
+                    await self.ns['save_skill_state'](item['path'], 'disabled')
                 except Exception:
                     ticket = await asyncio.to_thread(store.stage_delete, kind, item['path'], item['revision'])
                     await asyncio.to_thread(store.finish_delete, ticket)
                     raise
             elif action == 'update':
-                content = (compose_skill_text(data.get('summary'), data.get('body'))
-                           if kind == 'skills' and data.get('mode') == 'sections' else data.get('content'))
-                item = await asyncio.to_thread(store.write, kind, logical, revision, content)
+                item = await asyncio.to_thread(store.write, kind, logical, revision, data.get('content'))
             elif action == 'rename':
                 _, old_file, _, new_logical = await asyncio.to_thread(store.rename_target, kind, logical, revision, data.get('name'))
                 if new_logical == logical:

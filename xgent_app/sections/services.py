@@ -171,7 +171,8 @@ def validate_saved_menu_action(action: str) -> None:
     elif action.startswith(('view_prompt:', 'reload_prompt:', 'download_prompt:', 'modify_prompt:')):
         missing = action.split(':', 1)[1] not in PromptFileManager.FILES
     elif action.startswith(('act_delete_memory_menu:', 'act_delete_memory:')):
-        missing = action.split(':', 1)[1] not in list_memory_files()
+        if action.startswith('act_delete_memory:'):
+            missing = get_memory_store().get_memory(action.split(':', 1)[1]) is None
     else:
         providers = UserDataManager.get('providers', {})
         provider = model = None
@@ -550,10 +551,6 @@ def get_provider_usage_badges(provider_name: str) -> str:
 
 SKILL_PUBLIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'skill-public')
 SKILL_PRIVATE_DIR = str(DATA_PATHS.private_skills)
-# 兼容：旧部署可能还有 skill/ 目录，一并扫描避免 skill 丢失。
-SKILL_LEGACY_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'skill')
-SKILL_FILE_EXTENSIONS = {'.md', '.markdown', '.txt'}
-SKILL_SUMMARY_BLOCK_TAG = '!'
 SINGLE_MEMORY_SESSION_ID = "global_memory"
 SINGLE_MEMORY_SESSION_NAME = "全局记忆"
 
@@ -563,51 +560,36 @@ def _conversation_state_dir(name: str, fallback: str) -> str:
     return os.path.join(root, name) if os.path.abspath(root) != os.path.abspath(AgentExecutor.WORK_DIR) else fallback
 
 def _skill_dirs() -> list:
-    """返回所有要扫描的 skill 目录：(目录路径, 前缀) 对。
+    """返回标准技能扫描目录：(目录路径, 前缀) 对。
 
-    公有目录前缀为空（路径如 bot-system.md），私有目录前缀为 'private/'
-    （路径如 private/my-skill.md），旧 skill/ 目录前缀为空（兼容历史部署）。
+    公有目录前缀为空（路径如 bot-system/SKILL.md），私有目录前缀为 'private/'
+    （路径如 private/my-skill/SKILL.md）。
     """
     dirs = []
     root = AgentExecutor.current_work_dir()
     public_dir = os.path.join(root, 'skill-public')
-    legacy_dir = os.path.join(root, 'skill')
     private_dir = _conversation_state_dir('skill-private', SKILL_PRIVATE_DIR)
-    for d in (public_dir, legacy_dir):
-        if os.path.isdir(d):
-            dirs.append((d, ''))
+    if os.path.isdir(public_dir):
+        dirs.append((public_dir, ''))
     if os.path.isdir(private_dir):
         dirs.append((private_dir, 'private/'))
     return dirs
 
 MEMORY_DIR = str(DATA_PATHS.memory)
-MEMORY_FILE_PREFIX = 'memory_'
-MEMORY_FILE_SUFFIX = '.txt'
 
 def list_skill_files() -> List[str]:
-    """发现旧版根级技能文档与开放标准 ``<slug>/SKILL.md`` 技能包。"""
+    """发现所有开放标准 ``<slug>/SKILL.md`` 技能包。"""
     from xgent_app.skill_standard import STANDARD_SKILL_FILENAME
     skill_files = []
     for skill_dir, prefix in _skill_dirs():
         with os.scandir(skill_dir) as entries:
             for entry in entries:
-                filename = entry.name
-                if filename.startswith('.'):
+                name = entry.name
+                if name.startswith('.') or not entry.is_dir():
                     continue
-                if entry.is_dir() and filename != 'script':
-                    skill_md = os.path.join(entry.path, STANDARD_SKILL_FILENAME)
-                    if os.path.isfile(skill_md):
-                        skill_files.append(f"{prefix}{filename}/{STANDARD_SKILL_FILENAME}")
-                    continue
-                if not entry.is_file():
-                    continue
-
-                ext = os.path.splitext(filename)[1].lower()
-                if ext not in SKILL_FILE_EXTENSIONS:
-                    continue
-
-                skill_files.append(prefix + filename)
-
+                skill_md = os.path.join(entry.path, STANDARD_SKILL_FILENAME)
+                if os.path.isfile(skill_md):
+                    skill_files.append(f"{prefix}{name}/{STANDARD_SKILL_FILENAME}")
     return sorted(skill_files, key=str.lower)
 
 def read_skill_text(path: str) -> str:
@@ -621,54 +603,16 @@ def read_skill_text(path: str) -> str:
             return ""
     return ""
 
-def extract_skill_summary_blocks(text: str) -> str:
-    blocks = []
-    fence_len = 0
-    capture_summary = False
-    body_lines = []
-
-    for line in text.splitlines():
-        stripped = line.strip()
-        if fence_len:
-            if re.match(rf'^`{{{fence_len},}}\s*$', stripped):
-                if capture_summary:
-                    body = '\n'.join(body_lines).strip()
-                    if body:
-                        blocks.append(body)
-                fence_len = 0
-                capture_summary = False
-                body_lines = []
-            elif capture_summary:
-                body_lines.append(line)
-            continue
-
-        match = re.match(r'^(?P<fence>`{3,})(?P<info>[^`]*)$', stripped)
-        if not match:
-            continue
-
-        fence_len = len(match.group('fence'))
-        info = match.group('info').strip()
-        tag = info.split(None, 1)[0] if info else ''
-        capture_summary = tag == SKILL_SUMMARY_BLOCK_TAG
-        body_lines = []
-
-    return ' '.join('\n\n'.join(blocks).split())
-
 def resolve_skill_abs_path(rel_path: str) -> str:
-    """把带前缀的相对路径解析为绝对路径。
+    """把逻辑技能路径解析为绝对路径。
 
-    rel_path 带前缀：private/xxx.md → skill-private/xxx.md，
-    其余 → skill-public/（或旧 skill/）。
+    private/<slug>/SKILL.md → skill-private/<slug>/SKILL.md，
+    其余 → skill-public/<slug>/SKILL.md。
     """
     if rel_path.startswith("private/"):
         real_rel = rel_path[len("private/"):]
         return os.path.join(_conversation_state_dir('skill-private', SKILL_PRIVATE_DIR), real_rel.replace('/', os.sep))
     root = AgentExecutor.current_work_dir()
-    for d in (os.path.join(root, 'skill-public'), os.path.join(root, 'skill')):
-        candidate = os.path.join(d, rel_path.replace('/', os.sep))
-        if os.path.exists(candidate):
-            return candidate
-    # 文件不存在时仍返回公有目录拼出来的路径（保持旧行为，read_skill_text 会返回空）
     return os.path.join(root, 'skill-public', rel_path.replace('/', os.sep))
 
 def extract_skill_summary(rel_path: str) -> str:
@@ -676,13 +620,11 @@ def extract_skill_summary(rel_path: str) -> str:
     raw_text = read_skill_text(full_path)
     if not raw_text:
         return "无简介"
-
-    legacy = extract_skill_summary_blocks(raw_text)
-    if legacy:
-        return legacy
     from xgent_app.skill_standard import parse_skill_frontmatter
-    meta, _ = parse_skill_frontmatter(raw_text)
+    meta, body = parse_skill_frontmatter(raw_text)
     desc = str(meta.get('description') or '').strip()
+    if not desc and body:
+        desc = next((ln.strip() for ln in body.splitlines() if ln.strip() and not ln.strip().startswith('#')), '')[:180]
     return ' '.join(desc.split()) if desc else "无简介"
 
 def get_disabled_skills() -> set:
@@ -813,85 +755,53 @@ def get_agent_runtime_prompt(agent_mode: bool, *, notification_only: bool = Fals
     return prompt
 
 
-# --- 记忆（memory）文件管理：一条记忆 = 一个文件，按需读取拼进 system prompt ---
-def list_memory_files() -> List[str]:
-    """列出 memory/ 下所有记忆文件名，按文件名（即时间戳）升序排序。"""
+# --- 长期记忆管理：统一由 SQLite WAL + FTS5 结构化引擎 (MemoryStore) 承载 ---
+def get_memory_store():
+    from xgent_app.memory_store import MemoryStore
     memory_dir = _conversation_state_dir('memory', MEMORY_DIR)
-    if not os.path.isdir(memory_dir):
-        return []
-    result = []
-    for filename in os.listdir(memory_dir):
-        if filename.startswith('.') or not filename.endswith(MEMORY_FILE_SUFFIX):
-            continue
-        full_path = os.path.join(memory_dir, filename)
-        if not os.path.isfile(full_path):
-            continue
-        result.append(filename)
-    return sorted(result, key=str.lower)
+    return MemoryStore(memory_dir)
 
 
-def read_memory_file(filename: str) -> str:
-    """读取单条记忆内容，复用 skill 的 utf-8/gbk 回退解码。"""
-    safe_name = os.path.basename(filename)
-    full_path = os.path.join(_conversation_state_dir('memory', MEMORY_DIR), safe_name)
-    return read_skill_text(full_path)
+def list_memory_items(limit: int = 500):
+    return get_memory_store().list_memories(limit=limit)
 
 
-def save_memory_file(content: str) -> str:
-    """保存一条记忆为新文件（文件名带时间戳+随机后缀，避免重名），返回文件名。"""
-    memory_dir = _conversation_state_dir('memory', MEMORY_DIR)
-    os.makedirs(memory_dir, exist_ok=True)
-    timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
-    rand_suffix = uuid.uuid4().hex[:6]
-    filename = f"{MEMORY_FILE_PREFIX}{timestamp}_{rand_suffix}{MEMORY_FILE_SUFFIX}"
-    full_path = os.path.join(memory_dir, filename)
-    with open(full_path, 'w', encoding='utf-8') as f:
-        f.write(content)
-    return filename
+def save_user_memory(content: str, *, key: Optional[str] = None, pinned: bool = True, importance: int = 4):
+    _, item = get_memory_store().upsert_memory(
+        content,
+        key=key,
+        scope='global',
+        pinned=pinned,
+        importance=importance,
+    )
+    return item
 
 
-def delete_memory_file(filename: str) -> bool:
-    """删除指定记忆文件，成功返回 True。"""
-    safe_name = os.path.basename(filename)
-    full_path = os.path.join(_conversation_state_dir('memory', MEMORY_DIR), safe_name)
-    if not os.path.isfile(full_path):
-        return False
-    try:
-        os.remove(full_path)
-        return True
-    except OSError:
-        return False
+def delete_user_memory(identifier: str) -> bool:
+    return get_memory_store().delete_memory(identifier) is not None
 
 
 def clear_all_memory() -> int:
-    """清空所有记忆文件，返回删除条数。"""
-    files = list_memory_files()
-    count = 0
-    for filename in files:
-        if delete_memory_file(filename):
-            count += 1
-    return count
+    return get_memory_store().clear_all_memories()
 
 
 def build_memory_prompt_section() -> str:
-    """注入用户长期记忆。
+    """注入 SQLite + FTS5 结构化长期记忆。
 
-    默认关闭热记忆预算裁剪（memory_budget_enabled=False），全量注入全部已有
-    memory/*.txt 与结构化记忆，确保已有实例（如多份核心规则/人设记忆）零丢失；
+    默认关闭热记忆预算裁剪（memory_budget_enabled=False），全量注入所有结构化记忆；
     用户在设置中手动开启裁剪后，按 memory_hot_budget_chars 限额注入并提示按需调用 memory_search。
     """
     if not conversation_knowledge_enabled():
         return ''
-    memory_dir = _conversation_state_dir('memory', MEMORY_DIR)
-    from xgent_app.memory_store import DEFAULT_HOT_MEMORY_BUDGET_CHARS, MemoryStore
+    from xgent_app.memory_store import DEFAULT_HOT_MEMORY_BUDGET_CHARS
     budget_enabled = normalize_bool(UserDataManager.get('memory_budget_enabled', False), False)
     budget = UserDataManager.get('memory_hot_budget_chars', DEFAULT_HOT_MEMORY_BUDGET_CHARS)
     try:
         budget_int = max(200, int(budget))
     except (TypeError, ValueError):
         budget_int = DEFAULT_HOT_MEMORY_BUDGET_CHARS
-    store = MemoryStore(memory_dir)
-    if not os.path.isdir(memory_dir) and not store.db_path.is_file():
+    store = get_memory_store()
+    if not store.db_path.is_file():
         return ''
     return store.render_hot_memory_prompt(budget_chars=budget_int, budget_enabled=budget_enabled)
 
