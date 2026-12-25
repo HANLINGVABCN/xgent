@@ -14,7 +14,8 @@ async def main():
     manager=ns['get_conversations'](); db=await ns['BotMemoryDB'].get_instance()
     a='global_memory'; b=(await manager.manage('create', name='B'))['conversation_id']
     await manager.manage('switch', a)
-    marker=Path('command-started'); finish=Path('command-release')
+    work_dir=Path(ns['AgentExecutor'].current_work_dir())
+    marker=work_dir/'command-started'; finish=work_dir/'command-release'
     outbox=ns['WebOutbox'](); observed={}; events={}; commands={}
     def command(code):
         args=[sys.executable,'-c',code]

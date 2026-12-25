@@ -110,13 +110,20 @@ async def dispatch_standard_protocol(
     return result
 
 
+def _resolve_system_dir(executor: Any) -> Path:
+    if hasattr(executor, "system_data_dir"):
+        return Path(executor.system_data_dir())
+    if hasattr(executor, "current_work_dir"):
+        return Path(executor.current_work_dir())
+    return Path(os.getcwd())
+
+
 def _resolve_memory_dir(executor: Any) -> Path:
-    work_dir = executor.current_work_dir() if hasattr(executor, "current_work_dir") else os.getcwd()
-    return Path(work_dir) / "memory"
+    return _resolve_system_dir(executor) / "memory"
 
 
 def _resolve_skill_dirs(executor: Any) -> list[tuple[Path, str]]:
-    work_dir = Path(executor.current_work_dir() if hasattr(executor, "current_work_dir") else os.getcwd())
+    work_dir = _resolve_system_dir(executor)
     return [
         (work_dir / "skill-public", ""),
         (work_dir / "skill", ""),
@@ -205,7 +212,7 @@ async def _dispatch_inner(
         try:
             scope = current_scope(required=False)
             exclude_cid = None if args.get("include_current") else (scope.conversation_id if scope else None)
-            work_dir = Path(executor.current_work_dir() if hasattr(executor, "current_work_dir") else os.getcwd())
+            work_dir = _resolve_system_dir(executor)
             db_candidates = [
                 work_dir / "xgent_storage" / "xgent_memory.db",
                 work_dir / "xgent_memory.db",
@@ -257,7 +264,7 @@ async def _dispatch_inner(
     if block_type == "browse_web":
         from xgent_app.agent_browser import run_browser_action
         try:
-            work_dir = Path(executor.current_work_dir() if hasattr(executor, "current_work_dir") else os.getcwd())
+            work_dir = _resolve_system_dir(executor)
             raw_res = await run_browser_action(
                 action=str(args.get("action") or "goto"),
                 url=str(args.get("url") or ""),
@@ -738,7 +745,8 @@ async def _dispatch_inner(
             )
         try:
             # run_intel 是同步 CPU 活（AST 解析、git 调用），丢线程池防阻塞事件循环。
-            output = await asyncio.to_thread(run_intel, argv)
+            intel_root = executor.current_work_dir() if hasattr(executor, "current_work_dir") else None
+            output = await asyncio.to_thread(run_intel, argv, root_dir=intel_root)
         except Exception as exc:
             logger.error(f"Agent intel 执行异常: {exc}")
             return failed_result(

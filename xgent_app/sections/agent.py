@@ -27,10 +27,35 @@ class AgentExecutor:
     _execution_context = contextvars.ContextVar('xgent_agent_execution', default=None)
 
     @classmethod
-    def current_work_dir(cls) -> str:
+    def system_data_dir(cls) -> str:
+        """XGent system/knowledge root (skills, memory, uploads, DB).
+
+        Only exact git-worktree branches override this; user project folders
+        never redirect skills or long-term memory away from DATA_PATHS.root.
+        """
         from xgent_app.conversations import current_scope
         scope = current_scope(required=False)
         return str(Path(scope.workspace_path).resolve()) if scope and scope.workspace_path else cls.WORK_DIR
+
+    @classmethod
+    def default_workspace_dir(cls) -> str:
+        """Default execution workspace for unassigned chats or missing project dirs."""
+        target = (Path(cls.WORK_DIR) / 'workspace').resolve()
+        with contextlib.suppress(OSError):
+            target.mkdir(parents=True, exist_ok=True)
+        return str(target)
+
+    @classmethod
+    def current_work_dir(cls) -> str:
+        from xgent_app.conversations import current_scope
+        scope = current_scope(required=False)
+        if scope and scope.workspace_path:
+            return str(Path(scope.workspace_path).resolve())
+        if scope and scope.project_work_dir:
+            candidate = Path(scope.project_work_dir)
+            if candidate.is_dir():
+                return str(candidate.resolve())
+        return cls.default_workspace_dir()
 
     @classmethod
     def _map_conversation_path(cls, value: str) -> str:
@@ -920,7 +945,7 @@ class AgentExecutor:
     def resolve_write_path(cls, requested_path: str) -> str:
         """写文件用的路径解析；相对路径以当前对话工作区为基准。"""
         cleaned = requested_path.strip()
-        default_workspace = to_display_path(os.path.join(cls.current_work_dir(), 'workspace'))
+        default_workspace = to_display_path(cls.current_work_dir())
         if not cleaned:
             raise ValueError(
                 "file 协议必须指定目标文件路径；"
@@ -1684,16 +1709,25 @@ class AgentExecutor:
             if scope is not None:
                 run_env['XGENT_CONVERSATION_ID'] = scope.conversation_id
                 run_env['XGENT_CONVERSATION_GENERATION'] = str(scope.generation)
+                if scope.project_name:
+                    run_env['XGENT_PROJECT_NAME'] = scope.project_name
+                if scope.project_work_dir and os.path.isdir(scope.project_work_dir):
+                    run_env['XGENT_PROJECT_DIR'] = str(Path(scope.project_work_dir).resolve())
 
             from xgent_app.sandbox import prepare_sandboxed_command
             _udm = globals().get('UserDataManager')
             sandbox_mode = str(_udm.get('sandbox_mode', 'off') if _udm is not None else 'off') or 'off'
             sandbox_strict = bool(_udm.get('sandbox_strict', False) if _udm is not None else False)
+            writable_dirs = [cls.current_work_dir()]
+            if 'DATA_PATHS' in globals():
+                root_dir = str(DATA_PATHS.root)
+                if os.path.abspath(root_dir) != os.path.abspath(writable_dirs[0]):
+                    writable_dirs.append(root_dir)
             bwrap_argv, sandbox_err = prepare_sandboxed_command(
                 command,
                 cls.current_work_dir(),
                 mode=sandbox_mode,
-                writable_paths=[DATA_PATHS.root] if 'DATA_PATHS' in globals() else None,
+                writable_paths=writable_dirs,
                 strict=sandbox_strict,
             )
             if sandbox_err:

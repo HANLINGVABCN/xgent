@@ -99,8 +99,7 @@ def test_selected_bot_draft_keeps_group_after_refresh_and_first_send(browser_con
     assert response.ok
     gid=response.json()['group_id']
     page=browser_context.new_page();ready(page,base)
-    page.locator('#conversation-group-select').select_option(gid)
-    page.locator('#conversation-new').click();page.locator('.conv-draft-row .conv-more').click()
+    page.locator(f'[data-project-new="{gid}"]').click();page.locator('.conv-draft-row .conv-more').click()
     with page.expect_response('**/conversations/set_bot'):page.get_by_role('menuitem',name='🤖 设为 Bot 当前对话',exact=True).click()
     page.reload();ready(page,base)
     assert page.locator('.conv-draft-row').count()==0
@@ -109,6 +108,6 @@ def test_selected_bot_draft_keeps_group_after_refresh_and_first_send(browser_con
     with page.expect_response('**/api/chat') as sent:page.locator('#btn-send').click()
     cid=sent.value.json()['conversation_id']
     page.wait_for_function('(id)=>window.XGentConversations.current===id',arg=cid)
-    assert page.locator('#conversation-group-select').input_value()==gid
+    assert page.locator(f'.conv-project-folder[data-project-id="{gid}"] .conv-row[data-conversation-id="{cid}"]').is_visible()
     assert next(item for item in state(browser_context,base)['items'] if item['id']==cid)['group_id']==gid
     page.close()

@@ -1668,7 +1668,7 @@ def add_common_args(parser: argparse.ArgumentParser):
     parser.add_argument("--limit", type=int, default=DEFAULT_LIMIT, help=f"最大输出条目数 (默认: {DEFAULT_LIMIT}，0=不限)")
 
 
-def main(argv=None):
+def main(argv=None, default_root: Optional[str] = None):
     parser = argparse.ArgumentParser(
         description="Code-Intel v2: 工业级代码语义与结构分析工具",
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -1777,6 +1777,12 @@ Agent 决策指南:
     add_common_args(p_str)
 
     args = parser.parse_args(argv)
+    if default_root:
+        base_root = Path(default_root).resolve()
+        if hasattr(args, "path") and isinstance(args.path, str) and not os.path.isabs(args.path):
+            args.path = str((base_root / args.path).resolve())
+        if hasattr(args, "file") and isinstance(args.file, str) and not os.path.isabs(args.file):
+            args.file = str((base_root / args.file).resolve())
     fmt = make_formatter(args)
 
     if args.command == "map":
@@ -1825,7 +1831,7 @@ INTEL_SUBCOMMANDS = frozenset({
 })
 
 
-def run_intel(argv: List[str]) -> str:
+def run_intel(argv: List[str], *, root_dir: Optional[str] = None) -> str:
     """在进程内执行一次 code-intel 子命令，返回捕获到的文本输出。
 
     与 CLI 的区别：不打印、不退出进程。argparse 在参数错误时会调用
@@ -1841,7 +1847,7 @@ def run_intel(argv: List[str]) -> str:
     sys.stdout = buffer
     sys.stderr = buffer
     try:
-        main(list(argv))
+        main(list(argv), default_root=root_dir)
     except SystemExit:
         # argparse 的正常退出路径（--help、参数错误）都走 SystemExit，
         # 输出已经写进 buffer，吞掉退出码即可。

@@ -50,6 +50,11 @@ class ConversationScope:
     telegram_chat_id: int | None = None
     telegram_thread_id: int | None = None
     owner_conversation_id: str | None = None
+    project_id: str | None = None
+    project_name: str | None = None
+    project_work_dir: str | None = None
+    project_instructions: str | None = None
+    project_dir_missing: bool = False
 
 
 _scope = contextvars.ContextVar('xgent_conversation', default=None)
@@ -108,7 +113,12 @@ def replay_conversation(snapshot):
                               str(snapshot.get('origin') or 'legacy'), str(snapshot.get('purpose') or 'chat'),
                               snapshot.get('telegram_delivery'), snapshot.get('workspace_path'),
                               snapshot.get('telegram_bot_id'),snapshot.get('telegram_chat_id'),snapshot.get('telegram_thread_id'),
-                              snapshot.get('owner_conversation_id'))
+                              snapshot.get('owner_conversation_id'),
+                              project_id=snapshot.get('project_id'),
+                              project_name=snapshot.get('project_name'),
+                              project_work_dir=snapshot.get('project_work_dir'),
+                              project_instructions=snapshot.get('project_instructions'),
+                              project_dir_missing=bool(snapshot.get('project_dir_missing', False)))
     with interaction(scope.origin, scope.purpose), bind_conversation(scope):
         yield scope
 
@@ -426,17 +436,49 @@ class ConversationManager:
         if incoming is not None:
             route = incoming
         workspace = session.get('workspace_path')
+        effective_group = session.get('group_id') or 'ungrouped'
+        if effective_group == '__archived__':
+            from .archive_conversations import archive_origin
+            effective_group = archive_origin(session).get('group_id') or 'ungrouped'
         owner = session.get('owner_conversation_id')
         visited = {cid}
-        while not workspace and owner and owner not in visited:
+        while (not workspace or effective_group in ('ungrouped', '__archived__')) and owner and owner not in visited:
             visited.add(owner)
             parent = await db.get_session(owner)
             if not parent or parent.get('deleting'):
                 break
-            workspace, owner = parent.get('workspace_path'), parent.get('owner_conversation_id')
+            if not workspace:
+                workspace = parent.get('workspace_path')
+            if effective_group in ('ungrouped', '__archived__'):
+                parent_group = parent.get('group_id') or 'ungrouped'
+                if parent_group == '__archived__':
+                    from .archive_conversations import archive_origin
+                    parent_group = archive_origin(parent).get('group_id') or 'ungrouped'
+                if parent_group not in ('ungrouped', '__archived__'):
+                    effective_group = parent_group
+            owner = parent.get('owner_conversation_id')
+        project_id = project_name = project_work_dir = project_instructions = None
+        project_dir_missing = False
+        if effective_group not in ('ungrouped', '__archived__'):
+            group_row = await db.get_conversation_group(effective_group) if hasattr(db, 'get_conversation_group') else None
+            if group_row:
+                project_id = str(group_row['id'])
+                project_name = str(group_row.get('name') or '')
+                raw_instructions = str(group_row.get('instructions') or '').strip()
+                project_instructions = raw_instructions or None
+                raw_dir = str(group_row.get('work_dir') or '').strip()
+                if raw_dir:
+                    if os.path.isdir(raw_dir):
+                        project_work_dir = str(Path(raw_dir).resolve())
+                    else:
+                        project_work_dir = raw_dir
+                        project_dir_missing = True
         return ConversationScope(cid, int(session['generation']), name=session.get('name') or '新对话',
                                  origin=origin, purpose=purpose, telegram_delivery=deliver if origin != 'legacy' else None,
-                                  workspace_path=workspace,owner_conversation_id=session.get('owner_conversation_id'),**route)
+                                 workspace_path=workspace, owner_conversation_id=session.get('owner_conversation_id'),
+                                 project_id=project_id, project_name=project_name,
+                                 project_work_dir=project_work_dir, project_instructions=project_instructions,
+                                 project_dir_missing=project_dir_missing, **route)
 
     @contextlib.asynccontextmanager
     async def operation(self, conversation_id=None, *, execution=False, wait=False,

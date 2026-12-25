@@ -242,6 +242,7 @@ class Workbench(
             return await self.conversations({})
         organization = {'conversation-groups/create': 'create_group',
                         'conversation-groups/rename': 'rename_group',
+                        'conversation-groups/update': 'update_group',
                         'conversation-groups/delete': 'delete_group',
                         'conversations/move': 'move', 'conversations/pin': 'pin',
                         'conversations/unpin': 'unpin'}

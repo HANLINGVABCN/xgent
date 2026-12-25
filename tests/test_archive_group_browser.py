@@ -28,7 +28,7 @@ def test_archived_tree_enter_create_child_and_restore_original_group(browser_con
     assert response.ok
     page=browser_context.new_page();page.set_viewport_size({'width':width,'height':1000})
     page.emulate_media(reduced_motion='reduce');ready(page,base,'archive')
-    assert page.locator('#conversation-group-select option[value="__archived__"]').count()==0
+    assert page.locator('.conv-project-folder[data-project-id="__archived__"]').count()==0
     assert page.locator('#conversation-list [data-conversation-id="'+parent+'"]').count()==0
     root=page.locator('.archive-row[data-conversation-id="'+parent+'"]')
     kid=page.locator('.archive-row[data-conversation-id="'+child+'"]')
@@ -68,8 +68,8 @@ def test_archived_tree_enter_create_child_and_restore_original_group(browser_con
     page.screenshot(path=str(tmp_path/f'archive-tree-{width}.png'))
     root.get_by_role('button',name='恢复',exact=True).click()
     page.wait_for_function('(id)=>window.XGentConversations.current===id&&document.body.dataset.page==="chat"',arg=parent)
-    assert page.locator('#conversation-group-select').input_value()==gid
     page.locator('#conversation-list [data-conversation-id="'+parent+'"]').wait_for(state='attached')
+    assert page.locator('#conversation-project-badge').is_visible()
     state=browser_context.request.get(base+'/api/workbench/conversations').json()
     for cid in (parent,child,nested,fresh):
         item=next(item for item in state['items'] if item['id']==cid)

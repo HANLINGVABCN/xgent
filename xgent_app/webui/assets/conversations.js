@@ -24,11 +24,16 @@ const paths = {
   branch: 'M3 17h5l8-10h5M17 3l4 4-4 4M3 7h5M17 14v7h-7',
   pin: 'M12 17v5M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z',
   chevron: 'm9 6 6 6-6 6',
+  folder: 'M3.5 6.5A2 2 0 0 1 5.5 4.5h4.2l1.8 2h7a2 2 0 0 1 2 2v8.5a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z',
+  plus: 'M12 5v14M5 12h14',
+  alert: 'M12 9v4m0 4h.01M10.3 3.9 2.6 17.5a2 2 0 0 0 1.7 3h15.4a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z',
 };
 let state = {current_chat_id: null, telegram_conversation_id: null, revision: -1, items: [], running: null};
 let authenticated = false, authEpoch = 0, request = null, mutation = null, liveConnected = false, lastSyncedAt = 0;
 let listSignature = '', menuTarget = null, menuTrigger = null;
-let groupView = 'ungrouped';
+const viewModeKey = 'xgent-conversation-view-mode';
+let viewMode = 'projects';
+try { const savedView = localStorage.getItem(viewModeKey); if (savedView === 'projects' || savedView === 'time') viewMode = savedView; } catch {}
 let moveSubmenu = null, moveTrigger = null, moveHideTimer = null;
 let exportSubmenu = null, exportTrigger = null, exportHideTimer = null;
 const exporting = new Set();
@@ -128,9 +133,31 @@ function activeRuns() { return (state.runs ? Object.values(state.runs) : state.r
 function runningFor(id) { const run=state.runs ? state.runs[id] || null : state.running?.conversation_id === id ? state.running : null;return run&&!completedRuns.has(run.run_id)?run:null; }
 function groups() {
   const values=(Array.isArray(state.groups)?state.groups:[]).filter(group=>group.id!=='__archived__');
-  return [{...(values.find(group=>group.id==='ungrouped')||{}),id:'ungrouped',name:'默认分组'},...values.filter(group=>group.id!=='ungrouped')];
+  return [{...(values.find(group=>group.id==='ungrouped')||{}),id:'ungrouped',name:'无项目对话'},...values.filter(group=>group.id!=='ungrouped')];
 }
-function groupName(id) { return groups().find(group => group.id === id)?.name || '默认分组'; }
+function userProjects() { return groups().filter(group => group.id !== 'ungrouped'); }
+function projectById(id) { return id && id !== 'ungrouped' ? userProjects().find(group => group.id === id) || null : null; }
+function groupName(id) { return groups().find(group => group.id === id)?.name || '无项目对话'; }
+function saveViewMode() { try { localStorage.setItem(viewModeKey, viewMode); } catch {} }
+function setViewMode(next) {
+  const normalized = next === 'time' ? 'time' : 'projects';
+  if (normalized === viewMode) return;
+  viewMode = normalized;
+  saveViewMode();
+  closeMenu(false);
+  listSignature = '';
+  render();
+  scroll.scrollTop = 0;
+}
+function expandProjectContainer(gid) {
+  if (gid && gid !== 'ungrouped') {
+    collapsedGroups.delete('section:projects');
+    collapsedGroups.delete('project:' + gid);
+  } else {
+    collapsedGroups.delete('section:ungrouped');
+  }
+  saveCollapsedGroups();
+}
 function isArchived(item) { return item?.archived === true || Number(item?.archived) === 1; }
 function isBranch(item) { return Boolean(item?.parent_conversation_id || item?.branch_mode); }
 function saveExpandedChildren() {
@@ -278,16 +305,18 @@ async function selectConversation(id) {
     return true;
   } catch (error) { if (error.name !== 'AbortError') notify('切换失败：' + error.message, {error: true, retry: () => selectConversation(id)}); }
 }
-async function createConversation() {
+async function createConversation(targetGroup = 'ungrouped') {
   if (mutation || !await prepareChat()) return;
   try {
     search.value = '';
-    draftVisible = true;draftGroup = groupView === 'all' ? 'ungrouped' : groupView;
+    const gid = targetGroup && targetGroup !== 'all' && (targetGroup === 'ungrouped' || projectById(targetGroup)) ? targetGroup : 'ungrouped';
+    draftVisible = true; draftGroup = gid;
+    expandProjectContainer(gid);
     selectLocal(null);
     scroll.scrollTop = 0;
     closeMenu(false); setDrawer(false, false);
     requestAnimationFrame(() => $('input')?.focus({preventScroll: true}));
-  } catch (error) { if (error.name !== 'AbortError') notify('新建失败：' + error.message, {error: true, retry: createConversation}); }
+  } catch (error) { if (error.name !== 'AbortError') notify('新建失败：' + error.message, {error: true, retry: () => createConversation(targetGroup)}); }
 }
 async function createChildConversation(id) {
   const parent = itemById(id);
@@ -297,7 +326,7 @@ async function createChildConversation(id) {
   closeMenu(false);
   try {
     search.value = ''; expandedChildren.add(id); saveExpandedChildren();
-    if(!isArchived(parent))groupView = parent.group_id || 'ungrouped';
+    if(!isArchived(parent))expandProjectContainer(parent.group_id || 'ungrouped');
     const requestId = crypto.randomUUID();
     const result = await mutate('create_child', {id, generation: parent.generation, request_id: requestId});
     if (!result) return;
@@ -323,8 +352,8 @@ async function restoreConversation(id, open = true) {
   closeMenu(false);
   try {
     if (!await mutate('restore', {id})) return;
-    if (open) { search.value = '';groupView=itemById(id)?.group_id||'ungrouped'; await selectConversation(id); render(); }
-    else notify('已恢复到最近对话');
+    if (open) { search.value = ''; expandProjectContainer(itemById(id)?.group_id || 'ungrouped'); await selectConversation(id); render(); }
+    else notify('已恢复到对话列表');
   } catch (error) { if (error.name !== 'AbortError') notify('恢复失败：' + error.message, {error: true, retry: () => restoreConversation(id, open)}); }
 }
 function notify(text, options = {}) {
@@ -350,10 +379,11 @@ function createRow(item) {
   const branch = node('span', {class: 'conv-branch-badge', hidden: '', title: '分支对话', 'aria-label':'分支对话'}, icon('branch'));
   const childBadge = node('span', {class: 'conv-child-badge', hidden: '', title:'子对话','aria-label':'子对话'}, icon('branch'));
   const name = node('span', {class: 'conv-row-title'});
+  const projectPill = node('span', {class: 'conv-project-pill', hidden: ''});
   const bot = node('span', {class: 'conv-bot-badge', hidden: '', title: 'Telegram 当前使用此对话，不代表正在执行任务'}, 'Bot 当前');
   const dot = node('span', {class: 'conv-running-dot', 'aria-label': '正在生成', hidden: ''});
   const open = node('a', {href: conversationHref(item.id), draggable: 'true',
-    class: 'conv-open', 'data-focus': 'open:' + item.id}, pinBadge, branch, childBadge, name, bot, dot);
+    class: 'conv-open', 'data-focus': 'open:' + item.id}, pinBadge, branch, childBadge, name, projectPill, bot, dot);
   open.addEventListener('click', event => {
     if (event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
     event.preventDefault();
@@ -374,19 +404,23 @@ function createRow(item) {
   }, {class: 'conv-children-toggle conv-icon-button', hidden: '', 'data-focus': 'children:' + item.id,
       'aria-controls': 'conversation-children-' + item.id, 'aria-expanded': 'false'});
   row.append(open, restore, toggle, more);
-  return {row, open, pinBadge, branch, childBadge, name, more, dot, restore, bot, toggle};
+  return {row, open, pinBadge, branch, childBadge, name, projectPill, more, dot, restore, bot, toggle};
 }
-function renderDraftRow(){
+function renderDraftRow(showProjectBadge = false){
   if(!draftEntry){
     const name=node('span',{class:'conv-row-title'},'新对话');
+    const projectPill=node('span',{class:'conv-project-pill',hidden:''});
     const bot=node('span',{class:'conv-bot-badge',hidden:'',title:'发送第一条消息后创建 Bot 当前对话'},'Bot 当前');
-    const open=node('a',{href:conversationHref(null),draggable:'true',class:'conv-open','data-focus':'open:new','aria-label':'打开对话：新对话'},name,bot);
+    const open=node('a',{href:conversationHref(null),draggable:'true',class:'conv-open','data-focus':'open:new','aria-label':'打开对话：新对话'},name,projectPill,bot);
     open.addEventListener('click',async event=>{if(event.button!==0||event.ctrlKey||event.metaKey||event.shiftKey||event.altKey)return;event.preventDefault();if(!mutation&&await prepareChat()){selectLocal(null);setDrawer(false);$('input')?.focus();}});
     const more=button(icon('more'),event=>openDraftMenu(event.currentTarget),{class:'conv-more conv-icon-button','aria-label':'更多操作：新对话','aria-haspopup':'menu','aria-expanded':'false','data-focus':'more:new'});
     more.addEventListener('keydown',event=>{if(event.key==='ArrowDown'){event.preventDefault();openDraftMenu(more);}});
     const row=node('div',{class:'conv-row conv-draft-row','data-conversation-draft':''},open,more);
-    draftEntry={row,open,more,bot};
+    draftEntry={row,open,projectPill,more,bot};
   }
+  const proj = showProjectBadge ? projectById(draftGroup) : null;
+  draftEntry.projectPill.hidden = !proj;
+  if (proj) { draftEntry.projectPill.textContent = proj.name; draftEntry.projectPill.title = '所属项目：' + proj.name; }
   draftEntry.row.classList.toggle('is-current',!localCurrent);
   draftEntry.open.setAttribute('aria-current',String(!localCurrent));
   draftEntry.bot.hidden=state.telegram_new_conversation?.token!==draftToken;
@@ -410,16 +444,14 @@ function renderList() {
     return;
   }
   if (globalResults.options) globalResults.reset();
-  const query = search.value.trim().toLocaleLowerCase();
-  const visible = state.items.filter(item => !isArchived(item)
-      && (groupView === 'all' || (item.group_id||'ungrouped') === groupView)
-      && title(item).toLocaleLowerCase().includes(query))
-    .sort((a, b) => {
-      const pinned = !query ? Number(b.pinned || 0) - Number(a.pinned || 0) : 0;
-      return pinned || timestamp(b) - timestamp(a) || a.id.localeCompare(b.id);
-    });
-  const showDraft=authenticated&&draftVisible&&(groupView==='all'||groupView===draftGroup);
-  const signature = JSON.stringify([groupView, query, showDraft, draftToken, state.telegram_new_conversation, groups().map(group=>[group.id,group.name]), state.current_chat_id, state.telegram_conversation_id, activeRuns(), mutation,
+  const visible = state.items.filter(item => !isArchived(item))
+    .sort((a, b) => Number(b.pinned || 0) - Number(a.pinned || 0) || timestamp(b) - timestamp(a) || a.id.localeCompare(b.id));
+  const projects = userProjects();
+  if (draftGroup !== 'ungrouped' && !projectById(draftGroup)) draftGroup = 'ungrouped';
+  const showDraft = authenticated && draftVisible;
+  const signature = JSON.stringify([viewMode, showDraft, draftToken, draftGroup, state.telegram_new_conversation,
+    projects.map(group => [group.id, group.name, group.work_dir, group.work_dir_exists, group.instructions]),
+    state.current_chat_id, state.telegram_conversation_id, activeRuns(), mutation,
     [...expandedChildren], [...collapsedGroups], visible.map(item => [item.id, title(item), groupFor(item), item.group_id, item.pinned,
       item.parent_conversation_id, item.branch_mode, item.owner_conversation_id])]);
   if (signature === listSignature) return;
@@ -436,7 +468,7 @@ function renderList() {
     }
   }
   const visited = new Set();
-  function renderTree(item, depth = 0) {
+  function renderTree(item, depth = 0, {showProjectTag = false} = {}) {
     if (visited.has(item.id)) return null;
     visited.add(item.id);
     const nested = descendants.get(item.id) || [];
@@ -444,15 +476,21 @@ function renderList() {
     rows.set(item.id, entry);
     const current = item.id === state.current_chat_id;
     const branched = isBranch(item);
+    const proj = showProjectTag ? projectById(item.group_id) : null;
     entry.row.classList.toggle('is-current', current);
     entry.row.classList.toggle('is-archived', isArchived(item));
     entry.row.classList.toggle('is-branch', branched);
     entry.row.classList.toggle('is-child', !!item.owner_conversation_id);
     entry.row.style.setProperty('--conv-depth', String(Math.min(depth, 3)));
-    entry.row.classList.toggle('is-pinned',!!item.pinned&&!query);
+    entry.row.classList.toggle('is-pinned', !!item.pinned);
     entry.row.classList.toggle('is-pending', mutation?.name === 'switch' && mutation.id === item.id);
     entry.pinBadge.hidden = !item.pinned;
-    entry.branch.hidden = !branched||!!item.owner_conversation_id;
+    entry.projectPill.hidden = !proj || depth > 0;
+    if (proj && depth === 0) {
+      entry.projectPill.textContent = proj.name;
+      entry.projectPill.title = '所属项目：' + proj.name + (proj.work_dir ? ' · ' + proj.work_dir : '');
+    }
+    entry.branch.hidden = !branched || !!item.owner_conversation_id;
     entry.childBadge.hidden = !item.owner_conversation_id;
     entry.childBadge.title = '子对话 · 父对话：' + title(itemById(item.owner_conversation_id));
     if (branched) {
@@ -482,77 +520,182 @@ function renderList() {
     if (!nested.length) return entry.row;
     const childList = node('div', {class: 'conv-child-list', id: 'conversation-children-' + item.id,
       role: 'group', 'aria-label': title(item) + '的子对话', hidden: expandedChildren.has(item.id) ? null : ''});
-    for (const child of nested) childList.append(...[renderTree(child, depth + 1)].filter(Boolean));
+    for (const child of nested) childList.append(...[renderTree(child, depth + 1, {showProjectTag: false})].filter(Boolean));
     return node('div', {class: 'conv-tree-node'}, entry.row, childList);
   }
-  const roots = visible.filter(item => !item.owner_conversation_id || !visibleIds.has(item.owner_conversation_id));
-  const sections = [], sectionMap = new Map();
-  function ensureSection(key, label, {isPinned = false, isSearch = false} = {}) {
-    let sec = sectionMap.get(key);
-    if (!sec) {
-      sec = {key, label, isPinned, isSearch, nodes: []};
-      sectionMap.set(key, sec);
-      sections.push(sec);
-    }
-    return sec;
-  }
-  if (showDraft) children.push(renderDraftRow());
-  // Keep malformed imported ownership cycles visible and finite.
-  for (const item of [...roots, ...visible]) {
-    if (visited.has(item.id)) continue;
-    const treeNode = renderTree(item);
-    if (!treeNode) continue;
-    if (query) {
-      ensureSection('search', '搜索结果 · ' + visible.length, {isSearch: true}).nodes.push(treeNode);
-    } else if (item.pinned) {
-      ensureSection('pinned', '置顶', {isPinned: true}).nodes.push(treeNode);
-    } else {
-      const dateLabel = groupFor(item);
-      ensureSection(dateLabel, dateLabel).nodes.push(treeNode);
-    }
-  }
-  sections.forEach((sec, idx) => {
-    if (sec.isSearch) {
-      children.push(node('h3', {class: 'conv-date-group'}, sec.label), ...sec.nodes);
-      return;
-    }
-    const collapsed = collapsedGroups.has(sec.key);
-    const bodyId = 'conv-section-' + idx;
-    const countText = String(sec.nodes.length);
-    const ariaName = sec.isPinned ? '置顶对话' : sec.label;
+  let sectionSeq = 0;
+  function makeCollapsibleSection(key, label, bodyNodes, {isPinned = false, count = null, bodyClass = 'conv-group-body', sectionClass = 'conv-group-section', ariaLabel = null} = {}) {
+    const collapsed = collapsedGroups.has(key);
+    const bodyId = 'conv-section-' + (sectionSeq++);
+    const countVal = count != null ? count : bodyNodes.length;
+    const countText = String(countVal);
+    const ariaName = ariaLabel || (isPinned ? '置顶对话' : label);
     const headParts = [
       node('span', {class: 'conv-group-chevron', 'aria-hidden': 'true'}, icon('chevron')),
-      node('span', {class: 'conv-group-label'}, sec.label),
-      collapsed ? node('span', {class: 'conv-group-count', 'aria-hidden': 'true'}, countText) : null,
+      node('span', {class: 'conv-group-label'}, label),
+      collapsed && countVal > 0 ? node('span', {class: 'conv-group-count', 'aria-hidden': 'true'}, countText) : null,
     ];
     const toggleBtn = button(headParts, () => {
-      if (collapsedGroups.has(sec.key)) collapsedGroups.delete(sec.key);
-      else collapsedGroups.add(sec.key);
+      if (collapsedGroups.has(key)) collapsedGroups.delete(key);
+      else collapsedGroups.add(key);
       saveCollapsedGroups();
       renderList();
     }, {
-      class: 'conv-date-group is-collapsible' + (sec.isPinned ? ' is-pinned-group' : '') + (collapsed ? ' is-collapsed' : ''),
-      'data-group-key': sec.key,
-      'data-focus': 'group:' + sec.key,
+      class: 'conv-date-group is-collapsible' + (isPinned ? ' is-pinned-group' : '') + (collapsed ? ' is-collapsed' : ''),
+      'data-group-key': key,
+      'data-focus': 'group:' + key,
       'aria-expanded': String(!collapsed),
       'aria-controls': bodyId,
-      'aria-label': (collapsed ? '展开' : '收起') + ariaName + '（' + countText + '）',
-      title: (collapsed ? '点击展开' : '点击折叠') + ariaName + '（' + countText + '）',
+      'aria-label': (collapsed ? '展开' : '收起') + ariaName + (countVal > 0 ? '（' + countText + '）' : ''),
+      title: (collapsed ? '点击展开' : '点击折叠') + ariaName + (countVal > 0 ? '（' + countText + '）' : ''),
     });
     const body = node('div', {
-      class: 'conv-group-body',
+      class: bodyClass,
       id: bodyId,
       role: 'group',
       'aria-label': ariaName,
       hidden: collapsed ? '' : null,
-    }, ...sec.nodes);
-    children.push(node('div', {class: 'conv-group-section' + (collapsed ? ' is-collapsed' : '')}, toggleBtn, body));
-  });
-  if (!visible.length && !showDraft) {
+    }, ...bodyNodes);
+    return node('div', {class: sectionClass + (collapsed ? ' is-collapsed' : '')}, toggleBtn, body);
+  }
+  function buildDateSections(itemsList, {showProjectTag = false} = {}) {
+    const buckets = [], bucketMap = new Map();
+    const sorted = [...itemsList].sort((a, b) => timestamp(b) - timestamp(a) || a.id.localeCompare(b.id));
+    for (const item of sorted) {
+      if (visited.has(item.id)) continue;
+      const treeNode = renderTree(item, 0, {showProjectTag});
+      if (!treeNode) continue;
+      const dateLabel = groupFor(item);
+      let bucket = bucketMap.get(dateLabel);
+      if (!bucket) { bucket = {label: dateLabel, nodes: []}; bucketMap.set(dateLabel, bucket); buckets.push(bucket); }
+      bucket.nodes.push(treeNode);
+    }
+    return buckets.map(bucket => makeCollapsibleSection(bucket.label, bucket.label, bucket.nodes));
+  }
+  const roots = visible.filter(item => !item.owner_conversation_id || !visibleIds.has(item.owner_conversation_id));
+  const pinnedRoots = roots.filter(item => item.pinned).sort((a, b) => timestamp(b) - timestamp(a) || a.id.localeCompare(b.id));
+  const unpinnedRoots = roots.filter(item => !item.pinned);
+
+  if (viewMode === 'time') {
+    if (showDraft) children.push(renderDraftRow(true));
+    if (pinnedRoots.length) {
+      const pinnedNodes = pinnedRoots.map(item => renderTree(item, 0, {showProjectTag: true})).filter(Boolean);
+      if (pinnedNodes.length) children.push(makeCollapsibleSection('pinned', '置顶', pinnedNodes, {isPinned: true}));
+    }
+    children.push(...buildDateSections(unpinnedRoots, {showProjectTag: true}));
+    // Keep malformed imported ownership cycles visible and finite.
+    const orphanNodes = [];
+    for (const item of visible) {
+      if (visited.has(item.id)) continue;
+      const treeNode = renderTree(item, 0, {showProjectTag: true});
+      if (treeNode) orphanNodes.push(treeNode);
+    }
+    if (orphanNodes.length) children.push(makeCollapsibleSection('更早', '更早', orphanNodes));
+  } else {
+    // 「按项目」视图：置顶 → 项目 → 无项目对话
+    if (pinnedRoots.length) {
+      const pinnedNodes = pinnedRoots.map(item => renderTree(item, 0, {showProjectTag: true})).filter(Boolean);
+      if (pinnedNodes.length) children.push(makeCollapsibleSection('pinned', '置顶', pinnedNodes, {isPinned: true, sectionClass: 'conv-group-section conv-section-tier'}));
+    }
+    if (projects.length) {
+      const folderNodes = projects.map(proj => {
+        const folderKey = 'project:' + proj.id;
+        const folderCollapsed = collapsedGroups.has(folderKey);
+        const bodyId = 'conv-project-body-' + proj.id;
+        const projItems = unpinnedRoots
+          .filter(item => (item.group_id || 'ungrouped') === proj.id)
+          .sort((a, b) => timestamp(b) - timestamp(a) || a.id.localeCompare(b.id));
+        const projPinnedCount = pinnedRoots.filter(item => (item.group_id || 'ungrouped') === proj.id).length;
+        const bodyItems = [];
+        if (showDraft && draftGroup === proj.id) bodyItems.push(renderDraftRow(false));
+        for (const item of projItems) {
+          const treeNode = renderTree(item, 0, {showProjectTag: false});
+          if (treeNode) bodyItems.push(treeNode);
+        }
+        if (!bodyItems.length) {
+          bodyItems.push(node('p', {class: 'conv-project-empty'}, projPinnedCount ? '全部对话已置顶' : '暂无对话'));
+        }
+        const missingDir = Boolean(proj.work_dir && proj.work_dir_exists === false);
+        const toggleTitle = proj.work_dir
+          ? (missingDir ? '⚠️ 目录不存在：' + proj.work_dir + '（自动降级到默认 workspace/）' : '工作目录：' + proj.work_dir)
+          : '未绑定专属目录（使用默认 workspace/）';
+        const toggleBtn = button([
+          node('span', {class: 'conv-group-chevron', 'aria-hidden': 'true'}, icon('chevron')),
+          node('span', {class: 'conv-project-icon', 'aria-hidden': 'true'}, icon('folder')),
+          node('span', {class: 'conv-project-name'}, proj.name),
+          missingDir ? node('span', {class: 'conv-project-warn', title: toggleTitle, 'aria-label': '项目目录不存在'}, icon('alert')) : null,
+          folderCollapsed && projItems.length > 0 ? node('span', {class: 'conv-group-count', 'aria-hidden': 'true'}, String(projItems.length)) : null,
+        ], () => {
+          if (collapsedGroups.has(folderKey)) collapsedGroups.delete(folderKey);
+          else collapsedGroups.add(folderKey);
+          saveCollapsedGroups();
+          renderList();
+        }, {
+          class: 'conv-project-toggle' + (folderCollapsed ? ' is-collapsed' : ''),
+          'data-group-key': folderKey,
+          'data-focus': 'project:' + proj.id,
+          'aria-expanded': String(!folderCollapsed),
+          'aria-controls': bodyId,
+          title: toggleTitle,
+        });
+        const newInProj = button(icon('plus'), event => {
+          event.stopPropagation();
+          createConversation(proj.id);
+        }, {
+          class: 'conv-project-action conv-icon-button',
+          'data-project-new': proj.id,
+          'aria-label': '在项目「' + proj.name + '」中新建对话',
+          title: '在此项目中新建对话',
+        });
+        const editProj = button(icon('more'), event => {
+          event.stopPropagation();
+          groupDialog(proj);
+        }, {
+          class: 'conv-project-action conv-icon-button',
+          'data-project-edit': proj.id,
+          'aria-label': '管理项目「' + proj.name + '」',
+          title: '管理项目设置',
+        });
+        const head = node('div', {class: 'conv-project-head'}, toggleBtn, node('div', {class: 'conv-project-actions'}, newInProj, editProj));
+        const body = node('div', {
+          class: 'conv-project-body',
+          id: bodyId,
+          role: 'group',
+          'aria-label': '项目：' + proj.name,
+          hidden: folderCollapsed ? '' : null,
+        }, ...bodyItems);
+        return node('div', {class: 'conv-project-folder' + (folderCollapsed ? ' is-collapsed' : ''), 'data-project-id': proj.id}, head, body);
+      });
+      children.push(makeCollapsibleSection('section:projects', '项目', folderNodes, {
+        count: projects.length,
+        sectionClass: 'conv-group-section conv-section-tier',
+        ariaLabel: '项目列表',
+      }));
+    }
+    const unassignedItems = unpinnedRoots.filter(item => !projectById(item.group_id));
+    const unassignedNodes = [];
+    if (showDraft && draftGroup === 'ungrouped') unassignedNodes.push(renderDraftRow(false));
+    unassignedNodes.push(...buildDateSections(unassignedItems, {showProjectTag: false}));
+    // Keep malformed imported ownership cycles visible and finite.
+    for (const item of visible) {
+      if (visited.has(item.id)) continue;
+      const treeNode = renderTree(item, 0, {showProjectTag: false});
+      if (treeNode) unassignedNodes.push(treeNode);
+    }
+    if (unassignedNodes.length || projects.length) {
+      if (!unassignedNodes.length) unassignedNodes.push(node('p', {class: 'conv-project-empty'}, '暂无无项目对话'));
+      children.push(makeCollapsibleSection('section:ungrouped', '无项目对话', unassignedNodes, {
+        count: unassignedItems.length,
+        bodyClass: 'conv-group-body conv-ungrouped-body',
+        sectionClass: 'conv-group-section conv-section-tier',
+        ariaLabel: '无项目对话',
+      }));
+    }
+  }
+  if (!visible.length && !showDraft && !projects.length) {
     children.push(node('div', {class: 'conv-list-empty'},
-      node('strong', {}, query ? '没有找到对话' : '从一段新对话开始'),
-      node('p', {}, query ? '换个关键词，或清除搜索。' : '你的对话会保留在这里，随时回来继续。'),
-      query ? button('清除搜索', () => { search.value = ''; render(); search.focus(); }) : null));
+      node('strong', {}, '从一段新对话开始'),
+      node('p', {}, '你的对话会保留在这里，随时回来继续。')));
   }
   list.replaceChildren(...children);
   list.setAttribute('aria-busy', 'false');
@@ -614,15 +757,35 @@ function render() {
   const listTitle = $('conversation-list-title');
   if (listTitle) {
     const searching = Boolean(search.value.trim());
-    listTitle.textContent = searching ? '全局搜索' : groupView === 'all' ? '全部对话' : groupName(groupView);
+    listTitle.textContent = searching ? '全局搜索' : (viewMode === 'time' ? '按时间' : '按项目');
     if (listTitle.parentElement) listTitle.parentElement.hidden = !searching;
   }
-  const select = $('conversation-group-select');
-  if (select) {
-    const options = [groups()[0],{id:'all',name:'全部对话'},...groups().slice(1)];
-    select.replaceChildren(...options.map(item => node('option',{value:item.id},item.name)));
-    if(!options.some(item => item.id === groupView))groupView='ungrouped';
-    select.value = groupView;
+  for (const tab of document.querySelectorAll('.conv-view-tab')) {
+    const active = tab.dataset.view === viewMode;
+    tab.classList.toggle('is-active', active);
+    tab.setAttribute('aria-selected', String(active));
+  }
+  const badge = $('conversation-project-badge');
+  if (badge) {
+    const linked = state.telegram_new_conversation;
+    const activeGid = selected ? selected.group_id : (linked?.token === draftToken ? linked.group_id : (draftVisible ? draftGroup : 'ungrouped'));
+    const proj = projectById(activeGid);
+    if (proj) {
+      const missing = Boolean(proj.work_dir && proj.work_dir_exists === false);
+      badge.hidden = false;
+      badge.classList.toggle('is-missing', missing);
+      badge.dataset.projectId = proj.id;
+      badge.replaceChildren(icon(missing ? 'alert' : 'folder'), node('span', {}, proj.name));
+      badge.title = missing
+        ? '项目「' + proj.name + '」目录不存在：' + proj.work_dir + '（当前降级到默认 workspace/，点击修改）'
+        : proj.work_dir
+          ? '项目「' + proj.name + '」· 目录：' + proj.work_dir + '（点击管理项目）'
+          : '项目「' + proj.name + '」· 未绑定目录，使用默认 workspace/（点击设置）';
+      badge.setAttribute('aria-label', '所属项目：' + proj.name);
+    } else {
+      badge.hidden = true;
+      delete badge.dataset.projectId;
+    }
   }
   if (listReady) renderList();
   renderRunning();
@@ -722,24 +885,28 @@ function openMenu(id, trigger) {
   const setBot=button(botCurrent?'🤖 Bot 当前对话':'🤖 设为 Bot 当前对话',()=>setBotConversation(item),{role:'menuitem'});
   setBot.disabled=botCurrent||isArchived(item)||!state.telegram_configured;
   setBot.title=!state.telegram_configured?'此部署未配置 Telegram Bot':isArchived(item)?'请先恢复已归档会话':botCurrent?'Bot 已使用此对话':'只改变 Bot 的选择，不切换网页或终端，不改投运行任务';
-  const pin=button(item.pinned?'📌 取消组内置顶':'📌 组内置顶',async()=>{
+  const pin=button(item.pinned?'📌 取消置顶':'📌 置顶对话',async()=>{
     closeMenu(false);
-    try{await groupMutation('/api/workbench/conversations/'+(item.pinned?'unpin':'pin'),{id:item.id,group_id:item.group_id||'ungrouped'});notify(item.pinned?'已取消组内置顶':'已在「'+groupName(item.group_id||'ungrouped')+'」置顶');}
+    try{await groupMutation('/api/workbench/conversations/'+(item.pinned?'unpin':'pin'),{id:item.id,group_id:item.group_id||'ungrouped'});notify(item.pinned?'已取消置顶':'已置顶对话');}
     catch(error){notify(error.message,{error:true,retry:refresh});}
   },{role:'menuitem'});
-  pin.title='所属分组：'+groupName(item.group_id||'ungrouped');
+  pin.title='所属项目：'+groupName(item.group_id||'ungrouped');
   pin.disabled=isArchived(item);if(pin.disabled)pin.title='归档期间保留原置顶信息';
   const moveWrapper=node('div',{class:'conv-move-menu'});
-  moveTrigger=button([node('span',{},'移动到'),node('span',{class:'conv-menu-caret','aria-hidden':'true'},'›')],()=>moveSubmenu.hidden?showMoveMenu():hideMoveMenu(),{role:'menuitem','aria-haspopup':'menu','aria-expanded':'false'});
+  moveTrigger=button([node('span',{},'移动到项目'),node('span',{class:'conv-menu-caret','aria-hidden':'true'},'›')],()=>moveSubmenu.hidden?showMoveMenu():hideMoveMenu(),{role:'menuitem','aria-haspopup':'menu','aria-expanded':'false'});
   moveTrigger.disabled=!!item.owner_conversation_id||isArchived(item);
-  if(isArchived(item))moveTrigger.title='归档对话通过恢复操作返回原分组';
-  if(item.owner_conversation_id)moveTrigger.title='子对话跟随父对话分组';
-  moveSubmenu=node('div',{class:'conv-group-submenu',role:'menu','aria-label':'移动到分组',tabindex:'-1',hidden:''});
+  if(isArchived(item))moveTrigger.title='归档对话通过恢复操作返回原项目';
+  if(item.owner_conversation_id)moveTrigger.title='子对话跟随父对话所属项目';
+  moveSubmenu=node('div',{class:'conv-group-submenu',role:'menu','aria-label':'移动到项目',tabindex:'-1',hidden:''});
   const moveButtons=groups().map(group=>button((group.id===(item.group_id||'ungrouped')?'✓ ':'')+group.name,async()=>{
     closeMenu(false);
-    try{await groupMutation('/api/workbench/conversations/move',{id:item.id,group_id:group.id});notify('已移动到「'+group.name+'」');}
+    try{
+      await groupMutation('/api/workbench/conversations/move',{id:item.id,group_id:group.id});
+      expandProjectContainer(group.id);
+      notify('已移动到「'+group.name+'」');
+    }
     catch(error){notify(error.message,{error:true,retry:refresh});}
-  },{role:'menuitem',disabled:group.id===(item.group_id||'ungrouped')?'':null}));
+  },{role:'menuitem',disabled:group.id===(item.group_id||'ungrouped')?'':null,title:group.work_dir?('工作目录：'+group.work_dir):null}));
   moveSubmenu.append(...moveButtons);moveWrapper.append(moveTrigger,moveSubmenu);
   moveWrapper.addEventListener('pointerenter',event=>{if(event.pointerType!=='touch'&&!moveTrigger.disabled)showMoveMenu();});
   moveWrapper.addEventListener('pointerleave',event=>{if(event.pointerType!=='touch')moveHideTimer=setTimeout(()=>hideMoveMenu(),150);});
@@ -1043,13 +1210,17 @@ window.XGentConversations = {
     if(!itemById(id)){const item={id,name:'新对话',generation:result.generation,archived:0,group_id:groupId,created_at:Date.now()/1000};state.items=[item,...state.items];itemIndex.set(id,item);listSignature='';}
     window.dispatchEvent(new CustomEvent('xgent-conversation-materialized',{detail:{conversation_id:id,generation:result.generation,token,adopted}}));
     if(draftToken===token){draftToken=null;draftVisible=false;try{sessionStorage.removeItem('xgent-new-conversation-token');}catch{}}
-    if(adopted){if(groupId!=='all')groupView=groupId;selectLocal(id,'replace',{materialized:true,token,generation:result.generation});}
+    if(adopted){expandProjectContainer(groupId);selectLocal(id,'replace',{materialized:true,token,generation:result.generation});}
     else render();
     request=null;refresh();return adopted;
   },
   get isNew(){return !localCurrent;},
   get newToken(){return newToken();},
-  get newGroup(){const linked=state.telegram_new_conversation;return linked?.token===draftToken?linked.group_id||'ungrouped':draftVisible?draftGroup:groupView==='all'?'ungrouped':groupView;},
+  get newGroup(){const linked=state.telegram_new_conversation;return linked?.token===draftToken?linked.group_id||'ungrouped':draftVisible?draftGroup:'ungrouped';},
+  get viewMode(){return viewMode;},
+  setViewMode,
+  createInProject:gid=>createConversation(gid),
+  openProjectDialog:gid=>groupDialog(gid?projectById(gid):null),
   restore:id=>restoreConversation(id),
   enter:async(id,message)=>{if(isArchived(itemById(id))){enteredArchives.add(id);try{sessionStorage.setItem('xgent-entered-archives',JSON.stringify([...enteredArchives]));}catch{}}if(!await selectConversation(id))return false;if(message)location.hash=conversationHref(id)+'&message='+encodeURIComponent(message);return true;},
   enteredArchive:id=>enteredArchives.has(id),
@@ -1062,32 +1233,103 @@ window.XGentConversations = {
   get archived(){return isArchived(itemById(state.current_chat_id));},
   get current() { return state.current_chat_id; }, get running() { return runningFor(state.current_chat_id); }, get runs() { return activeRuns(); },
 };
-const groupSelect = $('conversation-group-select');
-groupSelect?.addEventListener('change', () => { closeMenu(false);search.value='';groupView = groupSelect.value || 'ungrouped'; render(); scroll.scrollTop = 0; });
-function groupDialog(group = null) {
-  if(group?.id==='ungrouped'){notify('“默认分组”是保留分组，不能删除或重命名');return;}
-  const dialog=node('dialog',{class:'conv-dialog','aria-label':group?'管理分组':'新建分组'});
-  const input=node('input',{type:'text',maxlength:80,required:'', 'aria-label':'分组名称'});input.value=group?.name||'';
-  const error=node('p',{role:'alert'}),form=node('form',{},node('h2',{},group?'管理分组':'新建分组'),node('label',{},'分组名称',input),error);
-  const cancel=button('取消',()=>dialog.close());
-  const save=node('button',{type:'submit',class:'conv-save'},'保存');
-  form.onsubmit=async event=>{event.preventDefault();save.disabled=true;
-    try{const result=await groupMutation('/api/workbench/conversation-groups/'+(group?'rename':'create'),{group_id:group?.id,name:input.value.trim()});if(!group)groupView=result.group_id;dialog.close();render();}
-    catch(exc){error.textContent=exc.message;}finally{save.disabled=false;}
-  };
-  const controls=node('div',{class:'conv-dialog-actions'},cancel,save);
-  if(group)controls.prepend(button('删除分组',async()=>{
-    if(!confirm('删除「'+group.name+'」？其中对话将移到“默认分组”，组内置顶会清除，不会删除对话。'))return;
-    try{await groupMutation('/api/workbench/conversation-groups/delete',{group_id:group.id});groupView='ungrouped';dialog.close();render();}
-    catch(exc){error.textContent=exc.message;}
-  },{class:'danger'}));
-  form.append(controls);dialog.append(form);document.body.append(dialog);dialog.addEventListener('close',()=>dialog.remove(),{once:true});dialog.showModal();input.focus();
-}
-$('conversation-group-new')?.addEventListener('click',()=>groupDialog());
-$('conversation-group-edit')?.addEventListener('click',()=>{
-  if(groupView==='all'){notify('请先选择一个分组');return;}
-  groupDialog(groups().find(item=>item.id===groupView));
+$('conversation-view-projects')?.addEventListener('click', () => setViewMode('projects'));
+$('conversation-view-time')?.addEventListener('click', () => setViewMode('time'));
+$('conversation-project-badge')?.addEventListener('click', event => {
+  const pid = event.currentTarget.dataset.projectId;
+  const proj = projectById(pid);
+  if (proj) groupDialog(proj);
 });
+function groupDialog(group = null) {
+  if (group?.id === 'ungrouped') { notify('“无项目对话”是保留分类，不能删除或重命名'); return; }
+  const dialog = node('dialog', {class: 'conv-dialog conv-project-dialog', 'aria-label': group ? '管理项目' : '新建项目'});
+  const nameInput = node('input', {type: 'text', maxlength: 80, required: '', placeholder: '例如：omnipulse / 博客重构', 'aria-label': '项目名称'});
+  nameInput.value = group?.name || '';
+  const dirInput = node('input', {type: 'text', maxlength: 1024, placeholder: '例如：/home/hanling/my-project（留空使用默认 workspace/）', 'aria-label': '项目目录路径'});
+  dirInput.value = group?.work_dir || '';
+  const createDirBox = node('input', {type: 'checkbox'});
+  const dirStatus = node('p', {class: 'conv-project-hint'});
+  if (group?.work_dir) {
+    if (group.work_dir_exists === false) {
+      dirStatus.classList.add('is-warn');
+      dirStatus.textContent = '⚠️ 该目录当前在服务器上不存在，对话已保留并自动降级到默认 workspace/；可勾选下方自动创建或修改路径。';
+    } else if (group.work_dir_exists === true) {
+      dirStatus.classList.add('is-ok');
+      dirStatus.textContent = '✓ 目录存在，该项目下的对话与子智能体默认在此目录执行命令和读写相对路径。';
+    }
+  } else {
+    dirStatus.textContent = '绑定后，该项目下的 AI 命令与相对路径默认在该目录内执行；技能与长期记忆仍保持全局共享。';
+  }
+  const instInput = node('textarea', {rows: 3, maxlength: 4000, placeholder: '可选：补充该项目的技术栈、代码规范或注意事项，将自动注入该项目对话的 AI 系统提示词。', 'aria-label': '项目专属说明'});
+  instInput.value = group?.instructions || '';
+  const error = node('p', {role: 'alert', style: 'margin:8px 0 0;color:var(--danger);font-size:12.5px'});
+  const cancel = button('取消', () => dialog.close());
+  const save = node('button', {type: 'submit', class: 'conv-save'}, group ? '保存修改' : '创建项目');
+  const closeBtn = button(icon('close'), () => dialog.close(), {class: 'conv-icon-button', 'aria-label': '关闭'});
+  const form = node('form', {},
+    node('div', {class: 'conv-dialog-heading'}, node('h2', {}, group ? '管理项目' : '新建项目'), closeBtn),
+    node('div', {class: 'conv-project-field'}, node('label', {}, '项目名称', nameInput)),
+    node('div', {class: 'conv-project-field'},
+      node('label', {}, '项目目录路径（服务器绝对路径，可选）', dirInput),
+      dirStatus,
+      node('label', {class: 'conv-project-check'}, createDirBox, node('span', {}, '目录不存在时自动创建该文件夹'))),
+    node('div', {class: 'conv-project-field'}, node('label', {}, '项目专属说明（可选）', instInput)),
+    error,
+  );
+  form.onsubmit = async event => {
+    event.preventDefault();
+    save.disabled = true; error.textContent = '';
+    try {
+      const endpoint = group ? '/api/workbench/conversation-groups/update' : '/api/workbench/conversation-groups/create';
+      const result = await groupMutation(endpoint, {
+        group_id: group?.id,
+        name: nameInput.value.trim(),
+        work_dir: dirInput.value.trim(),
+        instructions: instInput.value.trim(),
+        create_dir: createDirBox.checked,
+      });
+      expandProjectContainer(result.group_id);
+      dialog.close();
+      render();
+      notify(group ? '已保存项目「' + nameInput.value.trim() + '」' : '已创建项目「' + nameInput.value.trim() + '」');
+    } catch (exc) {
+      error.textContent = exc.message;
+    } finally {
+      save.disabled = false;
+    }
+  };
+  const controls = node('div', {class: 'conv-dialog-actions'}, cancel, save);
+  if (group) {
+    const deleteBox = node('div', {class: 'conv-project-delete-box', hidden: ''});
+    const confirmDelete = button('确认删除项目', async () => {
+      confirmDelete.disabled = true; error.textContent = '';
+      try {
+        await groupMutation('/api/workbench/conversation-groups/delete', {group_id: group.id});
+        dialog.close();
+        render();
+        notify('已删除项目「' + group.name + '」，其中对话已移回「无项目对话」');
+      } catch (exc) {
+        error.textContent = exc.message;
+        confirmDelete.disabled = false;
+      }
+    }, {class: 'danger'});
+    const cancelDelete = button('先不删', () => { deleteBox.hidden = true; });
+    deleteBox.append(
+      node('p', {}, '确定删除项目「' + group.name + '」？其中的对话将全部移回「无项目对话」，不会删除对话，也不会删除服务器上的项目文件夹。'),
+      node('div', {class: 'conv-project-delete-actions'}, cancelDelete, confirmDelete),
+    );
+    const deleteTrigger = button('删除项目', () => { deleteBox.hidden = !deleteBox.hidden; if (!deleteBox.hidden) cancelDelete.focus(); }, {class: 'danger conv-delete-left'});
+    controls.prepend(deleteTrigger);
+    form.append(deleteBox);
+  }
+  form.append(controls);
+  dialog.append(form);
+  document.body.append(dialog);
+  dialog.addEventListener('close', () => dialog.remove(), {once: true});
+  dialog.showModal();
+  nameInput.focus();
+}
+$('conversation-group-new')?.addEventListener('click', () => groupDialog());
 function start() { authenticated = true; render(); refresh(); }
 window.addEventListener('xgent-authenticated', start);
 window.addEventListener('xgent-live-state', event => {

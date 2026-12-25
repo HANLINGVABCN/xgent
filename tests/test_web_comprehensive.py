@@ -36,19 +36,24 @@ def test_group_pins_are_isolated_and_switching_groups_never_switches_chat(
     action("conversations/move", id=b, group_id=ga)
     action("conversations/pin", id=a, group_id=ga)
     page.evaluate("window.XGentConversations.refresh()")
-    page.locator("#conversation-group-select").select_option(ga)
-    page.wait_for_function('document.querySelectorAll(".conv-row").length===2')
-    assert page.locator(".conv-row").first.get_attribute("data-conversation-id") == a
+    fa = page.locator(f'.conv-project-folder[data-project-id="{ga}"]')
+    fb = page.locator(f'.conv-project-folder[data-project-id="{gb}"]')
+    fa.wait_for()
+    fb.wait_for()
+    assert page.locator(f'.conv-row[data-conversation-id="{a}"]').is_visible()
+    assert page.locator(f'.conv-row[data-conversation-id="{a}"]').evaluate("el => el.classList.contains('is-pinned')")
+    assert fa.locator(f'.conv-row[data-conversation-id="{b}"]').is_visible()
+    assert fb.locator(".conv-row").count() == 0
     selected = page.evaluate("window.XGentConversations.current")
-    page.locator("#conversation-group-select").select_option(gb)
-    assert page.locator(".conv-row").count() == 0
+    page.locator("#conversation-view-time").click()
     assert page.evaluate("window.XGentConversations.current") == selected
-    page.locator("#conversation-group-select").select_option("all")
     assert page.locator(".conv-row.is-pinned").count() == 1
     ids = page.locator(".conv-row").evaluate_all(
         "(rows)=>rows.map(row=>row.dataset.conversationId)"
     )
     assert ids.index(a) < ids.index(b)
+    page.locator("#conversation-view-projects").click()
+    assert page.evaluate("window.XGentConversations.current") == selected
     page.locator("#conversation-search").fill("pin isolation")
     result = page.locator(".global-search-hit").first
     result.wait_for()

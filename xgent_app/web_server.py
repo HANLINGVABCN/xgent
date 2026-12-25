@@ -581,6 +581,12 @@ class _Handler:
                 self._handle_term_sessions()
             elif path == "/":
                 self._serve_index()
+            elif path == "/manifest.webmanifest":
+                self._serve_pwa_manifest()
+            elif path == "/sw.js":
+                self._serve_pwa_sw()
+            elif path in ("/pwa-icon-180.png", "/pwa-icon-192.png", "/pwa-icon-512.png", "/pwa-icon-maskable-512.png"):
+                self._serve_pwa_icon(path)
             elif path == "/terminal":
                 self._serve_terminal()
             elif path == "/visual":
@@ -827,6 +833,71 @@ class _Handler:
             logger.warning('workbench operation failed: %s %s', method, resource)
             self._send_json({'error': '操作失败，请检查配置或稍后重试；写入结果可在对应列表确认'}, status=500)
 
+    def _read_public_branding(self) -> Tuple[Any, int]:
+        from .web_branding import DEFAULT_BRANDING
+        if self.config.read_branding is None:
+            return DEFAULT_BRANDING, 0
+        try:
+            result = self._run_coro(self.config.read_branding())
+            return result.get("branding", DEFAULT_BRANDING), int(result.get("revision") or 0)
+        except Exception:
+            return DEFAULT_BRANDING, 0
+
+    def _serve_pwa_manifest(self) -> None:
+        from .web_pwa import build_manifest
+        branding, revision = self._read_public_branding()
+        payload = build_manifest(branding, revision=revision)
+        self._finish_response(
+            payload,
+            status=200,
+            content_type="application/manifest+json; charset=utf-8",
+            headers=[
+                ("Cache-Control", "no-cache"),
+                ("X-Content-Type-Options", "nosniff"),
+            ],
+        )
+
+    def _serve_pwa_sw(self) -> None:
+        from .web_pwa import SW_SCRIPT
+        self._finish_response(
+            SW_SCRIPT,
+            status=200,
+            content_type="application/javascript; charset=utf-8",
+            headers=[
+                ("Service-Worker-Allowed", "/"),
+                ("Cache-Control", "no-cache"),
+                ("X-Content-Type-Options", "nosniff"),
+            ],
+        )
+
+    def _serve_pwa_icon(self, path: str) -> None:
+        from .web_pwa import PWA_ICON_SPECS, render_pwa_icon
+        spec = PWA_ICON_SPECS.get(path)
+        if spec is None:
+            self._send_json({"error": "not found"}, status=404)
+            return
+        size, maskable = spec
+        branding, revision = self._read_public_branding()
+        etag = f'"pwa-{revision}-{size}-{int(maskable)}"'
+        if self.headers.get("If-None-Match") == etag:
+            self._finish_response(
+                None,
+                status=304,
+                headers=[("ETag", etag), ("Cache-Control", "public, max-age=3600")],
+            )
+            return
+        payload = render_pwa_icon(branding, size, maskable=maskable, revision=revision)
+        self._finish_response(
+            payload,
+            status=200,
+            content_type="image/png",
+            headers=[
+                ("ETag", etag),
+                ("Cache-Control", "public, max-age=3600"),
+                ("X-Content-Type-Options", "nosniff"),
+            ],
+        )
+
     def _serve_index(self) -> None:
         if not self.config.is_web_enabled():
             self._send_html(render_web_disabled_page(self.config.is_terminal_enabled()))
@@ -838,6 +909,9 @@ class _Handler:
         except OSError:
             self._send_html(b"<h1>webui/index.html missing</h1>", status=500)
             return
+        from .web_pwa import inject_index_pwa_metadata
+        branding, revision = self._read_public_branding()
+        body = inject_index_pwa_metadata(body, branding, revision=revision)
         self._send_html(_version_asset_references(body))
 
     def _handle_login(self) -> None:

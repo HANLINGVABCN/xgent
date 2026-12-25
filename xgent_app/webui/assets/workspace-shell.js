@@ -70,3 +70,63 @@ document.addEventListener('pointerdown', hideTooltip, {passive: true});
 document.addEventListener('keydown', hideTooltip);
 window.addEventListener('resize', hideTooltip);
 window.addEventListener('hashchange', hideTooltip);
+
+// Progressive Web App (PWA): register safe pass-through Service Worker and wire home-screen install action.
+(function initPwa() {
+  if ('serviceWorker' in navigator && window.isSecureContext) {
+    navigator.serviceWorker.register('/sw.js', {scope: '/'}).catch(() => {});
+  }
+  const installBtn = $('btn-install-pwa');
+  if (!installBtn) return;
+  const isStandalone = () => Boolean(window.navigator.standalone) || matchMedia('(display-mode: standalone)').matches;
+  const isIosSafari = /iPhone|iPad|iPod/i.test(navigator.userAgent || '') && !/CriOS|FxiOS|EdgiOS/i.test(navigator.userAgent || '');
+  let deferredPrompt = null;
+
+  function syncInstallButton() {
+    if (isStandalone()) {
+      installBtn.hidden = true;
+      return;
+    }
+    installBtn.hidden = !deferredPrompt && !isIosSafari;
+  }
+
+  window.addEventListener('beforeinstallprompt', event => {
+    event.preventDefault();
+    deferredPrompt = event;
+    syncInstallButton();
+  });
+  window.addEventListener('appinstalled', () => {
+    deferredPrompt = null;
+    installBtn.hidden = true;
+  });
+
+  installBtn.addEventListener('click', async () => {
+    window.XGentWorkspaceMenu?.close(false);
+    if (deferredPrompt) {
+      const promptEvent = deferredPrompt;
+      deferredPrompt = null;
+      syncInstallButton();
+      try {
+        await promptEvent.prompt();
+        await promptEvent.userChoice;
+      } catch {}
+      return;
+    }
+    if (isIosSafari) {
+      const dialog = el('dialog', {class: 'conv-dialog', 'aria-label': '添加到主屏幕'});
+      const ok = el('button', {type: 'button', class: 'conv-save'}, '知道了');
+      ok.addEventListener('click', () => dialog.close());
+      dialog.append(
+        el('h2', {}, '安装到主屏幕'),
+        el('p', {style: 'margin:10px 0 0;line-height:1.7;font-size:13px;color:var(--text-2)'},
+          '在 Safari 中点击底部（或地址栏旁）的「分享」按钮，然后选择「添加到主屏幕」，即可作为独立应用全屏打开。'),
+        el('div', {class: 'conv-dialog-actions'}, ok),
+      );
+      dialog.addEventListener('close', () => dialog.remove(), {once: true});
+      document.body.append(dialog);
+      dialog.showModal();
+      ok.focus();
+    }
+  });
+  syncInstallButton();
+})();

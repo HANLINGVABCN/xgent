@@ -207,7 +207,7 @@ def test_two_blank_tabs_first_send_group_and_late_receipt_preserve_local_selecti
     first,second=browser_context.new_page(),browser_context.new_page()
     ready(first,base);ready(second,base)
     first.locator('#input').fill('第一标签页的独立草稿')
-    second.locator('#conversation-group-select').select_option(group)
+    second.locator(f'[data-project-new="{group}"]').click()
     second.locator('#input').fill('第二标签页首次发送')
     held=[]
     def delay(route):held.append((route,route.fetch()))
@@ -216,7 +216,6 @@ def test_two_blank_tabs_first_send_group_and_late_receipt_preserve_local_selecti
     second.wait_for_timeout(150)
     assert held
     # The accepted result must not navigate a reader who already switched away.
-    second.locator('#conversation-group-select').select_option('ungrouped')
     second.locator('.conv-row[data-conversation-id=global_memory] .conv-open').click()
     second.wait_for_function('window.XGentConversations.current==="global_memory"')
     route,response=held[0];cid=response.json()['conversation_id'];route.fulfill(response=response)

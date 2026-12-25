@@ -105,6 +105,14 @@ function applyBranding() {
   document.querySelectorAll('[data-brand-logo]').forEach(node=>renderBrandLogo(node,config));
   document.querySelectorAll('[data-brand-name]').forEach(node=>node.textContent=(node.dataset.brandPrefix||'')+config.name+(node.dataset.brandSuffix||''));
   document.title=config.name+(document.body.dataset.brandTerminal==='true'?' Terminal':' Web Chat');
+  const appleTitle=document.querySelector('meta[name="apple-mobile-web-app-title"]');
+  if(appleTitle)appleTitle.setAttribute('content',config.name);
+  if(revision>0){
+    const appleIcon=document.querySelector('link[rel="apple-touch-icon"]');
+    if(appleIcon)appleIcon.setAttribute('href','/pwa-icon-180.png?v='+revision);
+    const manifestLink=document.querySelector('link[rel="manifest"]');
+    if(manifestLink)manifestLink.setAttribute('href','/manifest.webmanifest?v='+revision);
+  }
   const subtitle=document.getElementById('login-sub');
   if(subtitle&&document.getElementById('login-code')?.hidden!==false)subtitle.textContent='请输入访问密码以继续使用 '+config.name+' Web';
   window.dispatchEvent(new CustomEvent('xgent-branding-applied',{detail:config}));

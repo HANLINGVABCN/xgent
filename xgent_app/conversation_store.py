@@ -30,6 +30,50 @@ async def _config(conn, key, default=None):
     return json.loads(row['value']) if row else default
 
 
+async def _ensure_project_group_columns(conn):
+    cursor = await conn.execute('PRAGMA table_info(conversation_groups)')
+    columns = {row['name'] for row in await cursor.fetchall()}
+    await cursor.close()
+    for column, definition in (('work_dir', 'TEXT'), ('instructions', 'TEXT')):
+        if column not in columns:
+            await conn.execute(f'ALTER TABLE conversation_groups ADD COLUMN {column} {definition}')
+
+
+def _normalize_project_work_dir(value, *, create_dir: bool = False) -> str | None:
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    if len(text) > 1024 or any(ch in text for ch in ('\x00', '\r', '\n')):
+        raise ConversationError('项目目录路径格式无效。')
+    expanded = os.path.expanduser(text)
+    if not os.path.isabs(expanded):
+        raise ConversationError('项目目录必须是服务器上的绝对路径（例如 /home/user/my-project）。')
+    normalized = os.path.normpath(expanded)
+    if create_dir and not os.path.isdir(normalized):
+        if os.path.exists(normalized):
+            raise ConversationError('项目目录路径已存在但不是文件夹。')
+        try:
+            Path(normalized).mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise ConversationError(f'无法创建项目目录：{exc}') from None
+    return normalized
+
+
+def _normalize_project_instructions(value) -> str | None:
+    if value is None:
+        return None
+    text = str(value).replace('\r\n', '\n').replace('\r', '\n').strip()
+    if not text:
+        return None
+    if len(text) > 4000:
+        raise ConversationError('项目说明最多支持 4000 个字符。')
+    if re.search(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]', text):
+        raise ConversationError('项目说明包含无效控制字符。')
+    return text
+
+
 async def _set_config(conn, key, value):
     await conn.execute('INSERT INTO config(key,value) VALUES(?,?) '
                        'ON CONFLICT(key) DO UPDATE SET value=excluded.value',
@@ -201,6 +245,7 @@ class ConversationStore(ChildConversationStore, QueueStore):
             if version >= 10:
                 await migrate_children(conn)
             if version >= 5:
+                await _ensure_project_group_columns(conn)
                 await conn.execute("UPDATE conversation_groups SET name='默认分组' WHERE id='ungrouped' AND name='未分组'")
             if version == SCHEMA_VERSION:
                 await self._repair_turn_and_branch_tokens(conn)
@@ -233,9 +278,10 @@ class ConversationStore(ChildConversationStore, QueueStore):
             if version < 5:
                 await conn.execute('CREATE TABLE IF NOT EXISTS conversation_groups ('
                     'id TEXT PRIMARY KEY,name TEXT NOT NULL,sort_order INTEGER NOT NULL DEFAULT 0,'
-                    'created_at REAL NOT NULL,updated_at REAL NOT NULL)')
+                    'created_at REAL NOT NULL,updated_at REAL NOT NULL,work_dir TEXT,instructions TEXT)')
+                await _ensure_project_group_columns(conn)
                 now = time.time()
-                await conn.execute('INSERT OR IGNORE INTO conversation_groups VALUES(?,?,?,?,?)',
+                await conn.execute('INSERT OR IGNORE INTO conversation_groups(id,name,sort_order,created_at,updated_at) VALUES(?,?,?,?,?)',
                                    ('ungrouped', '默认分组', 0, now, now))
                 cursor = await conn.execute('PRAGMA table_info(chat_sessions)')
                 columns = {row['name'] for row in await cursor.fetchall()}
@@ -390,41 +436,87 @@ class ConversationStore(ChildConversationStore, QueueStore):
                 await _set_config(conn, 'conversation_schema_version', 11)
         self._config_cache.clear()
 
+    async def get_conversation_group(self, gid):
+        from .archive_conversations import ARCHIVE_GROUP_ID
+        if not gid or gid == ARCHIVE_GROUP_ID:
+            return None
+        conn = await self._get_conn()
+        cursor = await conn.execute('SELECT * FROM conversation_groups WHERE id=? AND id<>?', (gid, ARCHIVE_GROUP_ID))
+        row = await cursor.fetchone()
+        await cursor.close()
+        if row is None:
+            return None
+        item = dict(row)
+        work_dir = (item.get('work_dir') or '').strip() or None
+        item['work_dir'] = work_dir
+        item['instructions'] = (item.get('instructions') or '').strip() or None
+        item['work_dir_exists'] = bool(os.path.isdir(work_dir)) if work_dir else None
+        return item
+
     async def get_conversation_groups(self):
         from .archive_conversations import ARCHIVE_GROUP_ID
         conn = await self._get_conn()
         cursor = await conn.execute('SELECT * FROM conversation_groups WHERE id<>? ORDER BY sort_order,created_at,id', (ARCHIVE_GROUP_ID,))
-        rows = [dict(row) for row in await cursor.fetchall()]
+        rows = []
+        for row in await cursor.fetchall():
+            item = dict(row)
+            work_dir = (item.get('work_dir') or '').strip() or None
+            item['work_dir'] = work_dir
+            item['instructions'] = (item.get('instructions') or '').strip() or None
+            item['work_dir_exists'] = bool(os.path.isdir(work_dir)) if work_dir else None
+            rows.append(item)
         await cursor.close()
         return rows
 
     async def organize_conversations(self, action, data):
-        """Group and pin changes are metadata only; never rebind a live run."""
+        """Project/group and pin changes are metadata only; never rebind a live run."""
         from .archive_conversations import ARCHIVE_GROUP_ID, ARCHIVE_GROUP_NAME
+        has_name = 'name' in data and data.get('name') is not None
         name = str(data.get('name') or '').strip()
         if action in {'create_group', 'rename_group'} and (not name or len(name) > 80):
-            raise ConversationError('分组名称需要 1–80 个字符。')
+            raise ConversationError('项目名称需要 1–80 个字符。')
+        if action == 'update_group' and has_name and (not name or len(name) > 80):
+            raise ConversationError('项目名称需要 1–80 个字符。')
         async with self._transaction() as conn:
             revision = int(await _config(conn, 'conversation_revision', 0))
             if type(data.get('revision')) is not int or data['revision'] != revision:
                 raise ConversationError('对话列表已变化，请刷新后重试。')
             gid = str(data.get('group_id') or 'ungrouped')
-            if gid == ARCHIVE_GROUP_ID or action in {'create_group','rename_group'} and name == ARCHIVE_GROUP_NAME:
+            if gid == ARCHIVE_GROUP_ID or action in {'create_group', 'rename_group', 'update_group'} and name == ARCHIVE_GROUP_NAME:
                 raise ConversationError('归档是隐藏的系统分组，请使用归档或恢复操作。')
-            cursor = await conn.execute('SELECT id FROM conversation_groups WHERE id=?', (gid,))
-            if not await cursor.fetchone():
-                raise ConversationError('分组不存在，请刷新列表。')
+            cursor = await conn.execute('SELECT * FROM conversation_groups WHERE id=?', (gid,))
+            existing_group = await cursor.fetchone()
+            if not existing_group:
+                raise ConversationError('项目不存在，请刷新列表。')
             if action == 'create_group':
+                work_dir = _normalize_project_work_dir(data.get('work_dir'), create_dir=bool(data.get('create_dir')))
+                instructions = _normalize_project_instructions(data.get('instructions'))
                 gid = uuid.uuid4().hex
                 now = time.time()
-                await conn.execute('INSERT INTO conversation_groups VALUES(?,?,(SELECT COALESCE(MAX(sort_order),0)+1 FROM conversation_groups),?,?)',
-                                   (gid, name, now, now))
-            elif action in {'rename_group', 'delete_group'}:
+                await conn.execute(
+                    'INSERT INTO conversation_groups(id,name,sort_order,created_at,updated_at,work_dir,instructions) '
+                    'VALUES(?,?,(SELECT COALESCE(MAX(sort_order),0)+1 FROM conversation_groups),?,?,?,?)',
+                    (gid, name, now, now, work_dir, instructions),
+                )
+            elif action in {'rename_group', 'update_group', 'delete_group'}:
                 if gid == 'ungrouped':
-                    raise ConversationError('“默认分组”是保留分组，不能重命名或删除。')
-                if action == 'rename_group':
-                    await conn.execute('UPDATE conversation_groups SET name=?,updated_at=? WHERE id=?', (name, time.time(), gid))
+                    raise ConversationError('“无项目对话”是保留分类，不能重命名或删除。')
+                if action in {'rename_group', 'update_group'}:
+                    next_name = name if (action == 'rename_group' or has_name) else existing_group['name']
+                    next_work_dir = (
+                        _normalize_project_work_dir(data.get('work_dir'), create_dir=bool(data.get('create_dir')))
+                        if 'work_dir' in data else existing_group['work_dir']
+                    )
+                    next_instructions = (
+                        _normalize_project_instructions(data.get('instructions'))
+                        if 'instructions' in data else existing_group['instructions']
+                    )
+                    await conn.execute(
+                        'UPDATE conversation_groups SET name=?,work_dir=?,instructions=?,updated_at=? WHERE id=?',
+                        (next_name, next_work_dir, next_instructions, time.time(), gid),
+                    )
                 else:
+                    # Never delete the bound directory on disk; move conversations back to ungrouped.
                     await conn.execute("UPDATE chat_sessions SET group_id='ungrouped',pinned=0 WHERE group_id=?", (gid,))
                     await conn.execute('DELETE FROM conversation_groups WHERE id=?', (gid,))
             else:
@@ -434,20 +526,20 @@ class ConversationStore(ChildConversationStore, QueueStore):
                 if item is None:
                     raise ConversationError('对话不存在。')
                 if item['archived']:
-                    raise ConversationError('归档对话保留原分组和置顶信息，请恢复后再调整。')
+                    raise ConversationError('归档对话保留原归属和置顶信息，请恢复后再调整。')
                 if action == 'move':
                     if item['owner_conversation_id']:
-                        raise ConversationError('子对话跟随父对话分组，请移动父对话。')
+                        raise ConversationError('子对话跟随父对话所属项目，请移动父对话。')
                     if item['group_id'] != gid:
                         targets = [cid, *await descendant_ids(conn, cid)]
                         await conn.executemany('UPDATE chat_sessions SET group_id=?,pinned=0 WHERE id=? AND archived=0', [(gid, target) for target in targets])
                 elif action in {'pin', 'unpin'}:
-                    # A stale UI cannot pin a conversation after it moved groups.
+                    # A stale UI cannot pin a conversation after it moved projects.
                     if item['group_id'] != gid:
-                        raise ConversationError('对话所属分组已变化，请刷新后重试。')
+                        raise ConversationError('对话所属项目已变化，请刷新后重试。')
                     await conn.execute('UPDATE chat_sessions SET pinned=? WHERE id=?', (int(action == 'pin'), cid))
                 else:
-                    raise ConversationError('未知分组操作。')
+                    raise ConversationError('未知项目操作。')
             await self._bump_conversation_revision(conn)
         return gid
 

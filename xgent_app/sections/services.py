@@ -556,7 +556,7 @@ SINGLE_MEMORY_SESSION_NAME = "全局记忆"
 
 
 def _conversation_state_dir(name: str, fallback: str) -> str:
-    root = AgentExecutor.current_work_dir()
+    root = AgentExecutor.system_data_dir()
     return os.path.join(root, name) if os.path.abspath(root) != os.path.abspath(AgentExecutor.WORK_DIR) else fallback
 
 def _skill_dirs() -> list:
@@ -566,7 +566,7 @@ def _skill_dirs() -> list:
     （路径如 private/my-skill/SKILL.md）。
     """
     dirs = []
-    root = AgentExecutor.current_work_dir()
+    root = AgentExecutor.system_data_dir()
     public_dir = os.path.join(root, 'skill-public')
     private_dir = _conversation_state_dir('skill-private', SKILL_PRIVATE_DIR)
     if os.path.isdir(public_dir):
@@ -612,7 +612,7 @@ def resolve_skill_abs_path(rel_path: str) -> str:
     if rel_path.startswith("private/"):
         real_rel = rel_path[len("private/"):]
         return os.path.join(_conversation_state_dir('skill-private', SKILL_PRIVATE_DIR), real_rel.replace('/', os.sep))
-    root = AgentExecutor.current_work_dir()
+    root = AgentExecutor.system_data_dir()
     return os.path.join(root, 'skill-public', rel_path.replace('/', os.sep))
 
 def extract_skill_summary(rel_path: str) -> str:
@@ -694,24 +694,45 @@ async def save_skill_state(path: str, state: str) -> None:
         await poll_conversation_jobs(globals())
 
 def build_absolute_path_prompt_section() -> str:
-    project_root_raw = AgentExecutor.current_work_dir()
-    project_root = to_display_path(project_root_raw)
-    skill_public_dir = to_display_path(os.path.join(project_root_raw, 'skill-public'))
-    skill_private_dir = to_display_path(os.path.join(project_root_raw, 'skill-private'))
+    scope = current_scope(required=False)
+    work_dir_raw = AgentExecutor.current_work_dir()
+    work_dir = to_display_path(work_dir_raw)
+    system_root_raw = AgentExecutor.system_data_dir()
+    system_root = to_display_path(system_root_raw)
+    skill_public_dir = to_display_path(os.path.join(system_root_raw, 'skill-public'))
+    skill_private_dir = to_display_path(os.path.join(system_root_raw, 'skill-private'))
     skill_paths = (f"- skill 公有目录: {skill_public_dir}\n"
                    f"- skill 私有目录: {skill_private_dir}\n") if conversation_knowledge_enabled() else ''
     upload_dir = to_display_path(ArtifactManager.UPLOAD_DIR)
-    return (
-        "\n\n---\n"
-        "【当前运行目录绝对路径】\n"
-        f"- 项目根目录: {project_root}\n"
-        f"{skill_paths}"
-        f"- 上传目录: {upload_dir}\n"
-        f"- 数据根目录: {to_display_path(DATA_PATHS.root)}\n"
-        f"- 用户工作目录: {to_display_path(os.path.join(project_root_raw, 'workspace'))}\n"
-        "命令默认工作目录就是上述项目根目录；read/edit/file/grep 的相对路径也以此目录为基准，不能用 .. 越出当前对话工作区。绝对路径仍可使用；分支对话会把原项目绝对路径安全映射到自己的独立工作区。xgent_storage/ 是共享运行存储，不随分支改写；新建用户文件默认保存到 workspace/。\n"
-        "---\n"
+    lines = ["\n\n---\n【当前运行目录与项目上下文】"]
+    if scope and scope.workspace_path:
+        lines.append(f"- 当前工作目录（分支独立工作区）: {work_dir}")
+    elif scope and scope.project_id:
+        lines.append(f"- 所属项目: {scope.project_name or scope.project_id}")
+        if scope.project_work_dir:
+            if scope.project_dir_missing or not os.path.isdir(scope.project_work_dir):
+                lines.append(f"- 项目绑定目录（当前不存在或已被删除）: {to_display_path(scope.project_work_dir)}")
+                lines.append(f"- 当前降级工作目录: {work_dir}")
+                lines.append("  注意：该项目绑定的目录当前在服务器上不存在，命令与相对路径已自动降级到默认工作目录；如需恢复请提醒用户重建该目录或在项目设置中修改路径。")
+            else:
+                lines.append(f"- 当前项目工作目录: {work_dir}")
+        else:
+            lines.append(f"- 当前工作目录（该项目未绑定专属目录，使用默认工作区）: {work_dir}")
+    else:
+        lines.append(f"- 当前工作目录（无项目对话默认工作区）: {work_dir}")
+    if skill_paths:
+        lines.append(skill_paths.rstrip('\n'))
+    lines.append(f"- 上传目录: {upload_dir}")
+    lines.append(f"- XGent 数据根目录: {system_root}")
+    lines.append(
+        "命令默认工作目录就是上述当前工作目录；read/edit/file/grep 的相对路径也以此目录为基准，"
+        "不能用 .. 越出当前对话工作区。绝对路径仍可使用；分支对话会把原数据根目录绝对路径安全映射到自己的独立工作区。"
+        "xgent_storage/ 是共享运行存储，不随分支改写。"
     )
+    if scope and scope.project_instructions:
+        lines.append(f"\n【当前项目专属说明（{scope.project_name or scope.project_id}）】\n{scope.project_instructions}")
+    lines.append("---\n")
+    return "\n".join(lines)
 
 def get_agent_runtime_prompt(agent_mode: bool, *, notification_only: bool = False) -> str:
     from xgent_app.tool_calls import current_session
