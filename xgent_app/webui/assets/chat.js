@@ -782,6 +782,72 @@ import {createChatActions} from './chat-actions.js';
   }
 
   var lastStreamEntry = null;
+  function isDeferredLocalRow(node) {
+    const local = node?._chatEntry?.localMessage;
+    return Boolean(local && !node._chatEntry?.durable && (node.hidden || local.phase === 'queued' || local.expectedImmediate === false));
+  }
+  function appendLiveRow(targetLog, row, isLocalUser = false) {
+    if (targetLog === log && !isLocalUser) {
+      for (const child of log.children) {
+        if (isDeferredLocalRow(child)) {
+          targetLog.insertBefore(row, child);
+          return;
+        }
+      }
+    }
+    targetLog.appendChild(row);
+  }
+  function moveBeforeDeferredLocal(row) {
+    if (!row || row.parentNode !== log) return;
+    let before = null;
+    for (const child of log.children) {
+      if (child === row) continue;
+      if (isDeferredLocalRow(child)) { before = child; break; }
+    }
+    if (row === before || row.nextSibling === before) return;
+    if (log.moveBefore) log.moveBefore(row, before);
+    else log.insertBefore(row, before);
+  }
+  function compareHistoryOrder(a, b) {
+    return a[0] - b[0] || a[1] - b[1] || a[2].localeCompare(b[2]);
+  }
+  function placeHistoryRow(entry) {
+    const row = entry?.row;
+    if (!row || row.parentNode !== log || !row._historyOrder) return;
+    const mediaRows = (entry.mediaEntries || []).map(item => item?.row).filter(node => node && node.parentNode === log);
+    const owned = new Set([row, ...mediaRows]);
+    const moveNode = (node, before) => {
+      if (node === before || node.nextSibling === before) return;
+      if (log.moveBefore) log.moveBefore(node, before);
+      else log.insertBefore(node, before);
+    };
+    let insertBeforeNode = null;
+    let lastEarlier = null;
+    for (const child of log.children) {
+      if (owned.has(child) || !child._historyOrder) continue;
+      if (compareHistoryOrder(row._historyOrder, child._historyOrder) < 0) {
+        insertBeforeNode = child;
+        break;
+      }
+      lastEarlier = child;
+    }
+    if (!insertBeforeNode && lastEarlier) {
+      let anchor = lastEarlier;
+      const ownerMedia = new Set((lastEarlier._chatEntry?.mediaEntries || []).map(item => item?.row).filter(Boolean));
+      while (anchor.nextElementSibling && ownerMedia.has(anchor.nextElementSibling)) {
+        anchor = anchor.nextElementSibling;
+      }
+      insertBeforeNode = anchor.nextSibling;
+    }
+    if (insertBeforeNode !== null || lastEarlier !== null) {
+      moveNode(row, insertBeforeNode);
+      let after = row;
+      for (const mRow of mediaRows) {
+        moveNode(mRow, after.nextSibling);
+        after = mRow;
+      }
+    }
+  }
   function makeBubble(role, text, messageId, parseMode, markup, messageType, timestamp, webDisplay, aiGeneration, renderTarget, policy) {
     var targetLog=renderTarget||log;
     var stick = !renderTarget && isNearBottom();
@@ -798,7 +864,7 @@ import {createChatActions} from './chat-actions.js';
       pill.innerHTML = renderText(text, parseMode);
       enhanceBubbleContent(pill, 'token');
       row.appendChild(pill);
-      targetLog.appendChild(row);
+      appendLiveRow(targetLog, row, false);
       if (stick) scrollDown();
       var tEntry = { row: row, body: pill, bubble: pill, head: null, btns: null, rawText: text, role: role };
       if (messageId != null) byMessageId[messageId] = tEntry;
@@ -904,7 +970,7 @@ import {createChatActions} from './chat-actions.js';
     }
 
     row.appendChild(bubble);
-    targetLog.appendChild(row);
+    appendLiveRow(targetLog, row, !renderTarget && role === "user" && messageId == null);
     if (stick) scrollDown();
 
     var entry = { row: row, body: body, bubble: bubble, head: head, btns: btns, rawText: text, parseMode: parseMode, role: role, messageType:messageType, messagePolicy:policy, webDisplay:webDisplay, aiGeneration: aiGeneration || null };
@@ -1041,7 +1107,7 @@ import {createChatActions} from './chat-actions.js';
       const previous=[...localMessages.values()].find(item=>item.phase==='failed'&&item.cid===values.cid&&
         item.token===values.token&&item.text===values.text&&!!item.files===!!values.files);
       if(previous){localMessages.delete(previous.key);delete byMessageId[previous.key];pending=previous;}
-      else pending={...values,started:Date.now()/1000};
+      else pending={expectedImmediate:!conversationBusy,...values,started:Date.now()/1000};
       Object.assign(pending,values,{key});localMessages.set(key,pending);
     }
     showLocalMessage(pending);return pending;
@@ -1092,8 +1158,10 @@ import {createChatActions} from './chat-actions.js';
     const entry=pending.entry;if(!entry?.row.isConnected||entry.durable)return;
     const qState=chatQueue.getState();
     const queued=pending.phase==='queued'&&qState?.conversation_id===pending.cid&&qState.items?.some(item=>item.id===pending.queueId);
-    // 队列卡片还在时只显示一份；交接时保留原气泡，直到持久记录接替它。
+    const wasHidden=entry.row.hidden;
+    // 队列卡片还在时只显示一份；交接时保留原气泡并挪回未持久队列之前，直到持久记录接替它。
     entry.row.hidden=!!queued;entry.row.classList.toggle('msg-row',!queued);
+    if(wasHidden&&!queued)moveBeforeDeferredLocal(entry.row);
   }
   function forgetLocalMessage(pending,remove=false){
     if(!pending)return;
@@ -1269,7 +1337,7 @@ import {createChatActions} from './chat-actions.js';
     return entry;
   }
 
-  function putHistoryFrame(message, epoch) {
+  function putHistoryFrame(message, epoch, options) {
     var role=message.role==='user'?'user':(message.role==='assistant'?'ai':'sys');
     var id=message.ui_message_id?'ui:'+message.ui_message_id:
       (message.media_group_id||'history:'+(message.record_id??message.id));
@@ -1315,6 +1383,7 @@ import {createChatActions} from './chat-actions.js';
     restoreFoldStates(entry);
     if(message.turn_id)entry.row.dataset.turnId=String(message.turn_id);
     setConversationActions(entry,message);
+    if(!options?.deferPlace)placeHistoryRow(entry);
     return entry;
   }
 

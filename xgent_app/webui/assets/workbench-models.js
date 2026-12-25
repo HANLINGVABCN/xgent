@@ -1,5 +1,5 @@
 /* V3 High-density Provider / Skill / MCP views (sub-tabs lifted into unified Category Header). */
-import {el,button,message,empty,field,select,check,formData,wb,download,tag,inlineState} from './components.js';
+import {el,button,message,empty,field,select,check,formData,wb,download,query,tag,inlineState} from './components.js';
 import {toolbar,actions} from './ui.js';
 
 function currentModelBadge(label,model,target){
@@ -40,27 +40,35 @@ export function createViews(context) {
   const {state,filter,render,showError,detail,closeDetail,confirmAction,dialog,closeDialog,submit,dirtyForm,errorOr,refreshBootstrap,chatControls,localFilters,managementModule}=context;
 
   async function modelPage(read){
-    const mode=(['skills','mcp','prompts','tools'].includes(state.tab))?state.tab:(filter('mode')||'providers');
+    const mode=(['skills','mcp','prompts','tools','memories'].includes(state.tab))?state.tab:(filter('mode')||'providers');
     const page=el('div',{class:'wb-models-page','data-models-mode':mode});
     if(mode==='skills'){
-      const {knowledgePage}=await managementModule('knowledge');
-      await knowledgePage(page,await read('skills'),'skills',{state,filter,localFilters,render,detail,closeDetail,confirmAction,dialog,closeDialog,submit,dirtyForm,refreshBootstrap,toolbar});
+      const [{knowledgePage}, data]=await Promise.all([managementModule('knowledge'), read('skills')]);
+      await knowledgePage(page,data,'skills',{state,filter,localFilters,render,detail,closeDetail,confirmAction,dialog,closeDialog,submit,dirtyForm,refreshBootstrap,toolbar});
+      return page;
+    }
+    if(mode==='memories'){
+      const q=String(filter('memoryQuery')||'').trim();
+      const scope=String(filter('memoryScope')||'').trim();
+      const suffix=(q||scope)?query({q,scope}):'';
+      const [{knowledgePage}, data]=await Promise.all([managementModule('knowledge'), read('memories'+suffix)]);
+      await knowledgePage(page,data,'memories',{state,filter,localFilters,render,detail,closeDetail,confirmAction,dialog,closeDialog,submit,dirtyForm,refreshBootstrap,toolbar});
       return page;
     }
     if(mode==='mcp'){
-      const mcpMod=await managementModule('workbench-mcp');
+      const [mcpMod, data]=await Promise.all([managementModule('workbench-mcp'), read('mcp')]);
       const mcpCtx={state,filter,render,detail,closeDetail,confirmAction,dialog,closeDialog,submit,dirtyForm,showError,errorOr,localFilters};
-      return mcpMod.mcpSection(page,await read('mcp'),mcpCtx);
+      return mcpMod.mcpSection(page,data,mcpCtx);
     }
     if(mode==='prompts'){
-      const promptsMod=await managementModule('workbench-prompts');
+      const [promptsMod, data]=await Promise.all([managementModule('workbench-prompts'), read('prompts')]);
       const promptsCtx={state,filter,localFilters,render,confirmAction,showError,errorOr,toolbar};
-      return promptsMod.promptsSection(page,await read('prompts'),promptsCtx);
+      return promptsMod.promptsSection(page,data,promptsCtx);
     }
     if(mode==='tools'){
-      const toolsMod=await managementModule('workbench-tools');
+      const [toolsMod, data]=await Promise.all([managementModule('workbench-tools'), read('tools')]);
       const toolsCtx={state,filter,localFilters,render,confirmAction,showError,errorOr,toolbar};
-      return toolsMod.toolsSection(page,await read('tools'),toolsCtx);
+      return toolsMod.toolsSection(page,data,toolsCtx);
     }
 
     const bootReady=state.boot&&Date.now()-state.bootUpdatedAt<60000;

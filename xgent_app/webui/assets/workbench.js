@@ -49,7 +49,8 @@ function cacheNotice(text,retry=false){
 }
 window.addEventListener('xgent-workbench-change',event=>{
   pageCache.invalidate(event.detail.pages);state.retryAfter=0;
-  if(event.detail.pages.some(page=>page==='settings'||page==='models'))state.bootUpdatedAt=0;
+  const path=String(event.detail.path||'');
+  if(!path.startsWith('/api/workbench/memories/')&&event.detail.pages.some(page=>page==='settings'||page==='models'))state.bootUpdatedAt=0;
 });
 window.addEventListener('xgent-turn-finished',()=>{
   pageCache.invalidate(['tasks','files','usage']);state.retryAfter=0;

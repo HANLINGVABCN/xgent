@@ -433,7 +433,7 @@ class WorkbenchSystemMixin:
                         'name': tool.get('name', ''),
                         'wire_name': tool.get('wire_name') or tool.get('name', ''),
                         'description': tool.get('description', ''),
-                        'parameters': tool.get('input_schema') or {},
+                        'parameters': tool.get('inputSchema') or tool.get('input_schema') or {},
                         'enabled': bool(tool.get('enabled', True)),
                         'active': tool_active,
                     })

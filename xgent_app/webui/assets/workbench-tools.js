@@ -2,7 +2,7 @@
 import {el,button,message,empty,wb,tag,inlineState,fmt} from './components.js';
 import {toolbar,actions} from './ui.js';
 
-const CATEGORY_ORDER = ['全部', '终端与命令', '文件与代码', '联网与搜索', '交付与交互', 'MCP 工具'];
+const CATEGORY_ORDER = ['全部', '终端与命令', '文件与代码', '联网与搜索', '记忆与知识', '外部扩展', '子代理编排', '交付与交互', 'MCP 工具'];
 
 function callModeLabel(mode) {
   return mode === 'toolcall' ? 'Tool call' : '正则围栏';

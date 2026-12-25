@@ -256,17 +256,6 @@ export async function settingsView({logout,boot,state,render,dialog,closeDialog,
     return page;
   }
 
-  if(tab==='memories'){
-    lazyInto(page,async()=>{
-      const {knowledgePage}=await managementModule('knowledge');
-      const container=el('div',{class:'wb-memories-page'});
-      const data=await read('memories');
-      await knowledgePage(container,data,'memories',{state,filter,localFilters,render,detail,closeDetail,confirmAction,dialog,closeDialog,submit,dirtyForm,refreshBootstrap,toolbar});
-      return [container];
-    });
-    return page;
-  }
-
   /* ===== 3. 安全与访问（拆成 3 个清爽子页签） ===== */
   if(tab==='entry'||tab==='web'){
     const values=boot.web||{};

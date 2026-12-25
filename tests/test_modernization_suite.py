@@ -800,6 +800,399 @@ asyncio.run(main())
         httpd.server_close()
 
 
+def test_spawn_subagent_and_tools_catalog_and_ui_regressions():
+    """Verify:
+    1) spawn_subagent & subagent_status resolve BotMemoryDB via get_conversations().factory() (no NameError);
+    2) tools_catalog maps MCP inputSchema properly;
+    3) memories tab routes to 'models' (no bootstrap waterfall) & memory writes only invalidate ['models'];
+    4) chat.js / chat-history.js / workbench-tools.js parse cleanly in Chromium & queued message ordering stays chronological.
+    """
+    from tests.test_thinking_params import run_in_app
+
+    res = run_in_app(r'''
+import asyncio, json, logging
+from xgent_app.agent_dispatch import dispatch_standard_protocol
+from xgent_app.conversations import conversation_operation
+from xgent_app.workbench import Workbench
+
+async def main():
+    await bot.UserDataManager.init()
+    db = await bot.BotMemoryDB.get_instance()
+    try:
+        # 1. spawn_subagent & subagent_status must work inside real shared runtime (no contextlib NameError)
+        async with conversation_operation(None, fresh=True, selector='shared'):
+            spawn = await dispatch_standard_protocol(
+                {
+                    "type": "spawn_subagent",
+                    "body": "",
+                    "structured_args": {
+                        "name": "subagent_regression",
+                        "prompt": "只读检查环境并返回测试通过",
+                        "role": "subagent",
+                    },
+                },
+                executor=bot.AgentExecutor,
+                provider_api_format="openai",
+                stop_event_factory=lambda: None,
+                logger=logging.getLogger("test"),
+            )
+            assert spawn and spawn.get("success") is True, spawn
+            req_id = spawn["job"]["id"]
+            status = await dispatch_standard_protocol(
+                {
+                    "type": "subagent_status",
+                    "body": req_id,
+                    "structured_args": {"request_id": req_id},
+                },
+                executor=bot.AgentExecutor,
+                provider_api_format="openai",
+                stop_event_factory=lambda: None,
+                logger=logging.getLogger("test"),
+            )
+            assert status and status.get("success") is True, status
+
+        # 2. tools_catalog preserves MCP tool inputSchema (not lost via snake_case typo)
+        w = Workbench(vars(bot))
+        mgr = w._mcp_manager()
+        await db.set_config("mcp_servers", {
+            "demo_srv": {"enabled": True, "transport": "streamable_http", "url": "http://127.0.0.1:1/mcp"}
+        })
+        await mgr.load_servers(db)
+        rt = mgr._runtime_for("demo_srv")
+        rt.tools = [{
+            "name": "ping",
+            "description": "demo ping",
+            "inputSchema": {"type": "object", "properties": {"host": {"type": "string"}}, "required": ["host"]},
+        }]
+        catalog = await w.tools_catalog({})
+        mcp_items = catalog["mcp_tools"]
+        print(json.dumps({
+            "spawn_ok": spawn["success"],
+            "job_id": req_id,
+            "child_cid": spawn["job"]["conversation_id"],
+            "status_ok": status["success"],
+            "status_val": status["result"]["status"],
+            "mcp_tool_count": len(mcp_items),
+            "mcp_param_props": list((mcp_items[0]["parameters"].get("properties") or {}).keys()) if mcp_items else [],
+            "builtin_count": len(catalog["builtin"]),
+        }))
+    finally:
+        await db.close()
+
+asyncio.run(main())
+''')
+    assert res["spawn_ok"] is True
+    assert res["job_id"] and res["child_cid"]
+    assert res["status_ok"] is True
+    assert res["mcp_tool_count"] == 1
+    assert res["mcp_param_props"] == ["host"]
+    assert res["builtin_count"] == 26
+
+    # 3. Verify memories route, page-cache invalidation, tools categories, and chat.js syntax + ordering in Chromium
+    from playwright.sync_api import sync_playwright
+    from xgent_app.agent_browser import find_chromium_executable
+
+    assets_dir = Path(__file__).resolve().parents[1] / "xgent_app" / "webui" / "assets"
+
+    class _AssetHandler(http.server.SimpleHTTPRequestHandler):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, directory=str(assets_dir), **kwargs)
+
+        def log_message(self, *args):
+            pass
+
+    httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _AssetHandler)
+    httpd.daemon_threads = True
+    port = httpd.server_address[1]
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    try:
+        exec_path = find_chromium_executable()
+        launch_kw = {"headless": True, "args": ["--no-sandbox", "--no-proxy-server"]}
+        if exec_path:
+            launch_kw["executable_path"] = exec_path
+        with sync_playwright() as p:
+            browser = p.chromium.launch(**launch_kw)
+            page = browser.new_page()
+            errors = []
+            page.on("pageerror", lambda err: errors.append(str(err)))
+            page.goto(f"http://127.0.0.1:{port}/", wait_until="domcontentloaded")
+            check = page.evaluate(
+                """async () => {
+                    const nav = await import('./navigation.js');
+                    const pc = await import('./page-cache.js');
+                    const tools = await import('./workbench-tools.js');
+                    const ch = await import('./chat-history.js');
+                    const wm = await import('./workbench-models.js');
+                    // Syntax-check chat.js via script blob parse without executing side-effects
+                    const chatSrc = await (await fetch('./chat.js')).text();
+                    const stripped = chatSrc.replace(/^\\s*import\\s+[\\s\\S]*?;\\s*$/gm, '');
+                    new Function(stripped);
+                    const memMeta = nav.getTabMeta('ai', 'memories');
+                    return {
+                        memRoute: memMeta.tab.route,
+                        memAffected: pc.affectedPages('/api/workbench/memories/structured_update'),
+                        skillAffected: pc.affectedPages('/api/workbench/skills/update'),
+                        hasToolsSection: typeof tools.toolsSection === 'function',
+                        hasChatHistory: typeof ch.createChatHistory === 'function',
+                        hasModelsViews: typeof wm.createViews === 'function',
+                        hasPlaceHelper: chatSrc.includes('function placeHistoryRow(') && chatSrc.includes('function appendLiveRow('),
+                    };
+                }"""
+            )
+            browser.close()
+        assert errors == [], f"JS page errors: {errors}"
+        assert check["memRoute"] == "models", check
+        assert check["memAffected"] == ["models"], check
+        assert check["skillAffected"] == ["models", "settings"], check
+        assert check["hasToolsSection"] and check["hasChatHistory"] and check["hasModelsViews"] and check["hasPlaceHelper"], check
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_idle_queue_poll_suppresses_spurious_notify_and_web_file_request_id():
+    """Verify idle immediate dispatch does not emit spurious queue_state flash,
+    while busy/queued dispatch DOES notify and clearing notifies once; also verify
+    public_item exposes request_id for web-file: keys."""
+    from tests.test_thinking_params import run_in_app
+    from xgent_app.message_queue import public_item
+
+    assert public_item({"id": "q1", "origin": "web", "request_key": "web:abc"})["request_id"] == "abc"
+    assert public_item({"id": "q2", "origin": "web", "request_key": "web-file:xyz"})["request_id"] == "xyz"
+
+    res = run_in_app(r'''
+import asyncio, json, uuid
+from xgent_app.message_queue import MessageQueue
+from xgent_app.interaction import interaction
+from xgent_app.conversations import bind_conversation
+
+async def main():
+    await bot.UserDataManager.init()
+    db = await bot.BotMemoryDB.get_instance()
+    mgr = bot.get_conversations()
+    notifications = []
+    dispatched = []
+    async def notify(rev):
+        notifications.append(rev)
+    async def dispatch(batch):
+        dispatched.append([it["text"] for it in batch])
+    q = mgr.text_queue = MessageQueue(mgr, dispatch, notify=notify)
+    await q.start()
+    try:
+        with interaction("web", "chat"):
+            scope = await mgr.resolve()
+            with bind_conversation(scope):
+                # 1. Idle send: poll() dispatches immediately and must NOT emit spurious queue_state
+                item1 = await q.submit("空闲直发", chat_id=1, request_key="web:idle_" + uuid.uuid4().hex)
+                assert item1["deferred"] is False
+                await q.poll()
+                idle_notifies = len(notifications)
+                # Wait for background drain task to complete
+                for t in list(q._tasks.values()):
+                    await t
+                await q.poll()
+                after_drain_notifies = len(notifications)
+
+                # 2. Busy send: while conversation is running, poll() MUST emit queue_state
+                async with mgr.operation(scope, execution=True):
+                    item2 = await q.submit("繁忙排队", chat_id=1, request_key="web:busy_" + uuid.uuid4().hex)
+                    assert item2["deferred"] is True
+                    await q.poll()
+                    busy_notifies = len(notifications)
+                # Once released and drained, queue clears and notifies once
+                await q.poll()
+                for t in list(q._tasks.values()):
+                    await t
+                await q.poll()
+                cleared_notifies = len(notifications)
+        print(json.dumps({
+            "idle_notifies": idle_notifies,
+            "after_drain_notifies": after_drain_notifies,
+            "busy_notifies": busy_notifies,
+            "cleared_notifies": cleared_notifies,
+            "dispatched": dispatched,
+        }))
+    finally:
+        await q.close()
+        await db.close()
+
+asyncio.run(main())
+''')
+    assert res["idle_notifies"] == 0, res
+    assert res["after_drain_notifies"] == 0, res
+    assert res["busy_notifies"] == 1, res
+    assert res["cleared_notifies"] >= 2, res
+    assert res["dispatched"] == [["空闲直发"], ["繁忙排队"]], res
+
+
+def test_browser_queued_message_ordering_and_no_idle_flash(tmp_path):
+    """Real headless Chromium E2E against WebChatServer verifying:
+    1) Sending a message while busy (queued) keeps ongoing Turn 1 bubbles ABOVE it,
+       and when it dequeues + becomes durable via record_snapshot, DOM order stays strictly chronological.
+    2) Sending an idle message (deferred=False) does not flash '排队中' or '#message-queue'
+       even when SSE delivery takes ~800ms (> old 600ms timer).
+    """
+    import asyncio
+    import copy
+    import hashlib
+    import secrets
+    import threading
+    from playwright.sync_api import sync_playwright
+    from xgent_app.agent_browser import find_chromium_executable
+    from xgent_app import web_auth
+    from xgent_app.web_server import WebChatConfig, WebChatServer
+
+    exec_path = find_chromium_executable()
+    if not exec_path:
+        pytest.skip("Chromium unavailable")
+
+    loop = asyncio.new_event_loop()
+    loop_thread = threading.Thread(target=loop.run_forever, daemon=True)
+    loop_thread.start()
+
+    state = {"items": {"A": []}, "revision": 0, "busy": True, "requests": {}}
+    pwd = "test-queue-order-pass"
+    pwd_hash = web_auth.hash_password(pwd)
+
+    async def queue_api(action, cid, data):
+        if action == "list":
+            return {
+                "conversation_id": cid, "generation": 7, "revision": state["revision"],
+                "items": copy.deepcopy(state["items"].get(cid, [])), "paused": False, "reason": "",
+            }
+        return {"ok": True}
+
+    async def accept_text(text, request_id=None, generation=None, **kwargs):
+        cid = kwargs.get("conversation_id", "A")
+        state["revision"] += 1
+        deferred = bool(state["busy"])
+        item = {
+            "id": f"{state['revision']:032x}", "seq": state["revision"], "conversation_id": cid,
+            "generation": 7, "revision": 1, "origin": "web", "text": text, "status": "pending",
+            "reason": "waiting", "deferred": deferred, "request_id": request_id,
+        }
+        state["items"].setdefault(cid, []).append(item)
+        if not deferred:
+            # Simulate server claiming item quickly (25ms) even while browser waits ~800ms for record_snapshot
+            state["items"][cid].pop()
+        return {"ok": True, "queued": True, **item}
+
+    async def read_conversations():
+        return {"current_chat_id": "A", "items": [{"id": "A", "name": "会话A", "generation": 7}]}
+
+    async def read_settings():
+        return {"revision": 1, "values": {}, "options": {}}
+
+    async def read_history(limit=50):
+        return []
+
+    cfg = WebChatConfig(
+        host="127.0.0.1", port=0, password_hash=pwd_hash, bot_token="", authorized_user_id=1,
+        loop=loop, submit_message=lambda *a: None, read_history=read_history,
+        read_settings=read_settings, write_setting=lambda *a: None,
+        request_stop=lambda: None, is_busy=lambda: state["busy"],
+        read_conversations=read_conversations, accept_text=accept_text, queue_api=queue_api,
+    )
+    server = WebChatServer(cfg)
+    server.start()
+    base = f"http://127.0.0.1:{server._httpd.server_address[1]}"
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True, executable_path=exec_path, args=["--no-sandbox", "--no-proxy-server"])
+            ctx = browser.new_context(viewport={"width": 1280, "height": 800})
+            resp = ctx.request.post(base + "/api/login", data={"password": pwd})
+            assert resp.ok, resp.text()
+            page = ctx.new_page()
+            errors = []
+            page.on("pageerror", lambda err: errors.append(str(err)))
+
+            page.route("**/api/workbench/conversations*", lambda route: route.fulfill(json={
+                "current_chat_id": "A", "items": [{"id": "A", "name": "会话A", "generation": 7}],
+                "groups": [], "runs": {"A": {"run_id": "r1", "conversation_id": "A"}} if state["busy"] else {},
+            }))
+            page.route("**/api/workbench/history?*", lambda route: route.fulfill(json={
+                "conversation_id": "A", "ui_generation": 7, "busy": state["busy"], "queue_enabled": True,
+                "messages": [
+                    {"id": 100, "role": "user", "msg_type": "user_text", "content": "MSG_U1", "timestamp": 1000},
+                    {"id": 101, "role": "assistant", "msg_type": "ai_reply", "content": "MSG_AI1_R1", "timestamp": 1001},
+                ],
+                "live": server.outbox.snapshot(), "next_cursor": None,
+            }))
+            page.route("**/api/workbench/bootstrap*", lambda route: route.fulfill(json={
+                "settings": {"revision": 1, "values": {}, "options": {}}, "commands": [],
+                "conversations": {"current_chat_id": "A", "items": [{"id": "A", "name": "会话A", "generation": 7}], "groups": []},
+                "capabilities": {}, "timezone": "Asia/Shanghai", "asset_version": "test",
+            }))
+
+            page.goto(base + "/#/chat?conversation=A", wait_until="domcontentloaded")
+            page.locator('.msg-row[data-record-id="101"]').wait_for()
+            page.wait_for_function('!document.querySelector("#btn-send").disabled')
+
+            # 1. While Turn 1 is busy, send queued message MSG_U2
+            page.locator("#input").fill("MSG_U2_QUEUED")
+            page.locator("#btn-send").click()
+            page.get_by_text("待发消息 · 1 条", exact=True).wait_for(timeout=3000)
+
+            # 2. Turn 1 continues emitting Tool 1 & AI 1 final via live SSE frames
+            server.outbox.put({
+                "type": "record_snapshot", "conversation_id": "A", "record_id": 102, "role": "assistant",
+                "msg_type": "agent_result", "text": "MSG_TOOL1", "ui_generation": 7, "timestamp": 1002,
+            })
+            server.outbox.put({
+                "type": "record_snapshot", "conversation_id": "A", "record_id": 103, "role": "assistant",
+                "msg_type": "ai_reply", "text": "MSG_AI1_FINAL", "ui_generation": 7, "timestamp": 1003,
+            })
+            page.locator('.msg-row[data-record-id="103"]').wait_for(timeout=3000)
+
+            # 3. Turn 1 ends; MSG_U2 dequeues (queue clears BEFORE record_snapshot, then record_snapshot arrives) + AI 2 replies
+            q_item = state["items"]["A"].pop(0)
+            state["revision"] += 1
+            server.outbox.put({"type": "queue_state", "revision": state["revision"]})
+            page.wait_for_timeout(120)
+            server.outbox.put({
+                "type": "record_snapshot", "conversation_id": "A", "record_id": 104, "role": "user",
+                "msg_type": "user_text", "text": "MSG_U2_QUEUED", "queue_id": q_item["id"],
+                "web_request_id": q_item["request_id"], "ui_generation": 7, "timestamp": 1004,
+            })
+            server.outbox.put({
+                "type": "record_snapshot", "conversation_id": "A", "record_id": 105, "role": "assistant",
+                "msg_type": "ai_reply", "text": "MSG_AI2_REPLY", "ui_generation": 7, "timestamp": 1005,
+            })
+            page.locator('.msg-row[data-record-id="105"]').wait_for(timeout=3000)
+
+            # Verify strictly chronological DOM order of all visible messages!
+            order = page.evaluate("""() => Array.from(document.querySelectorAll('#log > .msg-row'))
+                .filter(r => !r.hidden)
+                .map(r => r.dataset.recordId + ':' + r.querySelector('.body').textContent.trim())""")
+            assert order == [
+                "100:MSG_U1",
+                "101:MSG_AI1_R1",
+                "102:MSG_TOOL1",
+                "103:MSG_AI1_FINAL",
+                "104:MSG_U2_QUEUED",
+                "105:MSG_AI2_REPLY",
+            ], f"Out-of-order DOM rows: {order}"
+
+            # 4. Now Turn 2 finishes -> idle send MSG_U3 must NOT flash '排队中' or '#message-queue' even after 900ms!
+            state["busy"] = False
+            server.outbox.put({"type": "turn_end", "conversation_id": "A"})
+            page.wait_for_timeout(120)
+            page.locator("#input").fill("MSG_U3_IDLE")
+            page.locator("#btn-send").click()
+            # Wait 900ms (exceeds old 600ms flash timer!) before delivering record_snapshot
+            page.wait_for_timeout(900)
+            assert page.locator("#message-queue").is_hidden(), "Idle send flashed #message-queue!"
+            assert page.locator(".message-send-state").filter(has_text="排队中").count() == 0, "Idle send flashed 排队中!"
+
+            browser.close()
+            assert errors == [], f"Browser errors: {errors}"
+    finally:
+        server.stop()
+        loop.call_soon_threadsafe(loop.stop)
+        loop_thread.join(timeout=3)
+
+
 # =========================================================================
 # 13. All Shipped skill-public Packages Follow Standard SKILL.md Layout
 # =========================================================================

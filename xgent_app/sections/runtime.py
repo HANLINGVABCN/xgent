@@ -582,6 +582,8 @@ async def shutdown_components(app: Any = None) -> None:
     with contextlib.suppress(Exception):
         await get_channel_registry().aclose_all()
     with contextlib.suppress(Exception):
+        await stop_mcp_warmup()
+    with contextlib.suppress(Exception):
         from xgent_app.mcp_manager import get_mcp_manager
         await get_mcp_manager().close_all()
     if app is not None:

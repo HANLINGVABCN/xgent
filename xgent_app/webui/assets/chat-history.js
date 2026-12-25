@@ -409,7 +409,7 @@ export function createChatHistory(ctx) {
           var id = m.history_key || (m.ui_message_id ? 'ui:' + m.ui_message_id : 'history:' + m.id);
           if (byMessageId[id]) return;
           if (m.ui_message_id && (uiDeleted[m.ui_message_id] || m.revision < (uiRevisions[m.ui_message_id] || 0))) return;
-          var entry = putHistoryFrame(m, getStreamEpoch());
+          var entry = putHistoryFrame(m, getStreamEpoch(), { deferPlace: true });
           if (m.ui_message_id) uiRevisions[m.ui_message_id] = m.revision;
           if (!forward) {
             log.insertBefore(entry.row, first);
@@ -580,7 +580,7 @@ export function createChatHistory(ctx) {
       }
       (data.messages || []).forEach(function (m) {
         if (m.ui_message_id && uiDeleted[m.ui_message_id]) return;
-        var entry = putHistoryFrame(m, data.live?.epoch);
+        var entry = putHistoryFrame(m, data.live?.epoch, { deferPlace: true });
         if (m.ui_message_id) uiRevisions[m.ui_message_id] = m.revision;
         retained.add(entry);
         if (entry.row.parentNode !== log) log.appendChild(entry.row);
@@ -690,7 +690,7 @@ export function createChatHistory(ctx) {
     try {
       for (var data of results) {
         if (data.ui_generation !== getUiGeneration()) return;
-        for (var m of data.messages) putHistoryFrame(m, getStreamEpoch());
+        for (var m of data.messages) putHistoryFrame(m, getStreamEpoch(), { deferPlace: true });
       }
     } finally {
       renderingHistory--;

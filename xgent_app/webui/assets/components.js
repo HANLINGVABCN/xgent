@@ -9,7 +9,7 @@ export async function api(path,{data,signal,...options}={}) {
     else data={conversation_id:cid,...data};
   }
   const affected=data===undefined?[]:affectedPages(path,Array.isArray(data?.items)?data.items.map(item=>item?.key):data?.key);
-  const changed=()=>{if(affected.length)window.dispatchEvent(new CustomEvent('xgent-workbench-change',{detail:{pages:affected}}));};
+  const changed=()=>{if(affected.length)window.dispatchEvent(new CustomEvent('xgent-workbench-change',{detail:{pages:affected,path}}));};
   // Invalidate both before and after: an in-flight read cannot make partial/late writes fresh.
   changed();
   try {

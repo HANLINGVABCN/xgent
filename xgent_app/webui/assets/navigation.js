@@ -30,7 +30,7 @@ export const settingsCategories = [
       {id: 'agent', label: 'Agent 与权限', route: 'settings', keywords: 'agent 工具 调用 迭代 超时 匹配 空闲 黑名单 权限 沙箱 bwrap 审批 并发 blacklist sandbox hitl'},
       {id: 'skills', label: '技能库', route: 'models', keywords: '技能 skill 公共 私有 启用 隐藏 文档'},
       {id: 'mcp', label: 'MCP 服务器', route: 'models', keywords: 'mcp 工具 远程 http sse stdio 服务器 server'},
-      {id: 'memories', label: '共享记忆', route: 'settings', keywords: '记忆 共享 跨对话 知识 memory'},
+      {id: 'memories', label: '共享记忆', route: 'models', keywords: '记忆 共享 跨对话 知识 memory'},
     ],
   },
   {

@@ -15,8 +15,11 @@ def public_item(item):
     result={key: item[key] for key in ('id', 'seq', 'conversation_id', 'generation', 'text', 'origin',
             'status', 'reason', 'revision', 'created_at', 'record_id', 'conversation_revision', 'deferred') if key in item}
     request_key = str(item.get('request_key') or '')
-    if item.get('origin') == 'web' and request_key.startswith('web:'):
-        result['request_id'] = request_key[4:]
+    if item.get('origin') == 'web':
+        if request_key.startswith('web:'):
+            result['request_id'] = request_key[4:]
+        elif request_key.startswith('web-file:'):
+            result['request_id'] = request_key[9:]
     metadata=item_metadata(item)
     refs=[*metadata.get('attachments',[]),*metadata.get('server_uploads',[])]
     if refs:
@@ -43,6 +46,7 @@ class MessageQueue:
         self._tasks = {}
         self._closed = False
         self._revision = -1
+        self._had_visible_queue = False
 
     def _instance_lock(self, instance):
         # IDs come only from our database; do not accept arbitrary path components.
@@ -117,14 +121,8 @@ class MessageQueue:
             # Sync invalidations before notifying. A single monotonic revision is
             # shared across processes; the UI fetches only its selected queue.
             heads = await db.queue_heads()
-            revision = await db.get_config_fresh('message_queue_revision', 0)
-            if revision != self._revision:
-                if self.notify:
-                    await self.notify(int(revision))
-                self._revision = revision
-            if self.receipts:
-                await self.receipts(db)
             self._tasks = {cid: task for cid, task in self._tasks.items() if not task.done()}
+            started_ids = []
             for head in heads:
                 cid = head['conversation_id']
                 if (head['dispatch_instance'] == self.instance and cid not in self._tasks
@@ -132,6 +130,17 @@ class MessageQueue:
                     task = asyncio.create_task(self._drain(head), name='queued-text-turn:' + cid)
                     self._tasks[cid] = self._task = task
                     self.manager.track_background(task)
+                    started_ids.append(head['id'])
+            revision = await db.get_config_fresh('message_queue_revision', 0)
+            if revision != self._revision:
+                has_waiting = await db.queue_has_waiting(exclude_ids=started_ids)
+                if has_waiting or self._had_visible_queue:
+                    if self.notify:
+                        await self.notify(int(revision))
+                    self._had_visible_queue = has_waiting
+                self._revision = revision
+            if self.receipts:
+                await self.receipts(db)
 
     async def _drain(self, head):
         if self._closed:

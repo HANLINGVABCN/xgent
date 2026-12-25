@@ -129,15 +129,56 @@ async def boot_core() -> None:
     except Exception as exc:
         logger.warning("启动清理临时表跳过: %s", exc)
     from xgent_app.mcp_manager import get_mcp_manager
-    get_mcp_manager().configure_hooks(
+    mcp_mgr = get_mcp_manager()
+    mcp_mgr.configure_hooks(
         db_provider=BotMemoryDB.get_instance,
         secret_registrar=register_runtime_secret,
         error_redactor=redact_sensitive_text,
     )
+    loaded_mcp = {}
     with contextlib.suppress(Exception):
-        await get_mcp_manager().load_servers()
+        loaded_mcp = await mcp_mgr.load_servers()
+    if any(cfg.get("enabled", True) for cfg in (loaded_mcp or {}).values()):
+        _schedule_mcp_warmup(mcp_mgr)
     await get_text_queue().start()
     get_conversations().start()
+
+
+_mcp_warmup_task: Optional[asyncio.Task] = None
+
+
+def _schedule_mcp_warmup(mcp_mgr: Any) -> None:
+    """启动后后台异步预热已启用的 MCP 服务器，避免工具页在首次对话前长期显示 0/0。"""
+    global _mcp_warmup_task
+    if _mcp_warmup_task is not None and not _mcp_warmup_task.done():
+        return
+
+    async def _warmup() -> None:
+        try:
+            status = await mcp_mgr.refresh_all()
+            summary = status.get("summary") or {}
+            logger.info(
+                "🔌 MCP 后台预热完成: %s/%s 台已连接，发现 %s 个可用工具",
+                summary.get("connected", 0),
+                summary.get("enabled", 0),
+                summary.get("enabled_tools", 0),
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("MCP 后台预热跳过: %s", redact_sensitive_text(str(exc)))
+
+    _mcp_warmup_task = asyncio.create_task(_warmup(), name="xgent-mcp-warmup")
+
+
+async def stop_mcp_warmup() -> None:
+    global _mcp_warmup_task
+    task = _mcp_warmup_task
+    _mcp_warmup_task = None
+    if task is not None and not task.done():
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await task
 
 
 async def telegram_ready(app) -> None:

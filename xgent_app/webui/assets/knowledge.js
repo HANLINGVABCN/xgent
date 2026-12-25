@@ -217,6 +217,7 @@ async function renderMemoriesPage(page,data,ctx){
     el('option',{value:'global'},'长期（通用）'),
     el('option',{value:'project'},'专项（事项）'),
     el('option',{value:'ephemeral'},'临时'));
+  smScope.value=ctx.filter('memoryScope')||'';
   const counts=el('span',{class:'wb-note',role:'status'});
   const smFeedback=el('div',{'aria-live':'polite'});
   const smList=el('div',{class:'v3-sheet'});
@@ -273,15 +274,27 @@ async function renderMemoriesPage(page,data,ctx){
     }
   };
 
+  let searchTimer=null,searchController=null;
   const loadStructured=async()=>{
-    ctx.localFilters({memoryQuery:smSearch.value});
+    clearTimeout(searchTimer);
+    searchController?.abort();
+    const controller=searchController=new AbortController();
+    ctx.localFilters({memoryQuery:smSearch.value,memoryScope:smScope.value});
     try{
-      const res=await wb('memories/structured'+query({q:smSearch.value.trim(),scope:smScope.value}));
+      const res=await wb('memories/structured'+query({q:smSearch.value.trim(),scope:smScope.value}),{signal:controller.signal});
+      if(controller.signal.aborted)return;
+      smFeedback.replaceChildren();
       renderItems(res.items||[]);
-    }catch(e){smFeedback.replaceChildren(message('读取长期记忆库失败：'+e.message));}
+    }catch(e){
+      if(e?.name==='AbortError')return;
+      smFeedback.replaceChildren(message('读取长期记忆库失败：'+e.message));
+    }
   };
 
-  smSearch.oninput=()=>loadStructured();
+  smSearch.oninput=()=>{
+    clearTimeout(searchTimer);
+    searchTimer=setTimeout(()=>{if(smSearch.isConnected)loadStructured();},220);
+  };
   smScope.onchange=()=>loadStructured();
 
   page.append(
@@ -291,7 +304,7 @@ async function renderMemoriesPage(page,data,ctx){
     el('section',{class:'v3-section wb-structured-memories'},smList)
   );
 
-  if(!smSearch.value.trim()&&Array.isArray(data?.items)){
+  if(Array.isArray(data?.items)){
     renderItems(data.items);
   }else{
     await loadStructured();

@@ -212,6 +212,24 @@ class QueueStore:
                 "AND q.seq=(SELECT MIN(h.seq) FROM message_queue h WHERE h.conversation_id=q.conversation_id "
                 "AND h.generation=q.generation AND h.status='pending') ORDER BY q.seq")
 
+    async def queue_has_waiting(self, exclude_ids=()):
+        conn = await self._get_conn()
+        excluded = [str(item) for item in (exclude_ids or ()) if item]
+        if excluded:
+            placeholders = ','.join('?' for _ in excluded)
+            row = await one(
+                conn,
+                f"SELECT 1 AS hit FROM message_queue WHERE status IN ('pending','paused','invalid') "
+                f"AND id NOT IN ({placeholders}) LIMIT 1",
+                excluded,
+            )
+        else:
+            row = await one(
+                conn,
+                "SELECT 1 AS hit FROM message_queue WHERE status IN ('pending','paused','invalid') LIMIT 1",
+            )
+        return row is not None
+
     async def queue_change(self, cid, generation, identifier, revision, action, request_id=None):
         if action not in {'cancel', 'edit'}:
             raise ConversationError('未知队列操作。')

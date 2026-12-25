@@ -312,17 +312,17 @@ async def _dispatch_inner(
         return normalize_mcp_result(raw_result)
 
     if block_type in {"spawn_subagent", "subagent_status"}:
-        from xgent_app.conversations import current_scope
+        from xgent_app.conversations import current_scope, get_conversations
         scope = current_scope(required=False)
         if scope is None:
             return failed_result(block_type, f"[{block_type}结果] 当前上下文不支持原生子代理（缺少会话作用域）。")
         try:
-            from xgent_app.sections.database import BotMemoryDB
-            db = await BotMemoryDB.get_instance()
+            db = await get_conversations().factory()
             if block_type == "spawn_subagent":
+                prompt_text = str(args.get("prompt") or block.get("body") or "")
                 job = await db.submit_conversation_job(
                     scope.conversation_id,
-                    str(args.get("prompt") or ""),
+                    prompt_text,
                     name=args.get("name"),
                     generation=scope.generation,
                 )

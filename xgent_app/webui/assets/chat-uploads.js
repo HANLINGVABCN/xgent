@@ -193,14 +193,21 @@ export function createChatUploads(ctx) {
             progress.remove();entry.uploadProgress=null;
             if(!entry.durable){
               if(!deferred){
-                pending.immediateUntil=Date.now()+600;
+                pending.immediateUntil=Date.now()+1500;
                 clearTimeout(pending.immediateTimer);
-                pending.immediateTimer=setTimeout(()=>{
+                pending.immediateTimer=setTimeout(async()=>{
                   if(pending.cancelled||pending.entry?.durable||pending.entry?.localMessage!==pending)return;
-                  pending.deferred=true;pending.immediateUntil=0;
-                  setLocalMessageState(pending,'queued');
-                  refreshQueue(true);
-                },600);
+                  pending.immediateUntil=0;
+                  const fresh=await refreshQueue(true);
+                  if(pending.cancelled||pending.entry?.durable||pending.entry?.localMessage!==pending)return;
+                  const stillQueued=fresh?.conversation_id===pending.cid&&fresh.items?.some(item=>item.id===pending.queueId);
+                  if(stillQueued){
+                    pending.deferred=true;
+                    setLocalMessageState(pending,'queued');
+                  }else{
+                    setLocalMessageState(pending,'accepted');
+                  }
+                },1500);
               }else{
                 setLocalMessageState(pending,'queued');
               }
