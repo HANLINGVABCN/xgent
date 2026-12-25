@@ -3,12 +3,108 @@ import {el,button,message,empty,field,select,check,wb,download,tag,copyText,inli
 import {card,toolbar,actions} from './ui.js';
 
 const REDACTED_SENTINEL = '__XGENT_REDACTED__';
+const DEFAULT_OAUTH_CALLBACK_PATH = '/api/workbench/mcp/oauth/callback';
 
 const TRANSPORTS = [
   {value:'streamable_http', label:'远程 HTTP', sub:'Streamable HTTP'},
   {value:'sse', label:'远程 SSE', sub:'旧版 SSE'},
   {value:'stdio', label:'本地进程', sub:'stdio 命令'},
 ];
+
+const AUTH_MODES = [
+  {value:'none', label:'无 / 请求头 Token'},
+  {value:'oauth', label:'OAuth 2.1 浏览器登录'},
+];
+
+let _activeOAuthListener = null;
+
+function openOAuthPopupShell() {
+  try {
+    const popup = window.open(
+      'about:blank',
+      'xgent_mcp_oauth',
+      'width=560,height=740,scrollbars=yes,resizable=yes'
+    );
+    if (popup && !popup.closed) {
+      try {
+        popup.document.title = '正在连接 OAuth 授权… · XGent';
+        popup.document.body.innerHTML =
+          '<div style="font:14px/1.6 -apple-system,BlinkMacSystemFont,sans-serif;padding:40px 24px;text-align:center;color:#475569;">正在向服务商发起 OAuth 2.1 安全授权，请稍候…</div>';
+      } catch {
+        // Cross-origin popup already navigated
+      }
+      return popup;
+    }
+  } catch {
+    // Popup blocked
+  }
+  return null;
+}
+
+async function launchOAuthLogin(serverName, feedbackTarget, ctx, {preopenedPopup = null, buttonEl = null} = {}) {
+  const popup = preopenedPopup || openOAuthPopupShell();
+  const prevLabel = buttonEl ? buttonEl.textContent : '';
+  if (buttonEl) {
+    buttonEl.disabled = true;
+    buttonEl.textContent = '准备授权…';
+  }
+  if (feedbackTarget) feedbackTarget.replaceChildren();
+  try {
+    const res = await wb('mcp/oauth/start', {data:{name:serverName, origin:location.origin}});
+    if (_activeOAuthListener) {
+      window.removeEventListener('message', _activeOAuthListener);
+      _activeOAuthListener = null;
+    }
+    const onMessage = async (event) => {
+      if (event.origin !== location.origin) return;
+      const payload = event.data;
+      if (!payload || payload.type !== 'xgent-mcp-oauth-done') return;
+      window.removeEventListener('message', onMessage);
+      if (_activeOAuthListener === onMessage) _activeOAuthListener = null;
+      if (feedbackTarget) {
+        feedbackTarget.replaceChildren(
+          message(
+            payload.ok
+              ? `${payload.server || serverName} 授权成功${payload.tool_count != null ? `，已发现 ${payload.tool_count} 个工具` : ''}`
+              : (payload.message || 'OAuth 授权未完成'),
+            payload.ok ? 'success' : 'error'
+          )
+        );
+      }
+      await ctx.render();
+    };
+    _activeOAuthListener = onMessage;
+    window.addEventListener('message', onMessage);
+
+    if (popup && !popup.closed) {
+      popup.location.href = res.authorize_url;
+      popup.focus();
+      if (feedbackTarget) {
+        feedbackTarget.replaceChildren(message('已在新窗口打开授权页面，完成登录后将自动回传并拉取工具…', 'loading'));
+      }
+    } else {
+      window.location.href = res.authorize_url;
+    }
+  } catch (e) {
+    if (popup && !popup.closed) {
+      try { popup.close(); } catch {}
+    }
+    if (feedbackTarget) feedbackTarget.replaceChildren(message(e.message || '发起 OAuth 授权失败'));
+  } finally {
+    if (buttonEl) {
+      buttonEl.disabled = false;
+      buttonEl.textContent = prevLabel;
+    }
+  }
+}
+
+function oauthStatusBadge(srv) {
+  if (srv.auth_mode !== 'oauth') return null;
+  const st = srv.oauth?.status || 'not_authorized';
+  if (st === 'authorized') return el('span',{class:'wb-tag good'}, 'OAuth 已登录');
+  if (st === 'expired') return el('span',{class:'wb-tag warn'}, 'OAuth 已过期');
+  return el('span',{class:'wb-tag warn'}, 'OAuth 待登录');
+}
 
 const TRANSPORT_ALIAS = {
   stdio: 'stdio',
@@ -138,6 +234,19 @@ function serverToEditableJson(srv) {
     if (Object.keys(envObj).length) body.env = envObj;
   } else {
     body.url = srv.url || '';
+    if (srv.auth_mode === 'oauth') {
+      body.auth_mode = 'oauth';
+      const oauthObj = {};
+      const o = srv.oauth || {};
+      if (o.client_id) oauthObj.client_id = o.client_id;
+      if (o.client_secret) oauthObj.client_secret = o.client_secret;
+      else if (o.has_client_secret) oauthObj.client_secret = REDACTED_SENTINEL;
+      if (o.scope) oauthObj.scope = o.scope;
+      if (o.authorization_url) oauthObj.authorization_url = o.authorization_url;
+      if (o.token_url) oauthObj.token_url = o.token_url;
+      if (o.resource) oauthObj.resource = o.resource;
+      if (Object.keys(oauthObj).length) body.oauth = oauthObj;
+    }
     const hdrObj = {};
     for (const k of (srv.header_keys || [])) hdrObj[k] = REDACTED_SENTINEL;
     if (srv.headers && typeof srv.headers === 'object') Object.assign(hdrObj, srv.headers);
@@ -155,7 +264,11 @@ function serverToEditableJson(srv) {
 export async function mcpSection(page, data, ctx) {
   const {filter,render,detail,confirmAction,showError,errorOr,localFilters} = ctx;
   const items = data.items || [];
+  const catalog = data.catalog || [];
+  const oauthCallbackPath = data.oauth_callback_path || DEFAULT_OAUTH_CALLBACK_PATH;
   const summary = data.summary || {configured:items.length,enabled:0,connected:0,total_tools:0,enabled_tools:0};
+  const itemsByName = new Map(items.map(item => [item.name, item]));
+  const formCtx = {...ctx, oauthCallbackPath};
 
   const searchInput = el('input',{
     type:'search',
@@ -182,7 +295,7 @@ export async function mcpSection(page, data, ctx) {
   const actionGroup = el('div',{class:'wb-toolbar-actions'},
     items.length ? refreshAllBtn : null,
     button('导入 / 导出', () => mcpImportExport(ctx)),
-    button('添加 MCP 服务器', () => mcpServerForm(null, ctx), 'primary')
+    button('添加 MCP 服务器', () => mcpServerForm(null, formCtx), 'primary')
   );
 
   page.append(toolbar(searchInput, summaryNote, actionGroup), pageFeedback);
@@ -393,7 +506,10 @@ export async function mcpSection(page, data, ctx) {
       el('p',{class:'wb-provider-url',title:target}, target || '(未配置目标)'),
       el('div',{class:'wb-provider-badges'},
         el('span',{class:'wb-tag'}, transportLabel(srv.transport)),
-        srv.enabled ? tag(srv.status || 'idle') : tag('disabled'),
+        !srv.enabled
+          ? tag('disabled')
+          : (srv.auth_mode === 'oauth' && srv.status === 'auth_required' ? null : tag(srv.status || 'idle')),
+        oauthStatusBadge(srv),
         ...secretBadges,
         el('span',{class:'wb-provider-count'},
           srv.tool_count ? `启用 ${srv.enabled_tool_count} / ${srv.tool_count} 个工具` : '尚未拉取工具'
@@ -403,6 +519,28 @@ export async function mcpSection(page, data, ctx) {
 
     if (srv.last_error) {
       cardNode.append(el('p',{class:'wb-note wb-mcp-error'}, '最近错误：' + srv.last_error));
+    }
+
+    const cardFeedback = el('div',{class:'wb-mcp-card-feedback'});
+    cardNode.append(cardFeedback);
+
+    let oauthLoginBtn = null;
+    let oauthLogoutBtn = null;
+    if (srv.auth_mode === 'oauth') {
+      const authorized = !!srv.oauth?.authorized;
+      oauthLoginBtn = button(
+        authorized ? '重新授权' : '登录授权',
+        () => launchOAuthLogin(srv.name, cardFeedback, ctx, {buttonEl: oauthLoginBtn}),
+        authorized ? '' : 'primary'
+      );
+      if (!srv.enabled) oauthLoginBtn.disabled = true;
+      if (srv.oauth?.has_token) {
+        oauthLogoutBtn = button('退出登录', () => confirmAction(
+          '退出 OAuth 登录',
+          `退出「${srv.name}」的 OAuth 授权将清除已保存的访问令牌并断开当前连接，服务器配置本身会保留。确认继续？`,
+          () => wb('mcp/oauth/logout', {data:{name:srv.name}})
+        ));
+      }
     }
 
     const refreshBtn = button('刷新工具', errorOr(cardNode, async () => {
@@ -422,11 +560,11 @@ export async function mcpSection(page, data, ctx) {
     );
 
     cardNode.append(
-      el('div',{class:'wb-provider-controls'}, actions(refreshBtn, toolsBtn)),
+      el('div',{class:'wb-provider-controls'}, actions(oauthLoginBtn, refreshBtn, toolsBtn, oauthLogoutBtn)),
       el('div',{class:'wb-card-footer'},
         actions(
-          button('编辑', () => mcpServerForm(srv, ctx, {initialTab:'form'})),
-          button('编辑 JSON', () => mcpServerForm(srv, ctx, {initialTab:'json'})),
+          button('编辑', () => mcpServerForm(srv, formCtx, {initialTab:'form'})),
+          button('编辑 JSON', () => mcpServerForm(srv, formCtx, {initialTab:'json'})),
         ),
         button('删除', () => confirmAction(
           '删除 MCP 服务器',
@@ -462,26 +600,175 @@ export async function mcpSection(page, data, ctx) {
   } else {
     page.append(empty(
       '连接第一个 MCP 服务器',
-      '支持直接粘贴标准 mcpServers JSON 配置，或按表单填写远程 HTTP／SSE 与本地 stdio 命令。',
+      '支持从下方一键接入官方远程服务（浏览器 OAuth 登录），或粘贴标准 mcpServers JSON／填写表单添加。',
       actions(
-        button('粘贴 JSON 添加', () => mcpServerForm(null, ctx, {initialTab:'json'}), 'primary'),
-        button('表单填写添加', () => mcpServerForm(null, ctx, {initialTab:'form'}))
+        button('粘贴 JSON 添加', () => mcpServerForm(null, formCtx, {initialTab:'json'}), 'primary'),
+        button('表单填写添加', () => mcpServerForm(null, formCtx, {initialTab:'form'}))
       )
     ));
+  }
+
+  if (catalog.length) {
+    const categories = ['全部', ...Array.from(new Set(catalog.map(c => c.category).filter(Boolean)))];
+    let selectedCategory = '全部';
+    const catBar = el('div',{class:'wb-mcp-cat-pills',role:'tablist','aria-label':'快捷连接器分类'});
+    const catalogFeedback = el('div',{class:'wb-mcp-catalog-feedback'});
+    const catalogGrid = el('div',{class:'wb-mcp-catalog-grid'});
+
+    function renderCatalogCards() {
+      catalogGrid.replaceChildren();
+      for (const item of catalog) {
+        if (selectedCategory !== '全部' && item.category !== selectedCategory) continue;
+        const matchedSrv = item.installed_name ? itemsByName.get(item.installed_name) : null;
+        const isOAuth = item.auth_mode === 'oauth';
+        const isAuthorized = !!(matchedSrv && matchedSrv.oauth?.authorized);
+
+        const iconNode = el('span',{
+          class:'wb-mcp-catalog-icon',
+          style:`--cat-accent:${item.accent || 'var(--accent)'}`,
+          'aria-hidden':'true',
+        }, item.icon || item.title.slice(0, 2).toUpperCase());
+
+        const actionNodes = [];
+        if (item.installed && matchedSrv) {
+          if (isOAuth && !isAuthorized) {
+            const loginBtn = button('登录授权', () => launchOAuthLogin(matchedSrv.name, catalogFeedback, ctx, {buttonEl: loginBtn}), 'primary');
+            actionNodes.push(loginBtn);
+          } else {
+            actionNodes.push(el('span',{class:'wb-tag good'}, isAuthorized ? '已登录' : '已添加'));
+          }
+          actionNodes.push(button('配置', () => mcpServerForm(matchedSrv, formCtx, {initialTab:'form'})));
+        } else if (isOAuth) {
+          const addLoginBtn = button('添加并登录', async () => {
+            // Open popup synchronously on user click to prevent browser popup blockers.
+            const popup = openOAuthPopupShell();
+            addLoginBtn.disabled = true;
+            addLoginBtn.textContent = '添加中…';
+            catalogFeedback.replaceChildren();
+            try {
+              const res = await wb('mcp/catalog/install', {data:{id:item.id}});
+              const srvName = res.server?.name || item.name;
+              await launchOAuthLogin(srvName, catalogFeedback, ctx, {preopenedPopup: popup, buttonEl: addLoginBtn});
+            } catch (e) {
+              if (popup && !popup.closed) { try { popup.close(); } catch {} }
+              catalogFeedback.replaceChildren(message(e.message || '添加连接器失败'));
+              addLoginBtn.disabled = false;
+              addLoginBtn.textContent = '添加并登录';
+            }
+          }, 'primary');
+          const addOnlyBtn = button('仅添加', async () => {
+            addOnlyBtn.disabled = true;
+            addOnlyBtn.textContent = '添加中…';
+            catalogFeedback.replaceChildren();
+            try {
+              const res = await wb('mcp/catalog/install', {data:{id:item.id}});
+              catalogFeedback.replaceChildren(message(`已添加「${res.server?.name || item.name}」，可点击「登录授权」或编辑配置。`, 'success'));
+              await render();
+            } catch (e) {
+              catalogFeedback.replaceChildren(message(e.message || '添加失败'));
+            } finally {
+              addOnlyBtn.disabled = false;
+              addOnlyBtn.textContent = '仅添加';
+            }
+          });
+          actionNodes.push(addLoginBtn, addOnlyBtn);
+        } else {
+          const quickAddBtn = button('一键添加', async () => {
+            quickAddBtn.disabled = true;
+            quickAddBtn.textContent = '连接中…';
+            catalogFeedback.replaceChildren();
+            try {
+              const res = await wb('mcp/catalog/install', {data:{id:item.id}});
+              const srvName = res.server?.name || item.name;
+              const ref = await wb('mcp/refresh', {data:{name:srvName}});
+              catalogFeedback.replaceChildren(
+                message(
+                  ref.ok
+                    ? `已添加并连接「${srvName}」，发现 ${ref.server?.tool_count ?? 0} 个工具。`
+                    : `已添加「${srvName}」，但首次连接未成功：${ref.error || '请稍后点击刷新'}`,
+                  ref.ok ? 'success' : 'error'
+                )
+              );
+              await render();
+            } catch (e) {
+              catalogFeedback.replaceChildren(message(e.message || '添加失败'));
+            } finally {
+              quickAddBtn.disabled = false;
+              quickAddBtn.textContent = '一键添加';
+            }
+          }, 'primary');
+          actionNodes.push(quickAddBtn);
+        }
+
+        catalogGrid.append(
+          el('article',{class:'wb-card wb-mcp-catalog-card','data-connector-id':item.id},
+            el('div',{class:'wb-mcp-catalog-head'},
+              iconNode,
+              el('div',{class:'wb-mcp-catalog-title'},
+                el('strong',{}, item.title),
+                el('div',{class:'wb-mcp-catalog-tags'},
+                  el('span',{class:'wb-tag'}, item.category),
+                  el('span',{class:'wb-tag' + (isOAuth ? '' : ' good')}, item.auth_badge || (isOAuth ? 'OAuth 2.1' : '免登录'))
+                )
+              )
+            ),
+            el('p',{class:'wb-mcp-catalog-desc'}, item.description),
+            el('p',{class:'wb-provider-url wb-mcp-catalog-url',title:item.url}, item.url),
+            el('div',{class:'wb-mcp-catalog-actions'}, ...actionNodes)
+          )
+        );
+      }
+    }
+
+    for (const cat of categories) {
+      const pill = el('button',{
+        type:'button',
+        class:'wb-mcp-cat-pill' + (cat === selectedCategory ? ' active' : ''),
+        role:'tab',
+        'aria-selected':String(cat === selectedCategory),
+        onclick:() => {
+          selectedCategory = cat;
+          for (const child of catBar.children) {
+            const on = child.textContent === cat;
+            child.classList.toggle('active', on);
+            child.setAttribute('aria-selected', String(on));
+          }
+          renderCatalogCards();
+        },
+      }, cat);
+      catBar.append(pill);
+    }
+
+    renderCatalogCards();
+    page.append(
+      el('section',{class:'wb-mcp-catalog-section','aria-label':'快捷服务连接器'},
+        el('div',{class:'wb-mcp-catalog-section-head'},
+          el('div',{},
+            el('h2',{}, '快捷服务连接器'),
+            el('p',{class:'wb-note'}, '精选官方远程 MCP 服务：支持 OAuth 2.1（PKCE + 自动发现与动态注册）浏览器一键登录授权，也支持在编辑表单中填写自定义 OAuth Client ID/Secret。')
+          ),
+          catBar
+        ),
+        catalogFeedback,
+        catalogGrid
+      )
+    );
   }
   return page;
 }
 
 export function mcpServerForm(server, ctx, {initialTab = 'form'} = {}) {
   const {state,render,dialog,closeDialog,submit,dirtyForm,showError} = ctx;
+  const oauthCallbackPath = ctx.oauthCallbackPath || DEFAULT_OAUTH_CALLBACK_PATH;
   const isEdit = !!server;
   const s = server || {
-    name:'', transport:'streamable_http', enabled:true, timeout:60,
+    name:'', transport:'streamable_http', auth_mode:'none', oauth:{}, enabled:true, timeout:60,
     command:'', args:[], cwd:'', url:'', env_keys:[], header_keys:[], disabled_tools:[],
   };
 
   let activeTab = initialTab === 'json' ? 'json' : 'form';
   let currentTransport = s.transport || 'streamable_http';
+  let currentAuthMode = (s.transport !== 'stdio' && s.auth_mode === 'oauth') ? 'oauth' : 'none';
   const envRemoveSet = new Set();
   const headerRemoveSet = new Set();
 
@@ -537,6 +824,74 @@ export function mcpServerForm(server, ctx, {initialTab = 'form'} = {}) {
   // 4. Remote (streamable_http / sse) fields
   const urlField = field('服务地址（URL）', 'url', s.url || '', 'url', '同时支持 https:// 与 http://（遇到 301/302 自动保持 POST）');
   urlField.querySelector('input').placeholder = 'https://example.com/mcp';
+
+  const authModeBtns = new Map();
+  const authModeBar = el('div',{class:'wb-mcp-seg wb-mcp-auth-seg',role:'radiogroup','aria-label':'认证方式'});
+  for (const opt of AUTH_MODES) {
+    const btn = el('button',{
+      type:'button',
+      class:'wb-mcp-seg-btn',
+      role:'radio',
+      'data-auth-mode':opt.value,
+      onclick:() => { setAuthMode(opt.value); form.dispatchEvent(new Event('input',{bubbles:true})); },
+    }, opt.label);
+    authModeBtns.set(opt.value, btn);
+    authModeBar.append(btn);
+  }
+  const authModeBlock = el('div',{class:'wb-mcp-auth-mode-block'},
+    el('div',{class:'wb-mcp-section-label'}, '认证方式'),
+    authModeBar
+  );
+
+  const redirectUri = location.origin + oauthCallbackPath;
+  const copyRedirectBtn = button('复制回调地址', () => {
+    copyText(redirectUri).then(() => {
+      copyRedirectBtn.textContent = '已复制';
+      setTimeout(() => { copyRedirectBtn.textContent = '复制回调地址'; }, 1500);
+    }).catch(() => {});
+  });
+  const oauthClientIdField = field('Client ID（可选）', 'oauth_client_id', s.oauth?.client_id || '', 'text', '支持 DCR 自动注册的服务（如 Cloudflare / Notion / Linear / Figma / Vercel / Supabase / Sentry）可全部留空。');
+  oauthClientIdField.querySelector('input').placeholder = '非 DCR 服务（如 Google Cloud）填入自建 OAuth 应用的 Client ID';
+  const oauthClientSecretField = field(
+    s.oauth?.has_client_secret ? '更新 Client Secret（已保存，留空不变）' : 'Client Secret（可选）',
+    'oauth_client_secret',
+    '',
+    'password',
+    '仅写入服务器加密区，绝不明文回显。'
+  );
+  oauthClientSecretField.querySelector('input').placeholder = s.oauth?.has_client_secret ? '已保存 Client Secret；输入新值可覆盖' : '机密客户端可选填写';
+  const clearOAuthSecretField = s.oauth?.has_client_secret ? check('清空已保存 Client Secret', 'clear_oauth_secret', false) : null;
+  const oauthScopeField = field('Scope（可选，空格分隔）', 'oauth_scope', s.oauth?.scope || '', 'text', '留空时自动使用服务发现返回的默认权限范围。');
+  const oauthAuthUrlField = field('Authorization URL（可选，覆盖自动发现）', 'oauth_authorization_url', s.oauth?.authorization_url || '', 'url');
+  oauthAuthUrlField.querySelector('input').placeholder = 'https://accounts.google.com/o/oauth2/v2/auth';
+  const oauthTokenUrlField = field('Token URL（可选，覆盖自动发现）', 'oauth_token_url', s.oauth?.token_url || '', 'url');
+  oauthTokenUrlField.querySelector('input').placeholder = 'https://oauth2.googleapis.com/token';
+
+  const hasCustomOAuth = !!(s.oauth?.client_id || s.oauth?.has_client_secret || s.oauth?.authorization_url || s.oauth?.token_url || s.oauth?.scope);
+  const customOAuthDetails = el('details',{class:'wb-mcp-adv'},
+    el('summary',{}, '自定义 OAuth 应用凭据（非 DCR 服务可选，如 Google Cloud）'),
+    el('div',{class:'wb-mcp-adv-body'},
+      oauthClientIdField,
+      oauthClientSecretField,
+      clearOAuthSecretField,
+      oauthScopeField,
+      oauthAuthUrlField,
+      oauthTokenUrlField
+    )
+  );
+  if (hasCustomOAuth) customOAuthDetails.open = true;
+  const oauthBox = el('div',{class:'wb-mcp-oauth-box'},
+    el('p',{class:'wb-note'},
+      '保存后在卡片上点击「登录授权」，系统将自动完成 RFC 9728 / 8414 发现、动态客户端注册（DCR）与 PKCE 浏览器登录，并在 Token 过期时自动续期。'
+    ),
+    el('div',{class:'wb-mcp-redirect-row'},
+      el('span',{class:'wb-note'}, '回调地址 (Redirect URI)：'),
+      el('code',{class:'wb-mcp-redirect-code',title:redirectUri}, redirectUri),
+      copyRedirectBtn
+    ),
+    customOAuthDetails
+  );
+
   const headerChips = buildKeyChips(s.header_keys, headerRemoveSet, '已保存请求头（不回显明文；点 × 标记移除）：');
   const headersField = field(
     s.header_keys?.length ? '新增 / 更新请求头' : '请求头（可选）',
@@ -547,7 +902,7 @@ export function mcpServerForm(server, ctx, {initialTab = 'form'} = {}) {
   );
   headersField.querySelector('textarea').rows = 3;
   headersField.querySelector('textarea').placeholder = 'Authorization: Bearer your-token';
-  const remoteSection = el('div',{class:'wb-mcp-transport-section'}, urlField, headerChips, headersField);
+  const remoteSection = el('div',{class:'wb-mcp-transport-section'}, urlField, authModeBlock, oauthBox, headerChips, headersField);
 
   // 5. Stdio fields
   const cmdField = field('启动命令（command）', 'command', s.command || '', 'text');
@@ -644,6 +999,16 @@ export function mcpServerForm(server, ctx, {initialTab = 'form'} = {}) {
     )
   );
 
+  function setAuthMode(value) {
+    currentAuthMode = value === 'oauth' ? 'oauth' : 'none';
+    for (const [k, btn] of authModeBtns.entries()) {
+      const active = k === currentAuthMode;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-checked', String(active));
+    }
+    oauthBox.hidden = currentAuthMode !== 'oauth';
+  }
+
   function setTransport(value) {
     currentTransport = value;
     hiddenTransport.value = value;
@@ -658,9 +1023,10 @@ export function mcpServerForm(server, ctx, {initialTab = 'form'} = {}) {
     cwdField.hidden = !isStdio;
     if (clearEnvField) clearEnvField.hidden = !isStdio;
     if (clearHeadersField) clearHeadersField.hidden = isStdio;
+    if (!isStdio) setAuthMode(currentAuthMode);
     securityNote.textContent = isStdio
       ? '本地 stdio 进程将使用服务器运行账号的实际权限执行，不提供沙箱；请仅接入可信命令。'
-      : '远程 HTTP／SSE 同时支持 https:// 与 http://；请求头密钥仅写入服务器，不会明文回显。';
+      : '远程 HTTP／SSE 同时支持 https:// 与 http://；请求头密钥与 OAuth 令牌仅写入服务器，不会明文回显。';
   }
 
   function buildFormPayload() {
@@ -681,6 +1047,19 @@ export function mcpServerForm(server, ctx, {initialTab = 'form'} = {}) {
       if (Object.keys(envMap).length) payload.env = envMap;
     } else {
       payload.url = (urlField.querySelector('input').value || '').trim();
+      payload.auth_mode = currentAuthMode;
+      if (currentAuthMode === 'oauth') {
+        const oauthCfg = {
+          client_id: (oauthClientIdField.querySelector('input').value || '').trim(),
+          scope: (oauthScopeField.querySelector('input').value || '').trim(),
+          authorization_url: (oauthAuthUrlField.querySelector('input').value || '').trim(),
+          token_url: (oauthTokenUrlField.querySelector('input').value || '').trim(),
+        };
+        const rawSec = (oauthClientSecretField.querySelector('input').value || '').trim();
+        if (rawSec) oauthCfg.client_secret = rawSec;
+        payload.oauth = oauthCfg;
+        payload.clear_oauth_secret = !!(clearOAuthSecretField && clearOAuthSecretField.querySelector('input').checked);
+      }
       payload.clear_headers = !!(clearHeadersField && clearHeadersField.querySelector('input').checked);
       if (headerRemoveSet.size) payload.remove_header_keys = [...headerRemoveSet];
       const hdrMap = parseKvOrJson(headersField.querySelector('textarea').value, ':', '请求头');
@@ -706,9 +1085,17 @@ export function mcpServerForm(server, ctx, {initialTab = 'form'} = {}) {
     }
     const keptEnvKeys = (s.env_keys || []).filter(k => !envRemoveSet.has(k) && !payload.clear_env);
     const keptHdrKeys = (s.header_keys || []).filter(k => !headerRemoveSet.has(k) && !payload.clear_headers);
+    const mergedOAuth = payload.auth_mode === 'oauth'
+      ? {
+          ...(s.oauth || {}),
+          ...(payload.oauth || {}),
+          has_client_secret: !payload.clear_oauth_secret && !!(s.oauth?.has_client_secret || payload.oauth?.client_secret),
+        }
+      : undefined;
     jsonArea.value = serverToEditableJson({
       ...s,
       ...payload,
+      oauth: mergedOAuth,
       env_keys: keptEnvKeys,
       header_keys: keptHdrKeys,
     });
@@ -737,6 +1124,13 @@ export function mcpServerForm(server, ctx, {initialTab = 'form'} = {}) {
       }
     } else {
       urlField.querySelector('input').value = entry.url || '';
+      setAuthMode(entry.auth_mode === 'oauth' ? 'oauth' : 'none');
+      const o = entry.oauth && typeof entry.oauth === 'object' ? entry.oauth : {};
+      oauthClientIdField.querySelector('input').value = o.client_id || '';
+      oauthClientSecretField.querySelector('input').value = (o.client_secret && String(o.client_secret) !== REDACTED_SENTINEL) ? String(o.client_secret) : '';
+      oauthScopeField.querySelector('input').value = o.scope || '';
+      oauthAuthUrlField.querySelector('input').value = o.authorization_url || '';
+      oauthTokenUrlField.querySelector('input').value = o.token_url || '';
       const headers = entry.headers && typeof entry.headers === 'object' ? entry.headers : {};
       const newLines = [];
       for (const [k, v] of Object.entries(headers)) {
@@ -777,6 +1171,8 @@ export function mcpServerForm(server, ctx, {initialTab = 'form'} = {}) {
       }
     } else {
       payload.url = String(entry.url || '').trim();
+      if (entry.auth_mode !== undefined) payload.auth_mode = entry.auth_mode;
+      if (entry.oauth && typeof entry.oauth === 'object') payload.oauth = entry.oauth;
       const headers = entry.headers && typeof entry.headers === 'object' ? entry.headers : {};
       payload.headers = headers;
       if (isEdit && s.header_keys?.length) {

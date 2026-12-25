@@ -885,6 +885,33 @@ body.wb-detail-open { grid-template-columns:var(--sidebar) minmax(0,1fr) var(--d
 .wb-mcp-json-status { margin:5px 0 2px!important; font-size:11px!important; }
 .wb-mcp-dialog-footer { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px; padding-top:8px; border-top:1px solid var(--line); }
 .wb-mcp-preview-tools { margin:7px 0 0; padding-left:18px; font-size:11px; color:var(--text-2); display:flex; flex-direction:column; gap:4px; }
+.wb-tag.warn { color:var(--warn); background:color-mix(in srgb,var(--warn) 12%,var(--surface)); border-color:color-mix(in srgb,var(--warn) 32%,var(--line)); }
+.wb-mcp-card-feedback:empty, .wb-mcp-catalog-feedback:empty { display:none; }
+.wb-mcp-card-feedback, .wb-mcp-catalog-feedback { margin:6px 0; }
+.wb-mcp-auth-mode-block { display:flex; flex-direction:column; gap:3px; margin:2px 0; }
+.wb-mcp-oauth-box { display:flex; flex-direction:column; gap:8px; padding:10px 11px; border:1px solid var(--line); border-radius:9px; background:color-mix(in srgb,var(--surface-2) 65%,var(--surface)); }
+.wb-mcp-oauth-box[hidden] { display:none!important; }
+.wb-mcp-oauth-box>.wb-note { margin:0!important; }
+.wb-mcp-redirect-row { display:flex; align-items:center; flex-wrap:wrap; gap:6px; }
+.wb-mcp-redirect-code { flex:1 1 180px; min-width:0; padding:4px 8px; border-radius:6px; border:1px solid var(--line); background:var(--surface); font:11px/1.4 var(--mono); color:var(--text); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.wb-mcp-catalog-section { margin-top:20px; padding-top:16px; border-top:1px solid var(--line); display:flex; flex-direction:column; gap:12px; }
+.wb-mcp-catalog-section-head { display:flex; align-items:flex-end; justify-content:space-between; flex-wrap:wrap; gap:10px; }
+.wb-mcp-catalog-section-head h2 { margin:0 0 3px; font-size:15px; font-weight:650; }
+.wb-mcp-catalog-section-head .wb-note { margin:0!important; }
+.wb-mcp-cat-pills { display:flex; flex-wrap:wrap; gap:5px; }
+.wb-mcp-cat-pill { min-height:28px; padding:3px 10px; border:1px solid var(--line); border-radius:999px; background:var(--surface); color:var(--text-2); font-size:var(--font-xs); font-weight:500; cursor:pointer; transition:border-color var(--t),background var(--t),color var(--t); }
+.wb-mcp-cat-pill:hover { border-color:var(--line-2); color:var(--text); }
+.wb-mcp-cat-pill.active { border-color:var(--accent); background:var(--accent-soft); color:var(--accent); font-weight:600; }
+.wb-mcp-catalog-grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(min(270px,100%),1fr)); gap:11px; }
+.wb-mcp-catalog-card { display:flex; flex-direction:column; gap:8px; padding:13px 14px; }
+.wb-mcp-catalog-head { display:flex; align-items:center; gap:10px; min-width:0; }
+.wb-mcp-catalog-icon { display:inline-grid; place-items:center; width:34px; height:34px; flex-shrink:0; border-radius:9px; font-size:12px; font-weight:750; letter-spacing:.02em; color:#fff; background:var(--cat-accent,var(--accent)); box-shadow:0 2px 6px rgba(0,0,0,.14); }
+.wb-mcp-catalog-title { display:flex; flex-direction:column; gap:3px; min-width:0; }
+.wb-mcp-catalog-title strong { font-size:13.5px; line-height:1.2; color:var(--text); }
+.wb-mcp-catalog-tags { display:flex; flex-wrap:wrap; gap:4px; }
+.wb-mcp-catalog-desc { margin:0!important; font-size:12px; line-height:1.5; color:var(--text-2); flex:1; }
+.wb-mcp-catalog-url { margin:0!important; font-size:11px!important; opacity:.78; }
+.wb-mcp-catalog-actions { display:flex; flex-wrap:wrap; align-items:center; gap:6px; padding-top:4px; }
 
 @media (max-width:1199px) {
   :root { --settings-rail: 214px; }
@@ -1035,6 +1062,8 @@ body.wb-detail-open { grid-template-columns:var(--sidebar) minmax(0,1fr) var(--d
   .wb-mcp-transport-btn { padding:7px 8px; }
   .wb-mcp-dialog-footer { flex-direction:column; align-items:stretch; }
   .wb-mcp-dialog-footer>.wb-actions { justify-content:flex-end; }
+  .wb-mcp-catalog-grid { grid-template-columns:minmax(0,1fr); }
+  .wb-mcp-redirect-code { flex-basis:100%; }
   #wb-detail { width:100%; box-shadow:none; }
   #wb-detail>header { height:48px; min-height:48px; padding:0 12px 0 15px; }
   #wb-detail-body { padding:13px; }

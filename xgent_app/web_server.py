@@ -751,7 +751,27 @@ class _Handler:
         self._finish_response(payload, status=200, content_type=content_type, headers=hdrs)
 
     def _handle_workbench(self, method: str, resource: str) -> None:
-        if not self._require_auth() or not self._require_web_enabled(): return
+        if method == 'GET' and resource == 'mcp/oauth/callback':
+            if not self._require_service_ready():
+                return
+            if not self._is_authenticated():
+                from .mcp_oauth import render_oauth_callback_html
+                html_body = render_oauth_callback_html(
+                    ok=False,
+                    server_name='MCP',
+                    message='XGent 登录会话已过期或未登录，请先重新登录 XGent 后再完成 OAuth 授权。',
+                )
+                self._finish_response(
+                    html_body.encode('utf-8'),
+                    status=401,
+                    content_type='text/html; charset=utf-8',
+                    headers=[('Cache-Control', 'private, no-store'), ('X-Content-Type-Options', 'nosniff')],
+                )
+                return
+            if not self._require_web_enabled():
+                return
+        elif not self._require_auth() or not self._require_web_enabled():
+            return
         from xgent_app.knowledge import MAX_DOCUMENT_BYTES
         # JSON can expand control characters sixfold; document bytes are checked again by the store.
         maximum = MAX_DOCUMENT_BYTES * 6 + 4096 if resource in {'skills/update','memories/update'} else MAX_REQUEST_BODY
@@ -760,12 +780,30 @@ class _Handler:
         if data is None: return
         if not isinstance(data, dict):
             self._send_json({'error': 'JSON object required'}, status=400); return
+        if method == 'POST' and resource == 'mcp/oauth/start':
+            hdrs = self._headers_dict()
+            scheme = 'https' if web_auth.is_https_request(hdrs) else 'http'
+            host = (self.headers.get('X-Forwarded-Host') or self.headers.get('Host') or '').split(',')[0].strip()
+            if host:
+                data = {**data, '_request_origin': f'{scheme}://{host}'}
         try:
             # Capture the live cursor BEFORE querying persisted history. Every change
             # after this watermark is replayable even when DB/HTTP reads are slow.
             live = self.server.outbox.snapshot() if method == 'GET' and resource == 'history' else None
             if self.config.workbench is not None:
-                result = self._run_coro(self.config.workbench(method, resource, data), timeout=120 if resource in {'conversations/export', 'usage/export', 'mcp/test', 'mcp/call', 'mcp/refresh'} else 45)
+                result = self._run_coro(
+                    self.config.workbench(method, resource, data),
+                    timeout=120 if resource in {'conversations/export', 'usage/export', 'mcp/test', 'mcp/call', 'mcp/refresh', 'mcp/oauth/start', 'mcp/oauth/callback'} else 45,
+                )
+                from .mcp_oauth import McpOAuthCallbackHtml
+                if isinstance(result, McpOAuthCallbackHtml):
+                    self._finish_response(
+                        result.html.encode('utf-8'),
+                        status=result.status,
+                        content_type='text/html; charset=utf-8',
+                        headers=[('Cache-Control', 'private, no-store'), ('X-Content-Type-Options', 'nosniff')],
+                    )
+                    return
                 from .visual_pages import VisualSourceDownload
                 if isinstance(result,VisualSourceDownload):
                     if result.content is not None:

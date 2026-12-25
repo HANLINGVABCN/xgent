@@ -19,9 +19,16 @@ class WorkbenchMcpMixin:
 
     async def mcp_servers(self, data):
         from .mcp_config import TRANSPORTS, TRANSPORT_LABELS
+        from .mcp_oauth import OAUTH_CALLBACK_PATH, list_connector_catalog
         mgr = self._mcp_manager()
         result = await mgr.list_status(db=await self.db())
-        return {**result, 'transports': list(TRANSPORTS), 'transport_labels': dict(TRANSPORT_LABELS)}
+        return {
+            **result,
+            'transports': list(TRANSPORTS),
+            'transport_labels': dict(TRANSPORT_LABELS),
+            'catalog': list_connector_catalog(mgr._last_servers),
+            'oauth_callback_path': OAUTH_CALLBACK_PATH,
+        }
 
     async def save_mcp_server(self, data):
         from .mcp_config import McpConfigError
@@ -168,3 +175,93 @@ class WorkbenchMcpMixin:
             {'count': len(exported['mcpServers']), 'include_secrets': include_secrets},
         )
         return exported
+
+    async def install_mcp_catalog(self, data):
+        from .mcp_config import McpConfigError
+        connector_id = str(data.get('id') or data.get('connector_id') or '').strip()
+        if not connector_id:
+            raise WorkbenchError('缺少快捷连接器 ID。', 400)
+        custom_name = str(data.get('name') or '').strip() or None
+        mgr = self._mcp_manager()
+        try:
+            res = await mgr.install_catalog_connector(connector_id, name=custom_name, db=await self.db())
+        except McpConfigError as exc:
+            raise WorkbenchError(str(exc), 400) from None
+        if not res.get('already_installed'):
+            await self.ns['GlobalRecorder'].record_system_op(
+                '安装 MCP 快捷连接器',
+                {'connector': connector_id, 'name': res['server']['name']},
+            )
+        return res
+
+    async def start_mcp_oauth(self, data):
+        from urllib.parse import urlsplit
+        from .mcp_config import McpConfigError
+        from .mcp_oauth import McpOAuthError, compute_oauth_redirect_uri
+        name = str(data.get('name') or '').strip()
+        if not name:
+            raise WorkbenchError('缺少 MCP 服务器名称。', 400)
+        origin = str(data.get('origin') or '').strip()
+        request_origin = str(data.get('_request_origin') or '').strip()
+        if origin and request_origin:
+            p_orig, p_req = urlsplit(origin), urlsplit(request_origin)
+            if (p_orig.hostname or '').lower() != (p_req.hostname or '').lower():
+                origin = request_origin
+        try:
+            redirect_uri = compute_oauth_redirect_uri(origin, request_origin)
+            mgr = self._mcp_manager()
+            res = await mgr.start_oauth(name, redirect_uri, db=await self.db())
+        except (McpConfigError, McpOAuthError) as exc:
+            raise WorkbenchError(self.ns['redact_sensitive_text'](str(exc)), 400) from None
+        await self.ns['GlobalRecorder'].record_system_op('发起 MCP OAuth 登录授权', {'name': name})
+        return res
+
+    async def oauth_mcp_callback(self, data):
+        from .mcp_oauth import McpOAuthCallbackHtml, McpOAuthError, render_oauth_callback_html
+        mgr = self._mcp_manager()
+        try:
+            res = await mgr.complete_oauth_callback(data, db=await self.db())
+        except McpOAuthError as exc:
+            msg = self.ns['redact_sensitive_text'](str(exc))
+            return McpOAuthCallbackHtml(
+                html=render_oauth_callback_html(ok=False, server_name='MCP', message=msg),
+                status=400,
+            )
+        except Exception as exc:
+            msg = self.ns['redact_sensitive_text'](str(exc))
+            return McpOAuthCallbackHtml(
+                html=render_oauth_callback_html(ok=False, server_name='MCP', message=f'完成授权时出错：{msg}'),
+                status=500,
+            )
+        server_name = res.get('server') or 'MCP'
+        await self.ns['GlobalRecorder'].record_system_op(
+            '完成 MCP OAuth 登录授权',
+            {'name': server_name, 'connected': bool(res.get('connected')), 'tools': res.get('tool_count')},
+        )
+        if res.get('connected'):
+            msg = '已完成 OAuth 登录并自动连接成功。'
+        else:
+            err = res.get('connect_error') or '请返回点击「刷新工具」重试。'
+            msg = f'已完成 OAuth 授权并保存凭据，但首次拉取工具未完成：{err}'
+        return McpOAuthCallbackHtml(
+            html=render_oauth_callback_html(
+                ok=True,
+                server_name=server_name,
+                message=msg,
+                tool_count=res.get('tool_count'),
+            ),
+            status=200,
+        )
+
+    async def logout_mcp_oauth(self, data):
+        from .mcp_config import McpConfigError
+        name = str(data.get('name') or '').strip()
+        if not name:
+            raise WorkbenchError('缺少 MCP 服务器名称。', 400)
+        mgr = self._mcp_manager()
+        try:
+            res = await mgr.logout_oauth(name, db=await self.db())
+        except McpConfigError as exc:
+            raise WorkbenchError(str(exc), 400) from None
+        await self.ns['GlobalRecorder'].record_system_op('退出 MCP OAuth 登录', {'name': name})
+        return res

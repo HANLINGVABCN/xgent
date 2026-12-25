@@ -379,7 +379,8 @@ class Workbench(
             operations = {'conversations': self.conversations, 'conversations/delete_info': self.conversation_delete_info, 'conversations/search': self.search_conversations, 'conversation-usage': self.conversation_usage, 'bootstrap': self.bootstrap, 'history': self.history, 'search': self.search,
                           'fs/dirs': self.list_server_dirs,
                           'tasks': self.tasks, 'artifacts': self.artifacts, 'providers': self.providers,
-                          'mcp': self.mcp_servers, 'prompts': self.prompts, 'tools': self.tools_catalog,
+                          'mcp': self.mcp_servers, 'mcp/oauth/callback': self.oauth_mcp_callback,
+                          'prompts': self.prompts, 'tools': self.tools_catalog,
                           'skills': self.skills, 'memories': self.memories, 'memories/structured': self.structured_memories,
                           'usage': self.usage, 'usage/records': self.usage_records, 'usage/export': self.export_usage_csv,
                           'artifacts/preview': self.artifact_preview, 'artifacts/cover': self.artifact_cover, 'settings/blacklist': self.blacklist, 'settings': self.read_settings, 'system/logs': self.system_logs}
@@ -403,6 +404,9 @@ class Workbench(
                           'mcp/call': self.call_mcp_tool,
                           'mcp/refresh': self.refresh_mcp, 'mcp/import': self.import_mcp_servers,
                           'mcp/export': self.export_mcp_servers,
+                          'mcp/catalog/install': self.install_mcp_catalog,
+                          'mcp/oauth/start': self.start_mcp_oauth,
+                          'mcp/oauth/logout': self.logout_mcp_oauth,
                           'prompts/save': self.save_prompt, 'prompts/reset': self.reset_prompt,
                           'prompts/reload': self.reload_prompts,
                           'tools/search-key': self.save_search_key, 'tools/search-test': self.test_search_key,
@@ -430,6 +434,10 @@ class Workbench(
                         for val in container[map_key].values():
                             if isinstance(val, str) and len(val.strip()) >= 6:
                                 self.ns['register_runtime_secret'](val.strip())
+                if isinstance(container.get('oauth'), dict):
+                    cs = container['oauth'].get('client_secret')
+                    if isinstance(cs, str) and len(cs.strip()) >= 6:
+                        self.ns['register_runtime_secret'](cs.strip())
             failure = await self.ns['GlobalRecorder'].record_error(exc, source='workbench')
             if isinstance(exc, (WorkbenchError, DocumentError)):
                 redactor = self.ns.get('redact_sensitive_text')

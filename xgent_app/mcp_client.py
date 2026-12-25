@@ -162,6 +162,10 @@ class McpError(Exception):
     """Base error for MCP transport or protocol failures."""
 
 
+class McpUnauthorizedError(McpError):
+    """Raised when a remote MCP server responds with HTTP 401 Unauthorized."""
+
+
 class McpTransportClosedError(McpError):
     """Raised when an underlying transport disconnects before delivering a reply."""
 
@@ -753,6 +757,8 @@ class StreamableHttpMcpTransport(BaseMcpTransport):
                     if resp.status_code >= 400:
                         raw_err = (await resp.aread()).decode("utf-8", errors="replace").strip()
                         snippet = f"：{raw_err[:300]}" if raw_err else ""
+                        if resp.status_code == 401:
+                            raise McpUnauthorizedError(f"MCP HTTP 请求失败（HTTP 401）{snippet}")
                         raise McpError(f"MCP HTTP 请求失败（HTTP {resp.status_code}）{snippet}")
 
                     content_type = (resp.headers.get("content-type") or "").lower()
@@ -940,6 +946,8 @@ class LegacySseMcpTransport(BaseMcpTransport):
                 if resp.status_code >= 400:
                     raw = (await resp.aread()).decode("utf-8", errors="replace").strip()
                     snippet = f"：{raw[:300]}" if raw else ""
+                    if resp.status_code == 401:
+                        raise McpUnauthorizedError(f"MCP SSE 连接失败（HTTP 401）{snippet}")
                     raise McpError(f"MCP SSE 连接失败（HTTP {resp.status_code}）{snippet}")
                 self._connected_url = str(resp.url)
                 decoder = _SseStreamDecoder()
@@ -1025,9 +1033,10 @@ class LegacySseMcpTransport(BaseMcpTransport):
             snippet = f"：{resp.text.strip()[:300]}" if resp.text.strip() else ""
             allow = resp.headers.get("allow")
             allow_note = f"，Allow: {allow}" if allow else ""
-            raise McpError(
-                f"MCP SSE POST 失败（HTTP {resp.status_code}，目标 {_safe_url_for_error(final_url)}{allow_note}）{snippet}"
-            )
+            msg = f"MCP SSE POST 失败（HTTP {resp.status_code}，目标 {_safe_url_for_error(final_url)}{allow_note}）{snippet}"
+            if resp.status_code == 401:
+                raise McpUnauthorizedError(msg)
+            raise McpError(msg)
         # Some servers return inline JSON-RPC directly on 200 OK instead of SSE push.
         if resp.status_code == 200 and "application/json" in (resp.headers.get("content-type") or "").lower():
             with contextlib.suppress(ValueError):
