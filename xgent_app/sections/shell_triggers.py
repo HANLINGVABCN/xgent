@@ -253,8 +253,13 @@ class SelfTriggerManager(SelfTriggerDefinitionMixin, SelfTriggerDeliveryMixin):
     _started = False
 
     @classmethod
-    async def cancel(cls, task_id: str) -> str:
-        """取消一个触发任务。"""
+    async def cancel(cls, task_id: str, *, cancel_delivery: bool = True) -> str:
+        """取消一个触发任务。
+
+        ``cancel_delivery=False`` 用于删除子对话时清理其父对话回调：
+        仍会中止仍在等待的后台子进程并取消调度，但不会杀死正在存活父对话内
+        执行回执处理的 delivery 协程（避免父对话在同一轮删除该子对话时自杀）。
+        """
         db = await BotMemoryDB.get_instance()
         task = await db.get_trigger_task(task_id)
         if task is None:
@@ -264,9 +269,11 @@ class SelfTriggerManager(SelfTriggerDefinitionMixin, SelfTriggerDeliveryMixin):
         runtime_task = cls._runtime_tasks.get(task_id)
         if runtime_task and not runtime_task.done():
             runtime_task.cancel()
-        for delivery_task in list(cls._delivery_tasks_by_task.get(task_id, set())):
-            if not delivery_task.done():
-                delivery_task.cancel()
+        if cancel_delivery:
+            current = asyncio.current_task()
+            for delivery_task in list(cls._delivery_tasks_by_task.get(task_id, set())):
+                if not delivery_task.done() and delivery_task is not current:
+                    delivery_task.cancel()
         process = cls._processes.get(task_id)
         if process is not None:
             await terminate_async_process(process)
@@ -344,8 +351,9 @@ class SelfTriggerManager(SelfTriggerDefinitionMixin, SelfTriggerDeliveryMixin):
             runtime_task = cls._runtime_tasks.get(task['id'])
             if runtime_task and not runtime_task.done():
                 runtime_task.cancel()
+            current = asyncio.current_task()
             for delivery_task in list(cls._delivery_tasks_by_task.get(task['id'], set())):
-                if not delivery_task.done():
+                if not delivery_task.done() and delivery_task is not current:
                     delivery_task.cancel()
             process = cls._processes.get(task['id'])
             if process is not None:

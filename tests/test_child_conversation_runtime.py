@@ -63,6 +63,14 @@ print(json.dumps(asyncio.run(active_report_short_circuit(bot,'active-rep-run')))
 ''')
         self.assertTrue(all(result.values()))
 
+    def test_delete_subagent_inside_own_callback_does_not_kill_parent_turn(self):
+        result = self.scenario('''
+import asyncio
+from tests.child_conversation_probe import delete_subagent_inside_own_callback
+print(json.dumps(asyncio.run(delete_subagent_inside_own_callback(bot,'self-del-run'))))
+''')
+        self.assertTrue(all(result.values()))
+
 
 if __name__ == '__main__':
     unittest.main()

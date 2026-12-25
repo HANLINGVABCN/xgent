@@ -182,3 +182,52 @@ async def active_report_short_circuit(bot, root):
         assert '主动报告已提交' in parent_req and '/tmp/mem.log' in parent_req
         await manager.close()
         return {'short_circuit': True, 'formal_delivered': True}
+
+
+async def delete_subagent_inside_own_callback(bot, root):
+    """Deleting a finished child during its own callback delivery must NOT cancel the parent turn."""
+    async with NativeHarness(bot, root, 'openai_compatible', 'nonstream') as h:
+        manager = bot.get_conversations()
+        manager.job_admission_enabled = True
+        manager.code_root = Path(root)
+        manager.maintenance = bot._conversation_maintenance
+        queue = bot.get_text_queue()
+        await bot.UserDataManager.save_config('agent_call_mode', 'toolcall')
+
+        # 1. Child finishes via report_to_parent; 2. Callback wakes parent -> Round 1 deletes all completed children -> Round 2 replies cleanly!
+        h.responses = [
+            ([call('report_to_parent', 'rep-child-1', stage='final', status='completed',
+                   summary='子任务1完成')], ''),
+            ([call('delete_subagent', 'del-all-1', completed_only=True)], ''),
+            ([], 'PARENT_SURVIVED_SELF_DELETE'),
+        ]
+        task = {'id': 'trg_self_del', 'chat_id': 1, 'conversation_id': 'global_memory', 'command': 'echo mocked',
+                'summary': '自删回归测试', 'schedule_type': 'once', 'timezone': 'UTC',
+                'status': 'pending', 'created_at': 1, 'updated_at': 1}
+        job1 = await h.db.submit_conversation_job(
+            'global_memory', '子任务1', request_id='self-del-job-1', name='child_one', callback=task, require_report=True,
+        )
+        # Also create a second idle child so bulk delete must clean BOTH without getting killed on the first!
+        child2 = (await h.db.create_child_conversation('global_memory', 'child_two'))['conversation_id']
+        await poll_conversation_jobs(vars(bot))
+        await queue.poll()
+        await asyncio.wait_for(asyncio.gather(*queue._tasks.values()), 45)
+        result = await h.db.conversation_job_result(job1['id'])
+        assert result['status'] == 'completed' and result['ok'], result
+
+        run, _ = await h.db.create_trigger_run(task['id'], 900, 'process_exit')
+        await h.db.finish_trigger_run(run['run_id'], finished_at=901, status='completed', exit_code=0,
+                                      output=json.dumps(result, ensure_ascii=False))
+        # Deliver via _schedule_delivery so _delivery_tasks_by_task[task['id']] is actively populated just like production!
+        bot.SelfTriggerManager._stopping = False
+        bot.SelfTriggerManager._schedule_delivery(run['run_id'], task['id'])
+        delivery_tasks = list(bot.SelfTriggerManager._delivery_tasks_by_task.get(task['id'], set()))
+        assert len(delivery_tasks) == 1
+        await asyncio.wait_for(delivery_tasks[0], 45)
+
+        parent_rows = await h.db.get_display_history(100)
+        assert any(row['content'] == 'PARENT_SURVIVED_SELF_DELETE' for row in parent_rows), parent_rows
+        assert await h.db.get_session(job1['conversation_id']) is None
+        assert await h.db.get_session(child2) is None
+        await manager.close()
+        return {'survived': True, 'both_deleted': True}

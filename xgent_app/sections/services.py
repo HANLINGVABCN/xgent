@@ -1213,8 +1213,12 @@ async def _finish_conversation_deletion(cid):
     callback_tasks = {job['trigger_task_id'] for job in await child_job_rows(await db._get_conn(),
         'SELECT trigger_task_id FROM conversation_jobs WHERE conversation_id=?', (cid,))}
     for task in await db.list_trigger_tasks(active_only=False):
-        if task['conversation_id'] == cid or task['id'] in callback_tasks:
+        if task['conversation_id'] == cid:
             await SelfTriggerManager.cancel(task['id'])
+        elif task['id'] in callback_tasks:
+            parent_session = await db.get_session(task['conversation_id'])
+            parent_alive = bool(parent_session and not parent_session.get('deleting'))
+            await SelfTriggerManager.cancel(task['id'], cancel_delivery=not parent_alive)
     while True:
         running = (await manager.state()).get('runs', {}).get(cid)
         if not running or running['conversation_id'] != cid:
