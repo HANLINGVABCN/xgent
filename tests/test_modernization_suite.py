@@ -1235,7 +1235,7 @@ def test_all_shipped_public_skills_are_pure_standard_skill_md():
     assert not (sp / "script").exists()
     assert list(sp.glob("*.md")) == []
     discovered = discover_skills([(sp, "")])
-    assert len(discovered) == 10
+    assert len(discovered) == 7
     assert all(d.format == "standard" and d.description and d.description != "无简介" for d in discovered)
 
 

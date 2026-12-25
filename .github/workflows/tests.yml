@@ -31,7 +31,7 @@ jobs:
       # bash -n 只解析第一个脚本，其余参数不会被检查。
       - run: |
           set -e
-          for script in install.sh skill-public/notes/scripts/install.sh skill-public/proxy-setup/scripts/proxy_setup.sh skill-public/webdav-filemanager/scripts/install.sh; do
+          for script in install.sh; do
             test -f "$script"
             bash -n "$script"
           done

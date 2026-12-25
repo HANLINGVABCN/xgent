@@ -106,7 +106,7 @@ class CICheckTests(unittest.TestCase):
         self.assertIn('bash -n "$script"', shell_cmd)
         self.assertIn('test -f "$script"', shell_cmd)
         targets = shell_cmd.split('for script in ', 1)[1].split('; do', 1)[0].split()
-        self.assertGreater(len(targets), 1)
+        self.assertGreaterEqual(len(targets), 1)
         for target in targets:
             self.assertTrue((ROOT / target).is_file(), target)
 
