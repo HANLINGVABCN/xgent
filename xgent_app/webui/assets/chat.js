@@ -32,28 +32,28 @@ import {createChatActions} from './chat-actions.js';
   const commandResults=installCommandResults(log,{placeButtons:placeReplyButtons});
   var input = document.getElementById("input");
   const composerResize=document.getElementById('composer-resize'),composerCard=input.closest('.composer-card');
-  let editorHeight=null,editorDrag=null,lastEditorText=null;
+  let editorHeight=null,editorDrag=null,lastEditorText=null,lastEditorHeight=undefined;
   try{const stored=Number(localStorage.getItem('xgent-composer-height'));if(Number.isFinite(stored)&&stored>=28&&stored<=1000)editorHeight=stored;}catch{}
   function editorLimits(){
     const vh=window.visualViewport?.height||innerHeight;
+    const max=Math.max(80,Math.min(440,vh*.45));
     return {
       min:Math.ceil(parseFloat(getComputedStyle(input).fontSize)*1.5+4),
-      max:Math.max(80,Math.min(440,vh*.45)),
-      autoMax:Math.max(120,Math.min(320,Math.round(vh*.36)))
+      max,
+      autoMax:Math.min(max,Math.max(120,Math.min(320,Math.round(vh*.36))))
     };
   }
   function updateInputHeight(force=false){
     const limits=editorLimits();composerCard.classList.toggle('manual-height',editorHeight!==null);
-    if(editorHeight!==null){
-      input.style.height=Math.max(limits.min,Math.min(limits.max,editorHeight))+'px';
-      input.style.overflowY='auto';
-      return;
-    }
-    if(!force&&lastEditorText===input.value)return;lastEditorText=input.value;
+    if(!force&&lastEditorText===input.value&&lastEditorHeight===editorHeight)return;
+    lastEditorText=input.value;lastEditorHeight=editorHeight;
+    const baseHeight=editorHeight!==null?Math.max(limits.min,Math.min(limits.max,editorHeight)):0;
+    const maxGrow=Math.min(limits.max,Math.max(limits.autoMax,baseHeight));
     input.style.height='auto';
-    const nextHeight=Math.min(input.scrollHeight,limits.autoMax);
+    const naturalHeight=input.scrollHeight;
+    const nextHeight=Math.min(maxGrow,Math.max(baseHeight,naturalHeight));
     input.style.height=nextHeight+'px';
-    input.style.overflowY=input.scrollHeight>limits.autoMax?'auto':'hidden';
+    input.style.overflowY=naturalHeight>nextHeight?'auto':'hidden';
   }
   if (typeof ResizeObserver === 'function' && input.parentElement) {
     let lastWrapWidth = 0;
@@ -68,18 +68,21 @@ import {createChatActions} from './chat-actions.js';
   function saveEditorHeight(){try{if(editorHeight===null)localStorage.removeItem('xgent-composer-height');else localStorage.setItem('xgent-composer-height',String(editorHeight));}catch{}}
   function resetEditorHeight(){editorHeight=null;saveEditorHeight();updateInputHeight(true);}
   composerResize.addEventListener('pointerdown',event=>{
-    if(event.button!==0)return;event.preventDefault();editorDrag={id:event.pointerId,y:event.clientY,height:input.getBoundingClientRect().height};
+    if(event.button!==0)return;event.preventDefault();editorDrag={id:event.pointerId,y:event.clientY,height:input.getBoundingClientRect().height,moved:false};
     composerCard.classList.add('resizing');composerResize.setPointerCapture(event.pointerId);
   });
   composerResize.addEventListener('pointermove',event=>{
-    if(!editorDrag||event.pointerId!==editorDrag.id)return;event.preventDefault();const limits=editorLimits();
-    editorHeight=Math.max(limits.min,Math.min(limits.max,editorDrag.height+editorDrag.y-event.clientY));updateInputHeight();
+    if(!editorDrag||event.pointerId!==editorDrag.id)return;event.preventDefault();
+    if(!editorDrag.moved&&Math.abs(event.clientY-editorDrag.y)<3)return;
+    editorDrag.moved=true;
+    const limits=editorLimits();
+    editorHeight=Math.max(limits.min,Math.min(limits.max,editorDrag.height+editorDrag.y-event.clientY));updateInputHeight(true);
   });
-  function finishEditorResize(event){if(!editorDrag||event.pointerId!==editorDrag.id)return;editorDrag=null;composerCard.classList.remove('resizing');saveEditorHeight();if(composerResize.hasPointerCapture(event.pointerId))composerResize.releasePointerCapture(event.pointerId);}
+  function finishEditorResize(event){if(!editorDrag||event.pointerId!==editorDrag.id)return;const moved=editorDrag.moved;editorDrag=null;composerCard.classList.remove('resizing');if(moved)saveEditorHeight();if(composerResize.hasPointerCapture(event.pointerId))composerResize.releasePointerCapture(event.pointerId);}
   composerResize.addEventListener('pointerup',finishEditorResize);composerResize.addEventListener('pointercancel',finishEditorResize);composerResize.addEventListener('lostpointercapture',finishEditorResize);
   composerResize.addEventListener('dblclick',resetEditorHeight);
   composerResize.addEventListener('keydown',event=>{
-    if(['ArrowUp','ArrowDown'].includes(event.key)){event.preventDefault();const limits=editorLimits();editorHeight=Math.max(limits.min,Math.min(limits.max,input.getBoundingClientRect().height+(event.key==='ArrowUp'?20:-20)));saveEditorHeight();updateInputHeight();}
+    if(['ArrowUp','ArrowDown'].includes(event.key)){event.preventDefault();const limits=editorLimits();editorHeight=Math.max(limits.min,Math.min(limits.max,input.getBoundingClientRect().height+(event.key==='ArrowUp'?20:-20)));saveEditorHeight();updateInputHeight(true);}
     else if(event.key==='Home'){event.preventDefault();resetEditorHeight();}
   });
   window.addEventListener('resize',()=>updateInputHeight(true));window.visualViewport?.addEventListener('resize',()=>updateInputHeight(true));

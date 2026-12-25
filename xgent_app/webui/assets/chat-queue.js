@@ -189,7 +189,7 @@ export function createChatQueue(ctx) {
       if(token){window.XGentConversations?.materialize(result,token,submission.group_id);cid=result.conversation_id;try{sessionStorage.removeItem('xgent-new-chat-submission');}catch{}}
       if(result.ok||result.queued||result.management)setServerDraft(cid,null);
       const clearDraft=draft.trim()===text||!draft.trim();
-      if(clearDraft&&cid===getConversationId()&&input.value===draft){input.value='';updateInputHeight();conversationDrafts[cid]='';try{sessionStorage.removeItem(draftKey(cid));}catch(e){}}
+      if(clearDraft&&cid===getConversationId()&&input.value===draft){input.value='';updateInputHeight(true);conversationDrafts[cid]='';try{sessionStorage.removeItem(draftKey(cid));}catch(e){}}
       else if(clearDraft&&cid!==getConversationId()&&conversationDrafts[cid]===draft){conversationDrafts[cid]='';try{sessionStorage.removeItem(draftKey(cid));}catch(e){}}
       const deferred=result.deferred!==false;
       pending.deferred=deferred;

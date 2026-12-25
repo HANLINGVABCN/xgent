@@ -27,10 +27,17 @@ def test_input_height_survives_typing_clearing_reload_and_small_viewport(full_ou
         moved=handle.bounding_box();moved_card=page.locator('.composer-card').bounding_box()
         assert moved['y']<moved_card['y']<moved['y']+moved['height']
         assert page.evaluate('Number(localStorage.getItem("xgent-composer-height"))')==height
-        input.fill('\n'.join('长输入内容 '+str(i) for i in range(80)));assert input.bounding_box()['height']==height
+        # Long text grows ABOVE the manual floor up to autoMax (never shrinks below manual floor).
+        input.fill('\n'.join('长输入内容 '+str(i) for i in range(80)))
+        grown=input.bounding_box()['height']
+        assert grown>height and grown<=322
+        assert input.evaluate('el => getComputedStyle(el).overflowY')=='auto'
+        # Returning to short text restores the exact manual height floor without shrinking lower.
         input.fill('保留我的草稿');assert input.bounding_box()['height']==height
+        assert input.evaluate('el => getComputedStyle(el).overflowY')=='hidden'
         page.reload();page.wait_for_function('!document.getElementById("btn-send").disabled')
         assert input.bounding_box()['height']==height and input.input_value()=='保留我的草稿'
+        # Clearing (as after sending a message) returns to the manual height floor.
         input.fill('');assert input.bounding_box()['height']==height
         handle.focus();page.keyboard.press('ArrowUp');assert input.bounding_box()['height']>height
         stored=page.evaluate('Number(localStorage.getItem("xgent-composer-height"))')
@@ -45,6 +52,10 @@ def test_input_height_survives_typing_clearing_reload_and_small_viewport(full_ou
         assert page.get_by_role('button',name='发送',exact=True).is_visible()
         handle.focus();page.keyboard.press('ArrowDown');page.keyboard.press('ArrowDown');page.keyboard.press('ArrowDown')
         assert input.bounding_box()['height']==28
+        input.fill('压扁后仍能输入');assert input.bounding_box()['height']==28
+        # Even from compact 28px floor, multi-line text grows automatically and shrinks back to 28px when cleared.
+        input.fill('\n'.join('多行自动展开 '+str(i) for i in range(12)))
+        assert input.bounding_box()['height']>120
         input.fill('压扁后仍能输入');assert input.bounding_box()['height']==28
         page.reload();page.wait_for_function('!document.getElementById("btn-send").disabled')
         assert input.bounding_box()['height']==28 and input.input_value()=='压扁后仍能输入'
@@ -102,4 +113,23 @@ def test_input_auto_grows_with_content_caps_at_comfortable_max_and_shrinks_back(
         shrunk_h = inp.bounding_box()['height']
         assert abs(shrunk_h - single_h) <= 2
         assert inp.evaluate('el => getComputedStyle(el).overflowY') == 'hidden'
+
+        # Double-clicking the resize bar after setting a manual height restores default auto height.
+        handle = page.locator('#composer-resize')
+        box = handle.bounding_box()
+        x, y = box['x'] + box['width'] / 2, box['y'] + box['height'] / 2
+        page.mouse.move(x, y); page.mouse.down(); page.mouse.move(x, y - 90, steps=6); page.mouse.up()
+        manual_h = inp.bounding_box()['height']
+        assert abs(manual_h - single_h - 90) < 3
+        # Sending a long message returns height to the saved manual floor (not lower).
+        inp.fill('\n'.join(f'发送前自动长高 {i}' for i in range(1, 30)))
+        assert inp.bounding_box()['height'] > manual_h + 40
+        page.locator('#btn-send').click()
+        page.wait_for_function('document.getElementById("input").value === ""')
+        assert abs(inp.bounding_box()['height'] - manual_h) <= 2
+        # Double-clicking restores default auto height and clears localStorage.
+        box2 = handle.bounding_box()
+        page.mouse.dblclick(box2['x'] + box2['width'] / 2, box2['y'] + box2['height'] / 2)
+        assert abs(inp.bounding_box()['height'] - single_h) <= 2
+        assert page.evaluate('localStorage.getItem("xgent-composer-height")') is None
         browser.close()
