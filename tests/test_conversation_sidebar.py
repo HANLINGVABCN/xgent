@@ -33,7 +33,37 @@ def test_default_group_all_pins_hover_move_and_no_reset(conversation_page, brows
     row(page, b).wait_for()
     order = page.locator('.conv-row').evaluate_all('(nodes)=>nodes.map(node=>node.dataset.conversationId)')
     assert set(order[:2]) == {a, b} and order.index(recent) > 1
-    assert page.locator('.conv-date-group').first.inner_text() == '置顶'
+    assert page.locator('.conv-section-head').is_hidden()
+    pinned_head = page.locator('.conv-date-group').first
+    assert pinned_head.inner_text() == '置顶'
+    assert row(page, a).locator('.conv-pin-badge').is_visible()
+    assert row(page, b).locator('.conv-pin-badge').is_visible()
+    assert row(page, recent).locator('.conv-pin-badge').is_hidden()
+    # Collapse & expand pinned group and verify count badge + row visibility.
+    pinned_head.click()
+    assert pinned_head.get_attribute('aria-expanded') == 'false'
+    assert pinned_head.locator('.conv-group-count').inner_text() == '2'
+    assert row(page, a).is_hidden() and row(page, b).is_hidden()
+    assert row(page, recent).is_visible()
+    # Collapse & expand date group ("今天").
+    today_head = page.locator('.conv-date-group[data-group-key="今天"]')
+    assert today_head.is_visible() and today_head.get_attribute('aria-expanded') == 'true'
+    today_head.click()
+    assert today_head.get_attribute('aria-expanded') == 'false'
+    assert row(page, recent).is_hidden()
+    # Verify collapsed state persists across reload, then expand both back.
+    page.reload()
+    page.wait_for_function('window.XGentConversations.current!=null')
+    selector.select_option('all')
+    pinned_head = page.locator('.conv-date-group[data-group-key="pinned"]')
+    today_head = page.locator('.conv-date-group[data-group-key="今天"]')
+    pinned_head.wait_for()
+    assert pinned_head.get_attribute('aria-expanded') == 'false'
+    assert today_head.get_attribute('aria-expanded') == 'false'
+    assert row(page, b).is_hidden() and row(page, recent).is_hidden()
+    pinned_head.click()
+    today_head.click()
+    assert row(page, b).is_visible() and row(page, recent).is_visible()
     row(page, b).locator('.conv-more').click()
     assert page.get_by_role('menuitem', name='导出', exact=True).is_visible()
     assert not page.get_by_role('menuitem', name=re.compile('重置')).count()

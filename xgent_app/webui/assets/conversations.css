@@ -77,10 +77,28 @@
 #conversation-group-new,#conversation-group-edit { width:26px; height:26px; font-size:15px; }
 
 .conv-section-head { display:flex; align-items:center; justify-content:space-between; gap:6px; min-height:18px; margin:2px 8px 3px; flex-shrink:0; }
+.conv-section-head[hidden] { display:none; }
 .conv-section-head h2 { margin:0; font-size:10.5px; font-weight:580; letter-spacing:.05em; color:var(--text-3); text-transform:uppercase; }
 .conv-scroll { flex:1; min-height:70px; overflow:auto; overscroll-behavior:contain; padding:0 1px 6px; scrollbar-color:transparent transparent; }
 .conv-scroll:hover,.conv-scroll:focus-within { scrollbar-color:var(--scroll) transparent; }
 .conv-date-group { margin:10px 8px 3px; color:var(--text-3); font-size:10.5px; font-weight:540; letter-spacing:0; line-height:1.4; }
+.conv-group-section+.conv-group-section { margin-top:4px; }
+button.conv-date-group.is-collapsible {
+  display:flex; align-items:center; gap:5px; width:100%; margin:6px 0 2px; padding:4px 8px 4px 6px;
+  border:0; border-radius:7px; background:transparent; color:var(--text-3); text-align:left; cursor:pointer;
+  transition:background var(--t),color var(--t);
+}
+.conv-group-section:first-child>button.conv-date-group.is-collapsible { margin-top:2px; }
+button.conv-date-group.is-collapsible:hover,button.conv-date-group.is-collapsible:focus-visible {
+  background:color-mix(in srgb,var(--text) 4%,transparent); color:var(--text-2); outline:none;
+}
+button.conv-date-group.is-collapsible:focus-visible { box-shadow:0 0 0 2px var(--accent-ring); }
+.conv-group-chevron { display:inline-flex; align-items:center; justify-content:center; width:12px; height:12px; flex-shrink:0; transition:transform var(--t); transform:rotate(90deg); }
+.conv-group-chevron>.icon { width:11px; height:11px; stroke-width:2.2; }
+button.conv-date-group.is-collapsed .conv-group-chevron { transform:rotate(0deg); }
+.conv-group-label { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.conv-group-count { margin-left:auto; font-size:10px; font-variant-numeric:tabular-nums; color:var(--text-3); opacity:.85; }
+.conv-group-body[hidden] { display:none; }
 .conv-row {
   position:relative; display:flex; align-items:center; min-width:0; min-height:31px;
   margin:1.5px 0; border:1px solid transparent; border-radius:8px;
@@ -116,6 +134,9 @@
 .conv-children-toggle[aria-expanded=true] .conv-child-chevron { transform:rotate(90deg); }
 .conv-branch-badge,.conv-child-badge { display:inline-flex; align-items:center; justify-content:center; flex:0 0 14px; width:14px; height:14px; gap:0; padding:0; border:0; border-radius:0; background:transparent; color:var(--text-3); }
 .conv-branch-badge>.icon,.conv-child-badge>.icon { width:13px; height:13px; }
+.conv-pin-badge { display:inline-flex; align-items:center; justify-content:center; flex:0 0 13px; width:13px; height:13px; color:var(--accent); opacity:.85; }
+.conv-pin-badge>.icon { width:12px; height:12px; stroke-width:2; }
+.conv-pin-badge[hidden] { display:none; }
 .conv-row.is-child { margin-left:calc(var(--conv-depth,1)*14px); }
 .conv-row.is-child::after { content:''; position:absolute; left:-8px; top:-8px; bottom:50%; width:8px; border-left:1px solid var(--line-2); border-bottom:1px solid var(--line-2); border-radius:0 0 0 4px; pointer-events:none; }
 .conv-list-hint,.conv-list-empty { padding:18px 10px; font-size:var(--font-caption); color:var(--text-2); line-height:1.7; overflow-wrap:anywhere; }

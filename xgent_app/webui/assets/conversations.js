@@ -22,6 +22,8 @@ const paths = {
   close: 'm6 6 12 12M6 18 18 6',
   export: 'M12 3v12m-4-4 4 4 4-4M4 17v4h16v-4',
   branch: 'M3 17h5l8-10h5M17 3l4 4-4 4M3 7h5M17 14v7h-7',
+  pin: 'M12 17v5M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z',
+  chevron: 'm9 6 6 6-6 6',
 };
 let state = {current_chat_id: null, telegram_conversation_id: null, revision: -1, items: [], running: null};
 let authenticated = false, authEpoch = 0, request = null, mutation = null, liveConnected = false, lastSyncedAt = 0;
@@ -32,9 +34,12 @@ let exportSubmenu = null, exportTrigger = null, exportHideTimer = null;
 const exporting = new Set();
 const expansionKey = 'xgent-conversation-children';
 const expandedChildren = new Set();
+const collapsedGroupsKey = 'xgent-conversation-collapsed-groups';
+const collapsedGroups = new Set();
 const enteredArchives=new Set();
 try{for(const id of JSON.parse(sessionStorage.getItem('xgent-entered-archives')||'[]'))if(typeof id==='string')enteredArchives.add(id);}catch{}
 try { for (const id of JSON.parse(localStorage.getItem(expansionKey) || '[]')) if (typeof id === 'string') expandedChildren.add(id); } catch {}
+try { for (const key of JSON.parse(localStorage.getItem(collapsedGroupsKey) || '[]')) if (typeof key === 'string') collapsedGroups.add(key); } catch {}
 let drawerOpen = false, drawerReturn = null, previousInert = null;
 let renameTarget = null, renameReturn = null, renameSaving = false;
 let feedbackTimer = null;
@@ -130,6 +135,9 @@ function isArchived(item) { return item?.archived === true || Number(item?.archi
 function isBranch(item) { return Boolean(item?.parent_conversation_id || item?.branch_mode); }
 function saveExpandedChildren() {
   try { localStorage.setItem(expansionKey, JSON.stringify([...expandedChildren])); } catch {}
+}
+function saveCollapsedGroups() {
+  try { localStorage.setItem(collapsedGroupsKey, JSON.stringify([...collapsedGroups])); } catch {}
 }
 function revealAncestors(id) {
   const seen = new Set();
@@ -338,13 +346,14 @@ function notify(text, options = {}) {
 
 function createRow(item) {
   const row = node('div', {class: 'conv-row', 'data-conversation-id': item.id});
+  const pinBadge = node('span', {class: 'conv-pin-badge', hidden: '', title: '已置顶', 'aria-label': '已置顶'}, icon('pin'));
   const branch = node('span', {class: 'conv-branch-badge', hidden: '', title: '分支对话', 'aria-label':'分支对话'}, icon('branch'));
   const childBadge = node('span', {class: 'conv-child-badge', hidden: '', title:'子对话','aria-label':'子对话'}, icon('branch'));
   const name = node('span', {class: 'conv-row-title'});
   const bot = node('span', {class: 'conv-bot-badge', hidden: '', title: 'Telegram 当前使用此对话，不代表正在执行任务'}, 'Bot 当前');
   const dot = node('span', {class: 'conv-running-dot', 'aria-label': '正在生成', hidden: ''});
   const open = node('a', {href: conversationHref(item.id), draggable: 'true',
-    class: 'conv-open', 'data-focus': 'open:' + item.id}, branch, childBadge, name, bot, dot);
+    class: 'conv-open', 'data-focus': 'open:' + item.id}, pinBadge, branch, childBadge, name, bot, dot);
   open.addEventListener('click', event => {
     if (event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
     event.preventDefault();
@@ -365,7 +374,7 @@ function createRow(item) {
   }, {class: 'conv-children-toggle conv-icon-button', hidden: '', 'data-focus': 'children:' + item.id,
       'aria-controls': 'conversation-children-' + item.id, 'aria-expanded': 'false'});
   row.append(open, restore, toggle, more);
-  return {row, open, branch, childBadge, name, more, dot, restore, bot, toggle};
+  return {row, open, pinBadge, branch, childBadge, name, more, dot, restore, bot, toggle};
 }
 function renderDraftRow(){
   if(!draftEntry){
@@ -411,7 +420,7 @@ function renderList() {
     });
   const showDraft=authenticated&&draftVisible&&(groupView==='all'||groupView===draftGroup);
   const signature = JSON.stringify([groupView, query, showDraft, draftToken, state.telegram_new_conversation, groups().map(group=>[group.id,group.name]), state.current_chat_id, state.telegram_conversation_id, activeRuns(), mutation,
-    [...expandedChildren], visible.map(item => [item.id, title(item), groupFor(item), item.group_id, item.pinned,
+    [...expandedChildren], [...collapsedGroups], visible.map(item => [item.id, title(item), groupFor(item), item.group_id, item.pinned,
       item.parent_conversation_id, item.branch_mode, item.owner_conversation_id])]);
   if (signature === listSignature) return;
   listSignature = signature;
@@ -427,8 +436,6 @@ function renderList() {
     }
   }
   const visited = new Set();
-  let group = '';
-  if(showDraft){group='今天';children.push(node('h3',{class:'conv-date-group'},group),renderDraftRow());}
   function renderTree(item, depth = 0) {
     if (visited.has(item.id)) return null;
     visited.add(item.id);
@@ -444,6 +451,7 @@ function renderList() {
     entry.row.style.setProperty('--conv-depth', String(Math.min(depth, 3)));
     entry.row.classList.toggle('is-pinned',!!item.pinned&&!query);
     entry.row.classList.toggle('is-pending', mutation?.name === 'switch' && mutation.id === item.id);
+    entry.pinBadge.hidden = !item.pinned;
     entry.branch.hidden = !branched||!!item.owner_conversation_id;
     entry.childBadge.hidden = !item.owner_conversation_id;
     entry.childBadge.title = '子对话 · 父对话：' + title(itemById(item.owner_conversation_id));
@@ -478,14 +486,68 @@ function renderList() {
     return node('div', {class: 'conv-tree-node'}, entry.row, childList);
   }
   const roots = visible.filter(item => !item.owner_conversation_id || !visibleIds.has(item.owner_conversation_id));
+  const sections = [], sectionMap = new Map();
+  function ensureSection(key, label, {isPinned = false, isSearch = false} = {}) {
+    let sec = sectionMap.get(key);
+    if (!sec) {
+      sec = {key, label, isPinned, isSearch, nodes: []};
+      sectionMap.set(key, sec);
+      sections.push(sec);
+    }
+    return sec;
+  }
+  if (showDraft) children.push(renderDraftRow());
   // Keep malformed imported ownership cycles visible and finite.
   for (const item of [...roots, ...visible]) {
     if (visited.has(item.id)) continue;
-    const next = query ? '搜索结果 · ' + visible.length :
-      (item.pinned ? '置顶' : groupFor(item));
-    if (next !== group) { group = next; children.push(node('h3', {class: 'conv-date-group'}, group)); }
-    children.push(renderTree(item));
+    const treeNode = renderTree(item);
+    if (!treeNode) continue;
+    if (query) {
+      ensureSection('search', '搜索结果 · ' + visible.length, {isSearch: true}).nodes.push(treeNode);
+    } else if (item.pinned) {
+      ensureSection('pinned', '置顶', {isPinned: true}).nodes.push(treeNode);
+    } else {
+      const dateLabel = groupFor(item);
+      ensureSection(dateLabel, dateLabel).nodes.push(treeNode);
+    }
   }
+  sections.forEach((sec, idx) => {
+    if (sec.isSearch) {
+      children.push(node('h3', {class: 'conv-date-group'}, sec.label), ...sec.nodes);
+      return;
+    }
+    const collapsed = collapsedGroups.has(sec.key);
+    const bodyId = 'conv-section-' + idx;
+    const countText = String(sec.nodes.length);
+    const ariaName = sec.isPinned ? '置顶对话' : sec.label;
+    const headParts = [
+      node('span', {class: 'conv-group-chevron', 'aria-hidden': 'true'}, icon('chevron')),
+      node('span', {class: 'conv-group-label'}, sec.label),
+      collapsed ? node('span', {class: 'conv-group-count', 'aria-hidden': 'true'}, countText) : null,
+    ];
+    const toggleBtn = button(headParts, () => {
+      if (collapsedGroups.has(sec.key)) collapsedGroups.delete(sec.key);
+      else collapsedGroups.add(sec.key);
+      saveCollapsedGroups();
+      renderList();
+    }, {
+      class: 'conv-date-group is-collapsible' + (sec.isPinned ? ' is-pinned-group' : '') + (collapsed ? ' is-collapsed' : ''),
+      'data-group-key': sec.key,
+      'data-focus': 'group:' + sec.key,
+      'aria-expanded': String(!collapsed),
+      'aria-controls': bodyId,
+      'aria-label': (collapsed ? '展开' : '收起') + ariaName + '（' + countText + '）',
+      title: (collapsed ? '点击展开' : '点击折叠') + ariaName + '（' + countText + '）',
+    });
+    const body = node('div', {
+      class: 'conv-group-body',
+      id: bodyId,
+      role: 'group',
+      'aria-label': ariaName,
+      hidden: collapsed ? '' : null,
+    }, ...sec.nodes);
+    children.push(node('div', {class: 'conv-group-section' + (collapsed ? ' is-collapsed' : '')}, toggleBtn, body));
+  });
   if (!visible.length && !showDraft) {
     children.push(node('div', {class: 'conv-list-empty'},
       node('strong', {}, query ? '没有找到对话' : '从一段新对话开始'),
@@ -549,7 +611,12 @@ function render() {
   $('conversation-new').setAttribute('aria-disabled',String(!authenticated || !!mutation));
   $('conversation-new').setAttribute('aria-busy', String(mutation?.name === 'create'));
   $('conversation-search-clear').hidden = !search.value;
-  $('conversation-list-title').textContent = search.value.trim() ? '全局搜索' : groupView === 'all' ? '全部对话' : groupName(groupView);
+  const listTitle = $('conversation-list-title');
+  if (listTitle) {
+    const searching = Boolean(search.value.trim());
+    listTitle.textContent = searching ? '全局搜索' : groupView === 'all' ? '全部对话' : groupName(groupView);
+    if (listTitle.parentElement) listTitle.parentElement.hidden = !searching;
+  }
   const select = $('conversation-group-select');
   if (select) {
     const options = [groups()[0],{id:'all',name:'全部对话'},...groups().slice(1)];
