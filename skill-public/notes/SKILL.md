@@ -1,6 +1,6 @@
 ---
 name: "notes"
-description: "便签技能：一键部署一个轻量私有网页便签。功能包括账号密码登录、便签列表、新建/编辑/删除、标题与正文搜索。安装: sudo bash skill-public/notes/scripts/install.sh install。更新: sudo bash skill-public/notes/scripts/install.sh update。卸载: sudo bash skill-public/notes/scripts/install.sh uninstall。默认端口 8899，部署时交互填写端口、账号、密码。"
+description: "便签技能：一键部署轻量私有网页便签（账号密码登录、搜索、JSON 存储、零外部依赖）。使用系统给出的 <XGent 数据根目录> 绝对路径执行：`sudo bash <XGent 数据根目录>/skill-public/notes/scripts/install.sh install|update|uninstall`（默认端口 8899）。"
 triggers: ["notes", "便签", "网页便签"]
 version: "1.0.0"
 ---
@@ -29,11 +29,11 @@ skill-public/notes/scripts/server.py
 
 ## 安装
 
-在项目根目录执行：
+在 `<XGent 数据根目录>` 下执行（或将路径替换为系统提示词给出的真实绝对路径）：
 
 ```bash
-chmod +x skill-public/notes/scripts/install.sh
-sudo bash skill-public/notes/scripts/install.sh install
+chmod +x <XGent 数据根目录>/skill-public/notes/scripts/install.sh
+sudo bash <XGent 数据根目录>/skill-public/notes/scripts/install.sh install
 ```
 
 脚本会询问：

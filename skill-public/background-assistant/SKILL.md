@@ -1,8 +1,8 @@
 ---
 name: "background-assistant"
-description: "后台助手：把独立任务发到当前对话下面的子对话，主对话继续处理；完成后 trigger 自动带回真实结果并唤醒父对话。不需要 Web 或 Telegram。 从真实项目根目录，用当前模式的命令执行工具调用： - 派发：`python3 skill-public/background-assistant/scripts/background_assistant.py delegate --name '任务名' --message '任务正文和必要背景'` - 查看：`python3 xgent_conversation.py status --request-id 原请求ID` - 取消：`python3 xgent_conversation.py cancel --request-id 原请求ID` 长任务把 `--message` 改为 `--message-file 'UTF-8文件路径'`；复用子对话加 `--conversation 子对话ID`；父对话默认从执行环境取得，手动指定加 `--parent 父对话ID`。重试派发复用原 `--request-id`，避免重复创建或执行。 派发立即返回请求 ID、子对话 ID 和 trigger ID，只表示已登记。主对话继续工作，不轮询或睡眠等待；真正完成后由后台 trigger 回传，等待表单填写不算完成。按回传的实际状态、原始错误和文件路径处理结果。"
+description: "后台助手（CLI / 围栏模式兜底）：Tool call 模式优先直接使用原生子智能体工具（spawn_subagent / check_subagent / cancel_subagent / delete_subagent），无需绕道脚本。在 CLI、围栏模式或外部脚本中，使用系统给出的 <XGent 数据根目录> 绝对路径调用：`python3 <XGent 数据根目录>/skill-public/background-assistant/scripts/background_assistant.py delegate --name '任务名' --message '任务正文'`；查看与取消用 `python3 <XGent 数据根目录>/xgent_conversation.py status|cancel --request-id 原请求ID`。派发仅表示已登记，完成后由后台自动唤醒父对话，不空轮询。"
 triggers: ["background-assistant", "后台助手", "子对话", "delegate"]
-version: "1.0.0"
+version: "2.0.0"
 ---
 
 # 后台助手
@@ -27,7 +27,9 @@ version: "1.0.0"
 
 ## 执行入口与参数
 
-从真实项目根目录运行简介中的命令。文档中的脚本路径相对该根目录，不固定某台机器的用户名或安装目录。包装脚本使用已安装的项目虚拟环境；没有项目虚拟环境时使用当前 Python 环境。
+> **Tool call 模式优先**：原生 `spawn_subagent` / `check_subagent` / `cancel_subagent` / `delete_subagent` 已内置自动回传、角色路由与强制报告协议，直接调用原生工具即可；以下命令行入口仅在围栏模式、CLI 或外部自动化脚本中使用。
+
+由于无项目对话默认工作目录是 `workspace/`、项目对话位于项目目录，调用以下脚本时必须使用系统提示词给出的 **`<XGent 数据根目录>` 绝对路径**（或先 `cd <XGent 数据根目录>`），不要假设当前 `pwd` 就是 XGent 根目录。包装脚本使用已安装的项目虚拟环境；没有项目虚拟环境时使用当前 Python 环境。
 
 `delegate` 是本技能的正常入口：创建或复用子对话、登记任务，同时登记结果回传 trigger。
 

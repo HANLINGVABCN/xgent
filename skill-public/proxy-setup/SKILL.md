@@ -1,6 +1,6 @@
 ---
 name: "proxy-setup"
-description: "在用户指定的 Linux VPS 上部署或排查 sing-box 代理节点（Reality、SS2022、Hysteria2、TUIC、WS+TLS、SOCKS5、WARP）。脚本：skill-public/proxy-setup/scripts/proxy_setup.sh。执行前 read 本文，确认目标服务器及系统修改范围；只审查技能或查看配置时不要启动安装。不要自动重装、深度卸载或把 WARP 改成直连。"
+description: "在用户指定的 Linux VPS 上部署或排查 sing-box 代理节点（Reality、SS2022、Hysteria2、TUIC、WS+TLS、SOCKS5、WARP）。脚本位于 `<XGent 数据根目录>/skill-public/proxy-setup/scripts/proxy_setup.sh`。执行前先加载本文，确认目标服务器及系统修改范围；只审查技能或查看配置时不要启动安装。不要自动重装、深度卸载或把 WARP 改成直连。"
 triggers: ["proxy-setup", "sing-box", "代理节点", "reality", "warp"]
 version: "1.0.0"
 ---
@@ -20,14 +20,14 @@ version: "1.0.0"
 
 ## 执行与交互
 
-从项目真实根目录执行；在 Agent 工具中先解析实际项目路径，不要写死用户目录。
+脚本位于系统提示词给出的 `<XGent 数据根目录>/skill-public/proxy-setup/scripts/proxy_setup.sh`（不要假设当前工作目录就是 XGent 根目录，也不要写死某台机器用户名）。
 
 ```bash
 # 无副作用：无需 root，不创建日志，也不部署
-bash skill-public/proxy-setup/scripts/proxy_setup.sh --help
+bash <XGent 数据根目录>/skill-public/proxy-setup/scripts/proxy_setup.sh --help
 
 # 仅在已确认的 Linux 目标服务器执行；已经是 root 时无需 sudo
-sudo bash skill-public/proxy-setup/scripts/proxy_setup.sh
+sudo bash <XGent 数据根目录>/skill-public/proxy-setup/scripts/proxy_setup.sh
 ```
 
 使用可持续交互的 PTY，逐次读取菜单后输入。不要拼接固定答案串：不同机器类型、协议、已有 WARP 状态会改变提示顺序。输入 EOF 会退出，而不是无限循环。脚本须使用 Bash，文件保持 LF 换行；不要用 `sh`。

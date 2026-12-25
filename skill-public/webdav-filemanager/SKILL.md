@@ -1,6 +1,6 @@
 ---
 name: "webdav-filemanager"
-description: "WebDAV网盘技能：一键部署网页网盘及WebDAV服务。安装: sudo bash skill-public/webdav-filemanager/scripts/install.sh install。日常更新: sudo bash skill-public/webdav-filemanager/scripts/install.sh update (注意：日常更新严禁用install，否则会覆盖账号)。卸载: 传参数 uninstall。默认端口 8989。网页上传同名文件不覆盖。详细功能、常见故障排查请先 read 本文档全文。"
+description: "WebDAV 网盘技能：一键部署网页网盘及 WebDAV 服务（默认端口 8989，同名不覆盖）。使用系统给出的 `<XGent 数据根目录>` 绝对路径执行：`sudo bash <XGent 数据根目录>/skill-public/webdav-filemanager/scripts/install.sh install|update|uninstall`（日常更新严禁用 install，否则会覆盖账号）。详细功能与排障请先加载本文档全文。"
 triggers: ["webdav", "网盘", "文件管理器"]
 version: "1.0.0"
 ---

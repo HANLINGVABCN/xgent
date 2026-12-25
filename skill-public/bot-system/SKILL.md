@@ -1,8 +1,8 @@
 ---
 name: "bot-system"
-description: "XGent 的提示词结构、Telegram/Web/CLI 共用回复流程、工具结果留存、附件与压缩机制说明。 用于定位提示词拼接、当前工具接口、记忆与更新规则；实际调用方式以本次请求提供的工具定义和执行说明为准。 这里写简洁的用途和关键规则，可以有多行。"
+description: "XGent 的提示词结构、项目工作目录与默认 workspace/、多对话与子智能体、Telegram/Web/CLI 共用回复流程、工具结果留存、附件与压缩机制说明。用于定位提示词拼接、当前工具接口、记忆与更新规则；实际调用方式以本次请求提供的工具定义和执行说明为准。"
 triggers: ["bot-system", "系统说明", "提示词结构", "架构"]
-version: "1.0.0"
+version: "2.0.0"
 ---
 
 # XGent 系统说明
@@ -46,17 +46,16 @@ XGent 是 Telegram、Web 和 CLI/TUI 共用对话核心、模型配置与数据�
 
 ## 3. 普通聊天提示词拼接
 
-`build_conversation_system_prompt(agent_mode)` 由正常聊天和空闲提醒共用，依次组合：
+`build_conversation_system_prompt(agent_mode)` 由正常聊天和空闲提醒共用（静态规则前置、动态记忆后置以保护 Prompt Cache），依次组合：
 
-1. `assistant_prompt`。
-2. `global_prompt_addon`。
-3. `【用户记忆】`：来自 `memory/.xgent_memories.db` 的 SQLite + FTS5 结构化记忆，详见第 8 节。
-4. `agent_prompt_addon`。
-5. 当前运行目录、技能目录和上传目录的绝对路径说明。
-6. 技能索引：名字、绝对路径，以及启用技能的简介。
-7. 技能按需查阅规则；Agent 关闭时不得借查阅技能执行协议。
-8. Agent 关闭时追加 `agent_disabled_addon`。
-9. 对话附件说明：已随请求提供的内容可以直接使用，不因包含路径就重复读取。
+1. `assistant_prompt`（`main.txt`）。
+2. `global_prompt_addon`（`global_addon.txt`）。
+3. Agent 运行时提示词：`toolcall_addon.txt`（Tool call 模式）或 `agent_addon.txt`（围栏模式）；Agent 关闭时改拼 `agent_disabled_addon.txt`。
+4. 当前运行目录与项目上下文：含所属项目工作目录（或无项目默认 `workspace/`、项目目录缺失时的降级提示）、可选项目专属说明、以及 `XGent 数据根目录`、`skill-public/`、`skill-private/` 与上传目录绝对路径。
+5. 技能索引与按需查阅规则（仅父对话注入，子对话不自动注入）；Agent 关闭时不得借查阅技能执行协议。
+6. 子智能体主动报告协议（仅在子对话作用域内注入，强制 `report_to_parent` 交卷）。
+7. 对话附件说明：已随请求提供的内容可以直接使用，不因包含路径就重复读取。
+8. `【用户记忆】`：来自 `memory/.xgent_memories.db` 的 SQLite + FTS5 结构化记忆，详见第 8 节。
 
 代码主要位于 `xgent_app/sections/services.py`；文件读取及缓存由 `xgent_app/sections/core.py` 的 `PromptFileManager` 管理。
 
@@ -86,9 +85,9 @@ version: "1.0.0"
 
 ## 5. 对话历史、工具留存、附件与压缩
 
-### 普通历史
+### 普通历史与多对话 / 项目工作目录
 
-固定会话 ID 为 `global_memory`，主要记录表为 `global_messages`，`chat_messages` 是兼容镜像。
+默认初始会话 ID 为 `global_memory`，支持多对话、按项目分类、对话分支与隔离上下文的子智能体；主要记录表为 `global_messages`，`chat_messages` 是兼容镜像。无项目对话默认在 `<XGent 数据根目录>/workspace/` 执行命令和解析相对路径；绑定了项目目录的对话（含其子智能体）默认在项目目录执行，技能与长期记忆仍从 `XGent 数据根目录` 统一加载。
 
 `get_conversation_messages(global_depth)` 按**有效模型消息条数**取最近历史，不按问答轮数计数。token 提示、Agent 状态、压缩辅助消息和已被完整工具上下文替代的展示记录不占名额。新记录优先恢复 metadata 中的 `model_context`，旧记录兼容读取已有正文；已经丢失的旧工具内容不会凭空恢复。
 
@@ -153,7 +152,7 @@ YQ==
 
 ## 7. 更新流程
 
-`/update` 或设置菜单的更新入口从配置源下载代码并在完成后重启。默认源为 `https://api.github.com/repos/HANLINGVABCN/xgent-telegram/zipball/main`；私有仓库需要具有该仓库读取权限的 `UPDATE_GITHUB_TOKEN`。
+`/update` 或设置菜单的更新入口从配置源下载代码并在完成后重启。默认源为 `https://api.github.com/repos/HANLINGVABCN/xgent/zipball/main`；私有仓库需要具有该仓库读取权限的 `UPDATE_GITHUB_TOKEN`。
 
 更新前选择本地定制内容的处理方式：
 
