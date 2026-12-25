@@ -183,6 +183,62 @@ asyncio.run(main())
         )
         self.assertTrue(all(result.values()), result)
 
+    def test_server_dir_browser_mkdir_and_default_folder_name(self):
+        result = self.run_probe(
+            self.SECTIONS_PREAMBLE
+            + r"""
+import asyncio
+from pathlib import Path
+from xgent_app.workbench import Workbench, WorkbenchError
+
+async def main():
+    await ns['UserDataManager'].init()
+    w = Workbench(ns)
+    db = await w.db()
+    data_root = Path(ns['DATA_PATHS'].root).resolve()
+    browse_root = data_root.parent / 'fs_picker_root'
+    browse_root.mkdir(parents=True, exist_ok=True)
+    git_proj = browse_root / 'cool-repo'
+    (git_proj / '.git').mkdir(parents=True, exist_ok=True)
+    (browse_root / '.secret-dir').mkdir(exist_ok=True)
+
+    listed = await w.handle('GET', 'fs/dirs', {'path': str(browse_root)})
+    listed_hidden = await w.handle('GET', 'fs/dirs', {'path': str(browse_root), 'show_hidden': '1'})
+    mk = await w.handle('POST', 'fs/mkdir', {'parent': str(browse_root), 'name': 'brand-new-app'})
+    bad_name_rejected = False
+    try:
+        await w.handle('POST', 'fs/mkdir', {'parent': str(browse_root), 'name': '../escape'})
+    except WorkbenchError as exc:
+        bad_name_rejected = exc.status == 400
+
+    # Create project omitting name -> backend derives folder basename automatically.
+    st = await w.conversations({})
+    created = await w.handle('POST', 'conversation-groups/create', {
+        'revision': st['revision'],
+        'name': '',
+        'work_dir': mk['path'],
+    })
+    proj = next(g for g in created['groups'] if g['id'] == created['group_id'])
+
+    names_default = [d['name'] for d in listed['dirs']]
+    names_hidden = [d['name'] for d in listed_hidden['dirs']]
+    git_entry = next(d for d in listed['dirs'] if d['name'] == 'cool-repo')
+    print(json.dumps({
+        'hides_dotfiles_by_default': 'cool-repo' in names_default and '.secret-dir' not in names_default,
+        'shows_dotfiles_when_enabled': '.secret-dir' in names_hidden,
+        'detects_git_repo': git_entry['is_git'] is True,
+        'has_shortcuts_and_crumbs': len(listed['shortcuts']) >= 2 and len(listed['breadcrumbs']) >= 2,
+        'mkdir_created': Path(mk['path']).is_dir() and mk['name'] == 'brand-new-app',
+        'bad_name_rejected': bad_name_rejected,
+        'derived_name_matches_folder': proj['name'] == 'brand-new-app' and proj['work_dir'] == mk['path'],
+    }))
+    await db.close()
+
+asyncio.run(main())
+"""
+        )
+        self.assertTrue(all(result.values()), result)
+
 
 def test_pwa_http_endpoints_serve_public_manifest_sw_and_icons(workspace_url):
     base = workspace_url["url"]

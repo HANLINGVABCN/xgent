@@ -25,6 +25,8 @@ const paths = {
   pin: 'M12 17v5M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z',
   chevron: 'm9 6 6 6-6 6',
   folder: 'M3.5 6.5A2 2 0 0 1 5.5 4.5h4.2l1.8 2h7a2 2 0 0 1 2 2v8.5a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z',
+  folderPlus: 'M3.5 6.5A2 2 0 0 1 5.5 4.5h4.2l1.8 2h7a2 2 0 0 1 2 2v8.5a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2zM12 10.5v5M9.5 13h5',
+  arrowLeft: 'M15 18l-6-6 6-6',
   plus: 'M12 5v14M5 12h14',
   alert: 'M12 9v4m0 4h.01M10.3 3.9 2.6 17.5a2 2 0 0 0 1.7 3h15.4a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z',
 };
@@ -786,6 +788,18 @@ function render() {
       badge.hidden = true;
       delete badge.dataset.projectId;
     }
+    const emptyHint = $('empty-project-hint');
+    if (emptyHint) {
+      if (proj) {
+        emptyHint.hidden = false;
+        const parts = [icon(proj.work_dir && proj.work_dir_exists === false ? 'alert' : 'folder'), node('span', {}, proj.name)];
+        if (proj.work_dir) parts.push(node('span', {class: 'empty-project-path'}, proj.work_dir));
+        emptyHint.replaceChildren(...parts);
+      } else {
+        emptyHint.hidden = true;
+        emptyHint.replaceChildren();
+      }
+    }
   }
   if (listReady) renderList();
   renderRunning();
@@ -1240,58 +1254,149 @@ $('conversation-project-badge')?.addEventListener('click', event => {
   const proj = projectById(pid);
   if (proj) groupDialog(proj);
 });
+function pathBaseName(value) {
+  const cleaned = String(value || '').trim().replace(/[\\/]+$/, '');
+  if (!cleaned) return '';
+  const parts = cleaned.split(/[\\/]/).filter(Boolean);
+  return parts.length ? parts[parts.length - 1] : cleaned;
+}
+
 function groupDialog(group = null) {
   if (group?.id === 'ungrouped') { notify('“无项目对话”是保留分类，不能删除或重命名'); return; }
   const dialog = node('dialog', {class: 'conv-dialog conv-project-dialog', 'aria-label': group ? '管理项目' : '新建项目'});
-  const nameInput = node('input', {type: 'text', maxlength: 80, required: '', placeholder: '例如：omnipulse / 博客重构', 'aria-label': '项目名称'});
-  nameInput.value = group?.name || '';
-  const dirInput = node('input', {type: 'text', maxlength: 1024, placeholder: '例如：/home/hanling/my-project（留空使用默认 workspace/）', 'aria-label': '项目目录路径'});
+  let nameCustomized = Boolean(group?.name);
+  let lastDerivedName = group?.work_dir ? pathBaseName(group.work_dir) : '';
+  let pickedExists = group?.work_dir ? group.work_dir_exists : null;
+
+  // --- View 1: Folder-first Project Form ---
+  const dirInput = node('input', {
+    type: 'text', class: 'proj-dir-input', maxlength: 1024,
+    placeholder: '/home/hanling/my-project',
+    'aria-label': '项目文件夹路径',
+  });
   dirInput.value = group?.work_dir || '';
-  const createDirBox = node('input', {type: 'checkbox'});
+  const browseBtn = button([icon('folder'), node('span', {}, '浏览')], () => openPicker(dirInput.value.trim()), {
+    class: 'proj-browse-btn', 'aria-label': '浏览服务器文件夹', title: '从服务器目录浏览选择文件夹',
+  });
   const dirStatus = node('p', {class: 'conv-project-hint'});
-  if (group?.work_dir) {
-    if (group.work_dir_exists === false) {
-      dirStatus.classList.add('is-warn');
-      dirStatus.textContent = '⚠️ 该目录当前在服务器上不存在，对话已保留并自动降级到默认 workspace/；可勾选下方自动创建或修改路径。';
-    } else if (group.work_dir_exists === true) {
-      dirStatus.classList.add('is-ok');
-      dirStatus.textContent = '✓ 目录存在，该项目下的对话与子智能体默认在此目录执行命令和读写相对路径。';
-    }
-  } else {
-    dirStatus.textContent = '绑定后，该项目下的 AI 命令与相对路径默认在该目录内执行；技能与长期记忆仍保持全局共享。';
-  }
-  const instInput = node('textarea', {rows: 3, maxlength: 4000, placeholder: '可选：补充该项目的技术栈、代码规范或注意事项，将自动注入该项目对话的 AI 系统提示词。', 'aria-label': '项目专属说明'});
+  const createDirBox = node('input', {type: 'checkbox'});
+  const createDirLabel = node('label', {class: 'conv-project-check'}, createDirBox, node('span', {}, '目录不存在时自动创建该文件夹'));
+
+  const nameInput = node('input', {
+    type: 'text', class: 'proj-name-input', maxlength: 80,
+    placeholder: '默认跟随所选文件夹名',
+    'aria-label': '显示名称',
+  });
+  nameInput.value = group?.name || '';
+
+  const instInput = node('textarea', {
+    rows: 3, maxlength: 4000,
+    placeholder: '可选：补充该项目的技术栈、代码规范或注意事项，将自动注入该项目对话的 AI 系统提示词。',
+    'aria-label': '项目专属说明',
+  });
   instInput.value = group?.instructions || '';
-  const error = node('p', {role: 'alert', style: 'margin:8px 0 0;color:var(--danger);font-size:12.5px'});
+  const advanced = node('details', {class: 'proj-advanced', open: group?.instructions ? '' : null},
+    node('summary', {}, '项目专属说明（可选）'),
+    node('div', {class: 'proj-advanced-body'}, instInput),
+  );
+
+  const error = node('p', {class: 'proj-error', role: 'alert'});
   const cancel = button('取消', () => dialog.close());
   const save = node('button', {type: 'submit', class: 'conv-save'}, group ? '保存修改' : '创建项目');
-  const closeBtn = button(icon('close'), () => dialog.close(), {class: 'conv-icon-button', 'aria-label': '关闭'});
-  const form = node('form', {},
-    node('div', {class: 'conv-dialog-heading'}, node('h2', {}, group ? '管理项目' : '新建项目'), closeBtn),
-    node('div', {class: 'conv-project-field'}, node('label', {}, '项目名称', nameInput)),
-    node('div', {class: 'conv-project-field'},
-      node('label', {}, '项目目录路径（服务器绝对路径，可选）', dirInput),
+  const closeFormBtn = button(icon('close'), () => dialog.close(), {class: 'conv-icon-button', 'aria-label': '关闭'});
+
+  function syncDirUi() {
+    const val = dirInput.value.trim();
+    dirStatus.classList.remove('is-ok', 'is-warn');
+    if (!val) {
+      dirStatus.textContent = '可点击「浏览」选择服务器文件夹；留空则使用默认 workspace/。';
+      createDirLabel.hidden = true;
+      createDirBox.checked = false;
+    } else if (pickedExists === true) {
+      dirStatus.classList.add('is-ok');
+      dirStatus.textContent = '✓ 目录已就绪，对话与子智能体默认在此目录执行。';
+      createDirLabel.hidden = true;
+      createDirBox.checked = false;
+    } else if (pickedExists === false) {
+      dirStatus.classList.add('is-warn');
+      dirStatus.textContent = '⚠ 目录当前不存在，可点「浏览」重选或勾选下方自动创建。';
+      createDirLabel.hidden = false;
+    } else {
+      dirStatus.textContent = '已输入路径，保存时将绑定为该项目工作目录。';
+      createDirLabel.hidden = false;
+    }
+  }
+  function applyFolderSelection(folderPath, exists = null) {
+    dirInput.value = folderPath;
+    pickedExists = exists;
+    const base = pathBaseName(folderPath);
+    if (!nameCustomized || !nameInput.value.trim() || nameInput.value.trim() === lastDerivedName) {
+      nameInput.value = base;
+      lastDerivedName = base;
+      nameCustomized = false;
+    }
+    syncDirUi();
+  }
+  dirInput.addEventListener('input', () => {
+    pickedExists = null;
+    const base = pathBaseName(dirInput.value);
+    if (!nameCustomized || !nameInput.value.trim() || nameInput.value.trim() === lastDerivedName) {
+      nameInput.value = base;
+      lastDerivedName = base;
+      nameCustomized = false;
+    }
+    syncDirUi();
+  });
+  nameInput.addEventListener('input', () => {
+    const current = nameInput.value.trim();
+    nameCustomized = Boolean(current) && current !== lastDerivedName;
+  });
+  syncDirUi();
+
+  const form = node('form', {class: 'proj-view'},
+    node('div', {class: 'conv-dialog-heading'}, node('h2', {}, group ? '管理项目' : '新建项目'), closeFormBtn),
+    node('div', {class: 'proj-field'},
+      node('div', {class: 'proj-field-head'},
+        node('label', {}, '项目文件夹'),
+        node('span', {class: 'proj-field-sub'}, 'AI 命令默认工作目录'),
+      ),
+      node('div', {class: 'proj-dir-row'}, dirInput, browseBtn),
       dirStatus,
-      node('label', {class: 'conv-project-check'}, createDirBox, node('span', {}, '目录不存在时自动创建该文件夹'))),
-    node('div', {class: 'conv-project-field'}, node('label', {}, '项目专属说明（可选）', instInput)),
+      createDirLabel,
+    ),
+    node('div', {class: 'proj-name-field'},
+      node('div', {class: 'proj-field-head'},
+        node('label', {}, '显示名称'),
+        node('span', {class: 'proj-field-sub'}, '默认取文件夹名，通常无需修改'),
+      ),
+      nameInput,
+    ),
+    advanced,
     error,
   );
   form.onsubmit = async event => {
     event.preventDefault();
+    const wd = dirInput.value.trim();
+    const finalName = nameInput.value.trim() || pathBaseName(wd);
+    if (!finalName) {
+      error.textContent = '请先选择一个文件夹，或填写显示名称。';
+      browseBtn.focus();
+      return;
+    }
     save.disabled = true; error.textContent = '';
     try {
       const endpoint = group ? '/api/workbench/conversation-groups/update' : '/api/workbench/conversation-groups/create';
       const result = await groupMutation(endpoint, {
         group_id: group?.id,
-        name: nameInput.value.trim(),
-        work_dir: dirInput.value.trim(),
+        name: finalName,
+        work_dir: wd,
         instructions: instInput.value.trim(),
         create_dir: createDirBox.checked,
       });
       expandProjectContainer(result.group_id);
       dialog.close();
       render();
-      notify(group ? '已保存项目「' + nameInput.value.trim() + '」' : '已创建项目「' + nameInput.value.trim() + '」');
+      notify(group ? '已保存项目「' + finalName + '」' : '已创建项目「' + finalName + '」');
     } catch (exc) {
       error.textContent = exc.message;
     } finally {
@@ -1323,11 +1428,164 @@ function groupDialog(group = null) {
     form.append(deleteBox);
   }
   form.append(controls);
-  dialog.append(form);
+
+  // --- View 2: Built-in Server Directory Picker ---
+  let pickerState = {path: '', name: '', parent: null, dirs: [], shortcuts: [], breadcrumbs: [], showHidden: false, loading: false};
+  const pickerView = node('div', {class: 'proj-view', hidden: ''});
+  const pickerBack = button([icon('arrowLeft'), node('span', {}, '返回')], () => showFormView(), {class: 'proj-picker-back'});
+  const mkdirToggle = button(icon('folderPlus'), () => {
+    mkdirBar.hidden = !mkdirBar.hidden;
+    if (!mkdirBar.hidden) { mkdirInput.value = ''; mkdirInput.focus(); }
+  }, {class: 'conv-icon-button', title: '在当前目录新建文件夹', 'aria-label': '新建文件夹'});
+  const closePickerBtn = button(icon('close'), () => dialog.close(), {class: 'conv-icon-button', 'aria-label': '关闭'});
+  const shortcutsBar = node('div', {class: 'proj-shortcuts', 'aria-label': '快捷目录'});
+  const breadcrumbsBar = node('div', {class: 'proj-breadcrumbs', 'aria-label': '当前路径导航'});
+  const filterInput = node('input', {type: 'text', class: 'proj-picker-filter', placeholder: '筛选当前目录子文件夹…', 'aria-label': '筛选文件夹'});
+  const hiddenToggle = button('隐藏目录', () => {
+    pickerState.showHidden = !pickerState.showHidden;
+    hiddenToggle.setAttribute('aria-pressed', String(pickerState.showHidden));
+    loadPickerDir(pickerState.path);
+  }, {class: 'proj-hidden-toggle', 'aria-pressed': 'false'});
+  const mkdirInput = node('input', {type: 'text', maxlength: 120, placeholder: '输入新文件夹名…', 'aria-label': '新文件夹名称'});
+  const mkdirCreate = button('创建', async () => {
+    const folder = mkdirInput.value.trim();
+    if (!folder || !pickerState.path) return;
+    mkdirCreate.disabled = true; pickerError.textContent = '';
+    try {
+      const res = await api('/api/workbench/fs/mkdir', {parent: pickerState.path, name: folder, show_hidden: pickerState.showHidden});
+      mkdirBar.hidden = true;
+      mkdirInput.value = '';
+      if (res.listing) renderPickerListing(res.listing);
+      else await loadPickerDir(res.path || pickerState.path);
+    } catch (exc) {
+      pickerError.textContent = exc.message;
+    } finally {
+      mkdirCreate.disabled = false;
+    }
+  }, {class: 'conv-save'});
+  mkdirInput.addEventListener('keydown', event => {
+    if (event.key === 'Enter') { event.preventDefault(); mkdirCreate.click(); }
+    else if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); mkdirBar.hidden = true; }
+  });
+  const mkdirBar = node('div', {class: 'proj-mkdir-bar', hidden: ''}, mkdirInput, mkdirCreate, button('取消', () => { mkdirBar.hidden = true; }));
+  const pickerError = node('p', {class: 'proj-error', role: 'alert'});
+  const pickerList = node('div', {class: 'proj-picker-list', role: 'listbox', 'aria-label': '文件夹列表'});
+  const pickerCurrentPath = node('div', {class: 'proj-picker-current'});
+  const pickerSelectBtn = button('选择此文件夹', () => {
+    if (!pickerState.path) return;
+    applyFolderSelection(pickerState.path, true);
+    showFormView();
+    save.focus();
+  }, {class: 'conv-save'});
+  const pickerCancelBtn = button('取消', () => showFormView());
+
+  pickerView.append(
+    node('div', {class: 'proj-picker-head'}, pickerBack, node('h2', {class: 'proj-picker-title'}, '选择项目文件夹'), mkdirToggle, closePickerBtn),
+    shortcutsBar,
+    breadcrumbsBar,
+    node('div', {class: 'proj-picker-tools'}, filterInput, hiddenToggle),
+    mkdirBar,
+    pickerError,
+    pickerList,
+    node('div', {class: 'proj-picker-foot'},
+      pickerCurrentPath,
+      node('div', {class: 'proj-picker-foot-actions'}, pickerCancelBtn, pickerSelectBtn),
+    ),
+  );
+
+  function renderPickerRows() {
+    const q = filterInput.value.trim().toLowerCase();
+    const items = [];
+    if (pickerState.parent && !q) {
+      items.push(button([
+        icon('arrowLeft'),
+        node('span', {class: 'proj-dir-item-name'}, '.. 返回上一级'),
+      ], () => loadPickerDir(pickerState.parent), {class: 'proj-dir-item', role: 'option'}));
+    }
+    const matched = (pickerState.dirs || []).filter(d => !q || d.name.toLowerCase().includes(q));
+    for (const dir of matched) {
+      items.push(button([
+        icon('folder'),
+        node('span', {class: 'proj-dir-item-name'}, dir.name),
+        dir.is_git ? node('span', {class: 'proj-git-badge'}, 'Git') : null,
+        node('span', {class: 'proj-dir-arrow', 'aria-hidden': 'true'}, '›'),
+      ], () => loadPickerDir(dir.path), {class: 'proj-dir-item', role: 'option', 'data-dir-path': dir.path, title: dir.path}));
+    }
+    if (!items.length) {
+      items.push(node('div', {class: 'proj-picker-empty'}, q ? '没有匹配的子文件夹' : '当前目录下没有子文件夹，可直接点下方按钮选中此目录'));
+    }
+    pickerList.replaceChildren(...items);
+  }
+  filterInput.addEventListener('input', renderPickerRows);
+
+  function renderPickerListing(data) {
+    pickerState = {...pickerState, ...data, loading: false};
+    pickerError.textContent = data.error || '';
+    shortcutsBar.replaceChildren(...(data.shortcuts || []).map(sc =>
+      button(sc.label, () => loadPickerDir(sc.path), {
+        class: 'proj-shortcut' + (sc.path === data.path ? ' is-active' : ''),
+        title: sc.path,
+      })
+    ));
+    const crumbs = [];
+    (data.breadcrumbs || []).forEach((crumb, idx) => {
+      if (idx > 0 && data.breadcrumbs[idx - 1].name !== '/') crumbs.push(node('span', {class: 'proj-crumb-sep', 'aria-hidden': 'true'}, '/'));
+      crumbs.push(button(crumb.name, () => loadPickerDir(crumb.path), {class: 'proj-crumb', title: crumb.path}));
+    });
+    breadcrumbsBar.replaceChildren(...crumbs);
+    breadcrumbsBar.scrollLeft = breadcrumbsBar.scrollWidth;
+    pickerCurrentPath.textContent = data.path || '';
+    pickerCurrentPath.title = data.path || '';
+    const shortName = pathBaseName(data.path) || data.path || '此文件夹';
+    pickerSelectBtn.textContent = '选择「' + shortName + '」';
+    pickerSelectBtn.disabled = !data.path;
+    mkdirToggle.disabled = !data.writable;
+    filterInput.value = '';
+    renderPickerRows();
+    pickerList.scrollTop = 0;
+  }
+
+  async function loadPickerDir(targetPath = '') {
+    pickerState.loading = true;
+    pickerError.textContent = '';
+    pickerList.replaceChildren(node('div', {class: 'proj-picker-empty'}, '正在读取目录…'));
+    try {
+      const qs = new URLSearchParams();
+      if (targetPath) qs.set('path', targetPath);
+      if (pickerState.showHidden) qs.set('show_hidden', '1');
+      const data = await api('/api/workbench/fs/dirs' + (qs.size ? '?' + qs : ''));
+      renderPickerListing(data);
+    } catch (exc) {
+      pickerState.loading = false;
+      pickerError.textContent = exc.message;
+      pickerList.replaceChildren(node('div', {class: 'proj-picker-empty'}, '目录读取失败'));
+    }
+  }
+
+  function showFormView() {
+    pickerView.hidden = true;
+    form.hidden = false;
+  }
+  function openPicker(startPath = '') {
+    form.hidden = true;
+    pickerView.hidden = false;
+    mkdirBar.hidden = true;
+    loadPickerDir(startPath);
+  }
+
+  dialog.append(form, pickerView);
   document.body.append(dialog);
+  dialog.addEventListener('cancel', event => {
+    if (!pickerView.hidden) {
+      event.preventDefault();
+      showFormView();
+      browseBtn.focus({preventScroll: true});
+    }
+  });
   dialog.addEventListener('close', () => dialog.remove(), {once: true});
   dialog.showModal();
-  nameInput.focus();
+  // Focus folder browser action first instead of stealing focus into project name.
+  browseBtn.focus({preventScroll: true});
 }
 $('conversation-group-new')?.addEventListener('click', () => groupDialog());
 function start() { authenticated = true; render(); refresh(); }

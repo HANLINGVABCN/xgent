@@ -183,3 +183,51 @@ def test_mobile_move_opens_by_tap_and_stays_inside_viewport(browser_context, wor
         assert current(page) == target
     finally:
         context.close()
+
+
+def test_folder_picker_project_dialog_and_minimal_empty_state(conversation_page, browser_context, workspace_url, tmp_path):
+    page = conversation_page
+    base = workspace_url['url']
+    # Open new conversation and verify minimal empty state without legacy chips or clipping on short viewport.
+    page.set_viewport_size({'width': 390, 'height': 420})
+    page.locator('#conversation-mobile-toggle').click()
+    page.locator('#conversation-new').click()
+    empty = page.locator('#empty-state')
+    empty.wait_for()
+    assert empty.locator('.empty-logo').is_visible()
+    assert empty.locator('.empty-name').is_visible()
+    assert empty.locator('.chip').count() == 0
+    anchor_box = empty.locator('.empty-anchor').bounding_box()
+    header_box = page.locator('#header').bounding_box()
+    assert anchor_box['y'] >= header_box['y'] + header_box['height'] - 1
+
+    # Open New Project dialog: folder browse button gets initial focus (not display name), pick folder & auto-derive name.
+    page.set_viewport_size({'width': 1280, 'height': 800})
+    page.locator('#conversation-group-new').click()
+    dialog = page.locator('dialog.conv-project-dialog')
+    dialog.wait_for()
+    browse_btn = dialog.get_by_role('button', name='浏览服务器文件夹', exact=True)
+    assert browse_btn.evaluate('(el)=>document.activeElement===el')
+    browse_btn.click()
+    dialog.locator('.proj-picker-list').wait_for()
+    # Create a new folder inside the currently browsed directory via inline bar (no browser prompt).
+    dialog.get_by_role('button', name='新建文件夹', exact=True).click()
+    folder_name = 'picker-demo-proj'
+    dialog.get_by_label('新文件夹名称', exact=True).fill(folder_name)
+    dialog.locator('.proj-mkdir-bar').get_by_role('button', name='创建', exact=True).click()
+    select_btn = dialog.locator('.proj-picker-foot .conv-save')
+    select_btn.filter(has_text=f'选择「{folder_name}」').wait_for()
+    select_btn.click()
+    # Returned to form with path filled and display name auto-derived from folder basename!
+    assert dialog.get_by_label('显示名称', exact=True).input_value() == folder_name
+    assert dialog.get_by_label('项目文件夹路径', exact=True).input_value().endswith(folder_name)
+    dialog.get_by_role('button', name='创建项目', exact=True).click()
+    dialog.wait_for(state='hidden')
+    page.locator('.conv-project-folder .conv-project-name', has_text=folder_name).wait_for()
+    # Also take a quick screenshot of the refined mobile project dialog for inspection.
+    page.set_viewport_size({'width': 390, 'height': 844})
+    page.locator('#conversation-mobile-toggle').click()
+    page.locator('#conversation-group-new').click()
+    page.locator('dialog.conv-project-dialog').wait_for()
+    page.screenshot(path=str(tmp_path / 'project-dialog-mobile.png'))
+    page.keyboard.press('Escape')

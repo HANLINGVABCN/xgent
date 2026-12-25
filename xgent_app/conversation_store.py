@@ -473,6 +473,10 @@ class ConversationStore(ChildConversationStore, QueueStore):
         from .archive_conversations import ARCHIVE_GROUP_ID, ARCHIVE_GROUP_NAME
         has_name = 'name' in data and data.get('name') is not None
         name = str(data.get('name') or '').strip()
+        if action == 'create_group' and not name and str(data.get('work_dir') or '').strip():
+            raw_wd = os.path.normpath(os.path.expanduser(str(data.get('work_dir')).strip()))
+            derived = os.path.basename(raw_wd.rstrip('/\\')) or raw_wd
+            name = derived.strip()[:80]
         if action in {'create_group', 'rename_group'} and (not name or len(name) > 80):
             raise ConversationError('项目名称需要 1–80 个字符。')
         if action == 'update_group' and has_name and (not name or len(name) > 80):

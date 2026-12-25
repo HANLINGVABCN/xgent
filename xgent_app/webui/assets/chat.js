@@ -1800,17 +1800,6 @@ import {createChatActions} from './chat-actions.js';
   });
   chatUploads.installListeners();
 
-  var chips = document.querySelectorAll("#empty-state .chip");
-  Array.prototype.forEach.call(chips, function (chip) {
-    chip.addEventListener("click", function () {
-      input.value = chip.dataset.cmd + " ";
-      updateInputHeight(true);
-      input.focus();
-      syncSendState();
-      triggerHaptic();
-    });
-  });
-
   document.addEventListener("keydown", function (e) {
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f") {
       e.preventDefault();

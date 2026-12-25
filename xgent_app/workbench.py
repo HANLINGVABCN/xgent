@@ -10,6 +10,7 @@ import hashlib
 import json
 import logging
 import math
+import os
 import re
 from pathlib import Path
 import time
@@ -125,7 +126,7 @@ class Workbench(
                 raise WorkbenchError('更新接口不存在',404)
             except ValueError as exc:raise WorkbenchError(str(exc),409) from exc
         version_operation = resource in {'artifacts/versions', 'artifacts/version_preview', 'artifacts/version_download', 'artifacts/restore_version'}
-        navigation = resource in {'conversations', 'global-search', 'system/logs'} or resource.startswith(('conversations/', 'conversation-groups','data/')) or resource in {'tasks','tasks/cancel','skills','memories','mcp','prompts','tools'} or resource.startswith(('skills/','memories/','mcp/','prompts/','tools/'))
+        navigation = resource in {'conversations', 'global-search', 'system/logs'} or resource.startswith(('conversations/', 'conversation-groups','data/','fs/')) or resource in {'tasks','tasks/cancel','skills','memories','mcp','prompts','tools'} or resource.startswith(('skills/','memories/','mcp/','prompts/','tools/'))
         cid = None if navigation else data.get('conversation_id')
         conversation_export = resource == 'conversations/export'
         if conversation_export:
@@ -376,6 +377,7 @@ class Workbench(
                 except SearchError as exc:
                     raise WorkbenchError(str(exc)) from exc
             operations = {'conversations': self.conversations, 'conversations/delete_info': self.conversation_delete_info, 'conversations/search': self.search_conversations, 'conversation-usage': self.conversation_usage, 'bootstrap': self.bootstrap, 'history': self.history, 'search': self.search,
+                          'fs/dirs': self.list_server_dirs,
                           'tasks': self.tasks, 'artifacts': self.artifacts, 'providers': self.providers,
                           'mcp': self.mcp_servers, 'prompts': self.prompts, 'tools': self.tools_catalog,
                           'skills': self.skills, 'memories': self.memories, 'memories/structured': self.structured_memories,
@@ -384,6 +386,7 @@ class Workbench(
         else:
             operations = {**{f'skills/{action}': self.document_action for action in ('create', 'update', 'rename', 'delete')},
                           'skills/create_standard': self.create_standard_skill,
+                          'fs/mkdir': self.create_server_dir,
                           'memories/structured_upsert': self.structured_memory_upsert,
                           'memories/structured_update': self.structured_memory_update,
                           'memories/structured_delete': self.structured_memory_delete,
@@ -1005,6 +1008,151 @@ class Workbench(
         return {**await get_conversations().state(), 'items': await db.get_all_sessions(),
                 'groups': await db.get_conversation_groups(),
                 'telegram_configured': bool(self.ns['BotConfig'].TOKEN)}
+
+    def _dir_shortcuts(self):
+        data_root = Path(self.ns['AgentExecutor'].WORK_DIR).resolve()
+        default_ws = (data_root / 'workspace').resolve()
+        parent_dir = data_root.parent
+        home_dir = Path.home().resolve()
+        candidates = []
+        if parent_dir != data_root and parent_dir.is_dir():
+            candidates.append((parent_dir.name or str(parent_dir), parent_dir))
+        if default_ws.is_dir():
+            candidates.append(('默认工作区', default_ws))
+        candidates.append(('数据目录', data_root))
+        if home_dir.is_dir():
+            candidates.append(('主目录', home_dir))
+        root_anchor = Path(data_root.anchor or '/').resolve()
+        candidates.append((f'根目录 {root_anchor}', root_anchor))
+        seen, out = set(), []
+        for label, p in candidates:
+            key = str(p)
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append({'label': label, 'path': key})
+        return out
+
+    async def list_server_dirs(self, data):
+        raw_path = str(data.get('path') or '').strip()
+        show_hidden = str(data.get('show_hidden') or '').strip().lower() in {'1', 'true', 'yes'}
+        shortcuts = self._dir_shortcuts()
+        default_start = shortcuts[0]['path'] if shortcuts else str(Path.home().resolve())
+
+        def _scan():
+            requested_missing = False
+            requested_path = None
+            if raw_path:
+                if len(raw_path) > 1024 or any(c in raw_path for c in ('\x00', '\r', '\n')):
+                    raise WorkbenchError('目录路径格式无效。', 400)
+                expanded = Path(os.path.expanduser(raw_path))
+                if not expanded.is_absolute():
+                    raise WorkbenchError('请提供服务器绝对路径。', 400)
+                requested_path = os.path.normpath(str(expanded))
+                target = Path(requested_path)
+                if not target.is_dir():
+                    requested_missing = True
+                    probe = target
+                    while probe != probe.parent and not probe.is_dir():
+                        probe = probe.parent
+                    target = probe if probe.is_dir() else Path(default_start)
+                target = target.resolve()
+            else:
+                target = Path(default_start).resolve()
+                if not target.is_dir():
+                    target = Path(target.anchor or '/').resolve()
+
+            parent = str(target.parent) if target.parent != target else None
+            breadcrumbs = []
+            parts = target.parts
+            if parts:
+                acc = Path(parts[0])
+                breadcrumbs.append({'name': parts[0], 'path': str(acc)})
+                for part in parts[1:]:
+                    acc = acc / part
+                    breadcrumbs.append({'name': part, 'path': str(acc)})
+
+            dirs, truncated, error_msg = [], False, None
+            try:
+                with os.scandir(target) as it:
+                    entries = []
+                    for entry in it:
+                        name = entry.name
+                        is_hidden = name.startswith('.')
+                        if is_hidden and not show_hidden:
+                            continue
+                        try:
+                            if not entry.is_dir(follow_symlinks=True):
+                                continue
+                        except OSError:
+                            continue
+                        is_git = False
+                        try:
+                            is_git = os.path.exists(os.path.join(entry.path, '.git'))
+                        except OSError:
+                            pass
+                        entries.append({
+                            'name': name,
+                            'path': str(Path(entry.path)),
+                            'is_git': is_git,
+                            'hidden': is_hidden,
+                        })
+                entries.sort(key=lambda item: (item['hidden'], item['name'].casefold()))
+                if len(entries) > 500:
+                    truncated = True
+                    entries = entries[:500]
+                dirs = entries
+            except PermissionError:
+                error_msg = '当前账户无权限读取该目录内容。'
+            except OSError as exc:
+                error_msg = f'无法读取该目录：{exc}'
+
+            return {
+                'path': str(target),
+                'name': target.name or str(target),
+                'parent': parent,
+                'exists': target.is_dir(),
+                'writable': os.access(target, os.W_OK),
+                'error': error_msg,
+                'requested_missing': requested_missing,
+                'requested_path': requested_path,
+                'breadcrumbs': breadcrumbs,
+                'shortcuts': shortcuts,
+                'dirs': dirs,
+                'truncated': truncated,
+                'show_hidden': show_hidden,
+            }
+
+        return await asyncio.to_thread(_scan)
+
+    async def create_server_dir(self, data):
+        parent_raw = str(data.get('parent') or '').strip()
+        folder_name = str(data.get('name') or '').strip()
+        if not parent_raw or not os.path.isabs(os.path.expanduser(parent_raw)):
+            raise WorkbenchError('缺少有效的上级目录路径。', 400)
+        if (not folder_name or len(folder_name) > 120 or folder_name in {'.', '..'}
+                or '/' in folder_name or '\\' in folder_name
+                or any(ord(ch) < 32 or ord(ch) == 127 for ch in folder_name)):
+            raise WorkbenchError('文件夹名称无效（不能包含斜杠或控制字符）。', 400)
+
+        def _mkdir():
+            parent_path = Path(os.path.expanduser(parent_raw)).resolve()
+            if not parent_path.is_dir():
+                raise WorkbenchError('上级目录不存在。', 409)
+            target = parent_path / folder_name
+            if target.parent != parent_path:
+                raise WorkbenchError('文件夹路径无效。', 400)
+            if target.exists() and not target.is_dir():
+                raise WorkbenchError('同名文件已存在，无法创建文件夹。', 409)
+            try:
+                target.mkdir(parents=False, exist_ok=True)
+            except OSError as exc:
+                raise WorkbenchError(f'创建文件夹失败：{exc}', 409) from None
+            return str(target.resolve()), target.name
+
+        created_path, created_name = await asyncio.to_thread(_mkdir)
+        listing = await self.list_server_dirs({'path': created_path, 'show_hidden': data.get('show_hidden')})
+        return {'ok': True, 'path': created_path, 'name': created_name, 'listing': listing}
 
     async def conversation_action(self, data):
         if data['action'] != 'create' and not data.get('id'):

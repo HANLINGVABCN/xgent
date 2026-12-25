@@ -2,7 +2,7 @@
 export function installViewportFit({resizeEditor}={}){
   const viewport=window.visualViewport,root=document.documentElement,body=document.body;
   const mobile=matchMedia('(max-width: 767px), (pointer: coarse)');
-  let scheduled=false,fullHeight=innerHeight,last='';
+  let scheduled=false,fullHeight=innerHeight,last='',settleTimers=[];
   const telegram=window.Telegram?.WebApp;
   function update(){
     scheduled=false;
@@ -13,9 +13,11 @@ export function installViewportFit({resizeEditor}={}){
       root.style.removeProperty('--app-viewport-height');root.style.removeProperty('--app-viewport-top');
       last='';resizeEditor?.();return;
     }
-    let height=Math.min(innerHeight,viewport?.height||innerHeight);
+    const vpHeight=viewport?.height||innerHeight;
+    let height=Math.min(innerHeight,vpHeight);
     if(telegram?.initData&&telegram.viewportHeight>0)height=Math.min(height,telegram.viewportHeight);
-    const top=Math.max(0,Math.min(viewport?.offsetTop||0,innerHeight-height));
+    const resizesContent=Math.abs(innerHeight-vpHeight)<=2;
+    const top=resizesContent?0:Math.max(0,Math.min(viewport?.offsetTop||0,innerHeight-height));
     const editing=document.activeElement?.matches('textarea,input:not([type=button]):not([type=checkbox]):not([type=radio]),[contenteditable=true]');
     if(!editing)fullHeight=Math.max(fullHeight,innerHeight,height);
     const keyboard=!!editing&&(fullHeight-height>80||innerHeight-height-top>80);
@@ -27,10 +29,15 @@ export function installViewportFit({resizeEditor}={}){
     resizeEditor?.();
   }
   function schedule(){if(!scheduled){scheduled=true;requestAnimationFrame(update);}}
-  viewport?.addEventListener('resize',schedule);viewport?.addEventListener('scroll',schedule);
-  window.addEventListener('resize',schedule);mobile.addEventListener('change',schedule);
-  document.addEventListener('focusin',schedule);document.addEventListener('focusout',schedule);
-  window.addEventListener('orientationchange',()=>{fullHeight=innerHeight;schedule();});
+  function scheduleSettled(){
+    schedule();
+    for(const t of settleTimers)clearTimeout(t);
+    settleTimers=[setTimeout(schedule,120),setTimeout(schedule,320)];
+  }
+  viewport?.addEventListener('resize',scheduleSettled);viewport?.addEventListener('scroll',schedule);
+  window.addEventListener('resize',scheduleSettled);mobile.addEventListener('change',schedule);
+  document.addEventListener('focusin',scheduleSettled);document.addEventListener('focusout',scheduleSettled);
+  window.addEventListener('orientationchange',()=>{fullHeight=innerHeight;scheduleSettled();});
   if(telegram?.initData)telegram.onEvent?.('viewportChanged',schedule);
   schedule();
 }

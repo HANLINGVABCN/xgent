@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
 <meta name="theme-color" media="(prefers-color-scheme: light)" content="#fbfbfc">
 <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#09090b">
 <meta name="apple-mobile-web-app-capable" content="yes">
@@ -149,16 +149,10 @@
 <main id="log" aria-label="消息记录" tabindex="-1"></main>
 
 <div id="empty-state" class="hidden">
-  <div class="empty-orbit" aria-hidden="true"><div class="mark"><svg class="icon" viewBox="0 0 24 24"><use href="#i-spark"/></svg></div><span class="orbit-dot"></span></div>
-  <p class="empty-eyebrow">一个想法，无限可能</p>
-  <div class="title">把想法，变成行动。</div>
-  <div class="desc">从一个问题开始，或让 Agent 帮你检查、构建和管理。所有结果在此汇聚。</div>
-  <div class="chips">
-    <button class="chip" type="button" data-cmd="/start"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-menu"/></svg><span>打开主菜单</span><span class="chip-arrow" aria-hidden="true">↗</span></button>
-    <button class="chip" type="button" data-cmd="/status"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-info"/></svg><span>查看运行状态</span><span class="chip-arrow" aria-hidden="true">↗</span></button>
-    <button class="chip" type="button" data-cmd="/show_chat_info"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-chart"/></svg><span>状态与记忆统计</span><span class="chip-arrow" aria-hidden="true">↗</span></button>
-    <button class="chip" type="button" data-cmd="/export"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-archive"/></svg><span>导出记忆</span><span class="chip-arrow" aria-hidden="true">↗</span></button>
-    <button class="chip" type="button" data-cmd="/compress"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-wrap"/></svg><span>压缩上下文</span><span class="chip-arrow" aria-hidden="true">↗</span></button>
+  <div class="empty-anchor">
+    <div class="empty-logo" data-brand-logo aria-hidden="true"><img src="/assets/logo.svg" width="48" height="48" alt=""></div>
+    <div class="empty-name" data-brand-name>XGent</div>
+    <div id="empty-project-hint" class="empty-project-hint" hidden></div>
   </div>
 </div>
 
