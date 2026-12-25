@@ -28,7 +28,6 @@ import pytest
 from xgent_app.agent_browser import run_browser_action, validate_browser_url
 from xgent_app.agent_dispatch import dispatch_standard_protocol
 from xgent_app.agent_hooks import (
-    HookSpec,
     authorize_tool_execution,
     classify_tool_risk,
     load_hook_specs,
@@ -106,13 +105,24 @@ def test_memory_store_upsert_conflict_resolution_search_ttl_and_hot_budget(tmp_p
     legacy_hits = store.search_memories("台湾家宽")
     assert legacy_hits and legacy_hits[0].source_file == "legacy_pref.txt"
 
-    # Hot budget strictly caps injected system prompt size
+    # Hot budget disabled (DEFAULT): injects ALL memories with ZERO truncation (protects existing live instances)
     for i in range(15):
         store.upsert_memory(f"长期项目约束记录编号_{i}：" + ("详细规范内容" * 30), key=f"rule_{i}", scope="project", importance=2)
-    hot = store.render_hot_memory_prompt(budget_chars=600)
+    full_prompt = store.render_hot_memory_prompt(budget_chars=600, budget_enabled=False)
+    assert "【用户记忆】" in full_prompt
+    assert "memory_search" not in full_prompt
+    assert "长期项目约束记录编号_14" in full_prompt
+    assert "默认使用台湾家宽代理节点" in full_prompt
+
+    # Hot budget enabled (opt-in): strictly caps injected system prompt size
+    hot = store.render_hot_memory_prompt(budget_chars=600, budget_enabled=True)
     assert "【用户记忆】" in hot
     assert "memory_search" in hot
     assert len(hot) < 900
+
+    # Meta update (pin/scope/importance) works cleanly
+    upd = store.update_memory_meta("rule_0", pinned=True, importance=5, scope="global")
+    assert upd is not None and upd.pinned is True and upd.importance == 5 and upd.scope == "global"
 
     # Delete removes both structured entry and bridged legacy file
     removed = store.delete_memory("build_node")
@@ -523,3 +533,275 @@ def test_dispatch_memory_and_skill_tools_end_to_end(tmp_path):
         assert deleted is not None and deleted["success"] is True and "已删除" in deleted["output"]
 
     asyncio.run(_run())
+
+
+# =========================================================================
+# 9. Stateful Browser Session Persistence & Cleanup
+# =========================================================================
+
+def test_stateful_browser_session_persists_state_and_closes():
+    from xgent_app.agent_browser import get_browser_session_manager
+
+    async def _run():
+        class _StatefulHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                html = (
+                    "<!doctype html><html><head><title>Stateful</title></head><body>"
+                    "<input id='name' value=''/>"
+                    "<button id='apply' onclick=\"document.getElementById('out').innerText='HELLO:' + document.getElementById('name').value\">Apply</button>"
+                    "<div id='out'>EMPTY</div></body></html>"
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(html)))
+                self.end_headers()
+                self.wfile.write(html)
+
+            def log_message(self, *args):
+                pass
+
+        httpd = socketserver.TCPServer(("127.0.0.1", 0), _StatefulHandler)
+        port = httpd.server_address[1]
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        sid = None
+        try:
+            r1 = await run_browser_action(
+                action="fill", url=f"http://127.0.0.1:{port}/",
+                selector="#name", value="HanLing", allow_private=True, keep_session=True,
+            )
+            assert r1["success"] is True and r1.get("session_id")
+            sid = r1["session_id"]
+            # Second step reuses the SAME open page without reloading URL
+            r2 = await run_browser_action(
+                action="click", selector="#apply", session_id=sid, allow_private=True,
+            )
+            assert r2["success"] is True and "HELLO:HanLing" in r2["output"]
+            r3 = await run_browser_action(action="close", session_id=sid)
+            assert r3["success"] is True
+            assert sid not in get_browser_session_manager().active_session_ids()
+        finally:
+            if sid:
+                await get_browser_session_manager().close_session(sid)
+            httpd.shutdown()
+            httpd.server_close()
+
+    asyncio.run(_run())
+
+
+# =========================================================================
+# 10. Opt-in Auto-Memory Extraction & Secret Guard
+# =========================================================================
+
+def test_auto_memory_extraction_and_secret_filtering(tmp_path):
+    from xgent_app.auto_memory import contains_sensitive_secret, extract_and_store_turn_memories, parse_extracted_facts
+
+    assert contains_sensitive_secret("my key is sk-1234567890abcdefghij") is True
+    assert contains_sensitive_secret("请默认使用简体中文回复") is False
+
+    raw_json = json.dumps({
+        "facts": [
+            {"key": "reply_lang", "content": "始终使用简体中文回复", "scope": "global", "tags": ["pref"], "importance": 4},
+            {"key": "leaked", "content": "api_key=supersecretvalue12345", "scope": "global"},
+        ]
+    }, ensure_ascii=False)
+    facts = parse_extracted_facts(f"```json\n{raw_json}\n```")
+    assert len(facts) == 1 and facts[0]["key"] == "reply_lang"
+
+    async def _run():
+        mem_dir = tmp_path / "memory"
+        mem_dir.mkdir()
+
+        async def _fake_llm(sys_p, hist):
+            return raw_json
+
+        saved = await extract_and_store_turn_memories(
+            mem_dir, "以后所有回答请始终使用简体中文，保持简洁", "好的，已记住。", llm_call=_fake_llm
+        )
+        assert len(saved) == 1 and saved[0]["action"] == "added"
+        store = MemoryStore(mem_dir)
+        hits = store.search_memories("简体中文")
+        assert hits and hits[0].key == "reply_lang"
+
+        # Secret user messages are skipped before even calling the LLM
+        called = []
+        async def _should_not_call(sys_p, hist):
+            called.append(True)
+            return raw_json
+        res_sec = await extract_and_store_turn_memories(
+            mem_dir, "我的密钥是 sk-abcdefghijklmnopqrstuv", "收到", llm_call=_should_not_call
+        )
+        assert res_sec == [] and not called
+
+    asyncio.run(_run())
+
+
+# =========================================================================
+# 11. KnowledgeDocuments Standard SKILL.md Support
+# =========================================================================
+
+def test_knowledge_documents_standard_skill_md_crud(tmp_path):
+    from xgent_app.knowledge import KnowledgeDocuments
+
+    pub = tmp_path / "skill-public"
+    priv = tmp_path / "skill-private"
+    leg = tmp_path / "skill"
+    mem = tmp_path / "memory"
+    for d in (pub, priv, leg, mem):
+        d.mkdir()
+    (priv / "old-skill.md").write_text("```!\n旧版私有技能\n```\n\n旧正文", encoding="utf-8")
+
+    ns = {
+        "SKILL_PUBLIC_DIR": str(pub),
+        "SKILL_PRIVATE_DIR": str(priv),
+        "SKILL_LEGACY_DIR": str(leg),
+        "MEMORY_DIR": str(mem),
+        "SKILL_FILE_EXTENSIONS": {".md", ".markdown", ".txt"},
+        "list_skill_files": lambda: ["private/old-skill.md", "private/new-std/SKILL.md"],
+        "list_memory_files": lambda: [],
+    }
+    docs = KnowledgeDocuments(ns)
+    created = docs.create_standard_skill("new-std")
+    assert created["path"] == "private/new-std/SKILL.md"
+    assert created["format"] == "standard"
+    assert created["name"] == "new-std"
+    assert (priv / "new-std" / "scripts").is_dir()
+
+    # Read both old and standard skills cleanly
+    listed = {item["path"]: item for item in docs.list("skills")}
+    assert listed["private/old-skill.md"]["format"] == "legacy"
+    assert listed["private/new-std/SKILL.md"]["format"] == "standard"
+
+
+# =========================================================================
+# 12. Settings Default-OFF Policy, Workbench Structured Memory & Web UI ESM Check
+# =========================================================================
+
+def test_all_autonomous_settings_default_off_and_webui_assets_parse():
+    from tests.test_thinking_params import run_in_app
+
+    # 1. Verify default-OFF values & round-trip persistence in real app runtime
+    res = run_in_app(r'''
+import asyncio, json
+from xgent_app.workbench import Workbench
+
+async def main():
+    await bot.UserDataManager.init()
+    db = await bot.BotMemoryDB.get_instance()
+    try:
+        initial = await bot._web_read_settings()
+        vals = initial['values']
+        defaults_off = {
+            k: vals[k] for k in (
+                'auto_micro_compact', 'auto_full_compress', 'openai_prompt_cache',
+                'memory_budget_enabled', 'auto_memory_extract',
+                'model_auto_fallback_enabled', 'model_role_routing_enabled',
+                'sandbox_mode', 'sandbox_strict', 'agent_permission_mode',
+            )
+        }
+        # Round-trip toggles via _web_write_setting
+        await bot._web_write_setting('auto_micro_compact', True)
+        await bot._web_write_setting('auto_full_compress', True)
+        await bot._web_write_setting('model_auto_fallback_enabled', True)
+        await bot._web_write_setting('model_role_routing_enabled', True)
+        await bot._web_write_setting('memory_budget_enabled', True)
+        await bot._web_write_setting('memory_hot_budget_chars', 3600)
+        await bot._web_write_setting('agent_permission_mode', 'approve_writes')
+        await bot._web_write_setting('sandbox_mode', 'bwrap')
+        await bot._web_write_setting('mcp_deferred_threshold', 16)
+        after = (await bot._web_read_settings())['values']
+
+        # Workbench structured memory & standard skill endpoints
+        w = Workbench(vars(bot))
+        up = await w.handle('POST', 'memories/structured_upsert', {'key': 'k1', 'content': '测试结构化记忆', 'scope': 'global', 'pinned': True})
+        listed = await w.handle('GET', 'memories/structured', {'q': '结构化'})
+        upd = await w.handle('POST', 'memories/structured_update', {'id': up['item']['id'], 'pinned': False})
+        deleted = await w.handle('POST', 'memories/structured_delete', {'id': up['item']['id'], 'confirm': True})
+        print(json.dumps({
+            'defaults_off': defaults_off,
+            'after_micro': after['auto_micro_compact'],
+            'after_full': after['auto_full_compress'],
+            'after_fb': after['model_auto_fallback_enabled'],
+            'after_role': after['model_role_routing_enabled'],
+            'after_budget_on': after['memory_budget_enabled'],
+            'after_budget_chars': after['memory_hot_budget_chars'],
+            'after_perm': after['agent_permission_mode'],
+            'after_sandbox': after['sandbox_mode'],
+            'after_mcp_thr': after['mcp_deferred_threshold'],
+            'sm_hits': len(listed['items']),
+            'sm_unpinned': upd['item']['pinned'] is False,
+            'sm_deleted': deleted['ok'],
+        }))
+    finally:
+        await db.close()
+
+asyncio.run(main())
+''')
+    d = res["defaults_off"]
+    assert d["auto_micro_compact"] is False
+    assert d["auto_full_compress"] is False
+    assert d["openai_prompt_cache"] is False
+    assert d["memory_budget_enabled"] is False
+    assert d["auto_memory_extract"] is False
+    assert d["model_auto_fallback_enabled"] is False
+    assert d["model_role_routing_enabled"] is False
+    assert d["sandbox_mode"] == "off"
+    assert d["sandbox_strict"] is False
+    assert d["agent_permission_mode"] == "full_auto"
+    assert res["after_micro"] is True and res["after_full"] is True
+    assert res["after_fb"] is True and res["after_role"] is True
+    assert res["after_budget_on"] is True and res["after_budget_chars"] == 3600
+    assert res["after_perm"] == "approve_writes" and res["after_sandbox"] == "bwrap"
+    assert res["after_mcp_thr"] == 16
+    assert res["sm_hits"] >= 1 and res["sm_unpinned"] is True and res["sm_deleted"] is True
+
+    # 2. Verify all modified Web UI ES modules parse and load cleanly in real headless Chromium
+    from playwright.sync_api import sync_playwright
+    from xgent_app.agent_browser import find_chromium_executable
+
+    assets_dir = Path(__file__).resolve().parents[1] / "xgent_app" / "webui" / "assets"
+
+    class _AssetHandler(http.server.SimpleHTTPRequestHandler):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, directory=str(assets_dir), **kwargs)
+
+        def log_message(self, *args):
+            pass
+
+    httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _AssetHandler)
+    httpd.daemon_threads = True
+    port = httpd.server_address[1]
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    try:
+        exec_path = find_chromium_executable()
+        launch_kw = {"headless": True, "args": ["--no-sandbox", "--no-proxy-server"]}
+        if exec_path:
+            launch_kw["executable_path"] = exec_path
+        with sync_playwright() as p:
+            browser = p.chromium.launch(**launch_kw)
+            page = browser.new_page()
+            errors = []
+            page.on("pageerror", lambda err: errors.append(str(err)))
+            page.goto(f"http://127.0.0.1:{port}/", wait_until="domcontentloaded")
+            result = page.evaluate(
+                """async () => {
+                    const mods = ['settings.js', 'workbench-models.js', 'knowledge.js', 'chat-search.js', 'navigation.js'];
+                    const loaded = {};
+                    for (const name of mods) {
+                        const m = await import('./' + name);
+                        loaded[name] = Object.keys(m).sort();
+                    }
+                    return loaded;
+                }"""
+            )
+            browser.close()
+        assert errors == [], f"JS page errors: {errors}"
+        assert "settingsView" in result["settings.js"]
+        assert "createViews" in result["workbench-models.js"]
+        assert "knowledgePage" in result["knowledge.js"]
+        assert "DEFAULT_COMMAND_GROUPS" in result["chat-search.js"]
+        assert "settingsCategories" in result["navigation.js"]
+    finally:
+        httpd.shutdown()
+        httpd.server_close()

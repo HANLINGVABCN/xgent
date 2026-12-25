@@ -16,6 +16,7 @@ export const DEFAULT_COMMAND_GROUPS = [
     group: "🧩 技能与智能体",
     items: [
       {cmd: "/skills", desc: "管理与开关 Skill 技能列表"},
+      {cmd: "/skill ", desc: "按名称快速查看指定技能（兼容 SKILL.md）"},
       {cmd: "/agent", desc: "开关 Agent 智能体自主模式"},
       {cmd: "/prompts", desc: "管理全局与角色提示词"}
     ]

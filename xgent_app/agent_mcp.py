@@ -249,8 +249,13 @@ def build_mcp_prompt_section(snapshot: Optional[McpTurnSnapshot], *, toolcall: b
 
     if toolcall:
         if snapshot.tools_by_wire:
-            from xgent_app.mcp_deferred import should_defer_mcp_tools, summarize_deferred_servers
-            if should_defer_mcp_tools(snapshot.tools_by_wire):
+            from xgent_app.mcp_deferred import DEFAULT_MCP_DEFERRED_THRESHOLD, should_defer_mcp_tools, summarize_deferred_servers
+            from xgent_app.tool_calls import current_session
+            sess = current_session()
+            threshold = getattr(sess, "mcp_deferred_threshold", None)
+            if threshold is None:
+                threshold = DEFAULT_MCP_DEFERRED_THRESHOLD
+            if should_defer_mcp_tools(snapshot.tools_by_wire, threshold=int(threshold)):
                 lines.append(summarize_deferred_servers(snapshot.tools_by_wire))
             else:
                 names = "、".join(f"{srv['name']}（{srv['enabled_tools']} 个工具）" for srv in connected if srv.get("enabled_tools"))

@@ -133,6 +133,109 @@ export function createViews(context) {
     providerSearch.oninput=()=>filterProviders();
     filterProviders(false);
     page.append(data.items.length?list:empty('连接第一个模型','填写兼容接口地址和密钥后，就可以开始对话。密钥仅写入服务器，不会回传明文。',button('添加提供商',()=>providerForm(null),'primary')));
+
+    /* ===== 多模型角色分流与故障自动切换备用链（全部默认关闭，手动掌控） ===== */
+    if(data.items.length){
+      const vals=state.boot?.settings?.values||{};
+      const allOpts=(state.boot?.settings?.options?.chat_model||[]);
+      const roleOpts=[{value:'',label:'跟随主对话模型'},...allOpts];
+      const currentRoutes=vals.model_routes&&typeof vals.model_routes==='object'?vals.model_routes:{};
+      const routeVal=r=>currentRoutes[r]?.provider&&currentRoutes[r]?.model?`${currentRoutes[r].provider}|${currentRoutes[r].model}`:'';
+      let fallbackList=Array.isArray(vals.model_fallbacks)?vals.model_fallbacks.filter(x=>x?.provider&&x?.model).map(x=>({provider:x.provider,model:x.model})):[];
+
+      const routeForm=el('form',{class:'v3-section wb-model-routing-section'});
+      const fbToggle=check('故障自动切换备用模型','model_auto_fallback_enabled',Boolean(vals.model_auto_fallback_enabled));
+      const roleToggle=check('按任务角色分流模型','model_role_routing_enabled',Boolean(vals.model_role_routing_enabled));
+      const fbPicker=el('select',{'aria-label':'选择备用模型'},allOpts.map(o=>el('option',{value:o.value},o.label)));
+      const fbListHost=el('div',{class:'wb-fallback-list'});
+      const routeFeedback=el('div',{'aria-live':'polite'});
+
+      const renderFallbackList=()=>{
+        fbListHost.replaceChildren();
+        if(!fallbackList.length){
+          fbListHost.append(el('p',{class:'wb-note'},'尚未添加备用模型。未开启上方开关时，绝不会自动切换任何模型。'));
+          return;
+        }
+        fallbackList.forEach((item,idx)=>{
+          const up=button('↑',()=>{if(idx>0){[fallbackList[idx-1],fallbackList[idx]]=[fallbackList[idx],fallbackList[idx-1]];renderFallbackList();}});
+          const down=button('↓',()=>{if(idx<fallbackList.length-1){[fallbackList[idx+1],fallbackList[idx]]=[fallbackList[idx],fallbackList[idx+1]];renderFallbackList();}});
+          const del=button('移除',()=>{fallbackList.splice(idx,1);renderFallbackList();},'danger');
+          up.disabled=idx===0;down.disabled=idx===fallbackList.length-1;
+          fbListHost.append(el('div',{class:'v3-row'},
+            el('div',{class:'v3-row-info'},el('span',{class:'v3-row-title'},`${idx+1}. ${item.provider} / ${item.model}`)),
+            el('div',{class:'v3-row-ctl is-auto'},actions(up,down,del))));
+        });
+      };
+      const addFallbackBtn=button('加入备用链',()=>{
+        const raw=fbPicker.value;if(!raw||!raw.includes('|'))return;
+        const [p,m]=raw.split('|');
+        if(!fallbackList.some(x=>x.provider===p&&x.model===m)){fallbackList.push({provider:p,model:m});renderFallbackList();}
+      });
+      renderFallbackList();
+
+      const selCompression=select('上下文压缩模型','route_compression',roleOpts,routeVal('compression'));
+      const selSubagent=select('子代理 / 后台任务模型','route_subagent',roleOpts,routeVal('subagent'));
+      const selFast=select('轻量辅助 / 自动提炼记忆模型','route_fast',roleOpts,routeVal('fast'));
+
+      const fbBodyRow=el('div',{class:'v3-row is-stacked'},
+        el('div',{class:'v3-row-info'},el('span',{class:'v3-row-title'},'备用模型顺序链'),el('p',{class:'v3-row-desc'},'仅在开启「故障自动切换备用模型」且主模型尚未吐字即遇 429/5xx/超时时按序回退。')),
+        el('div',{class:'v3-row-ctl'},actions(fbPicker,addFallbackBtn),fbListHost));
+      const roleRows=[
+        ['上下文压缩模型','开启角色分流后，/compress 与自动压缩优先使用此模型。',selCompression],
+        ['子代理 / 后台任务模型','开启角色分流后，子对话代理任务优先使用此模型。',selSubagent],
+        ['轻量辅助 / 记忆提炼模型','开启角色分流后，后台记忆提炼等轻量任务优先使用此模型。',selFast],
+      ].map(([title,desc,ctl])=>el('div',{class:'v3-row'},
+        el('div',{class:'v3-row-info'},el('span',{class:'v3-row-title'},title),el('p',{class:'v3-row-desc'},desc)),
+        el('div',{class:'v3-row-ctl'},ctl)));
+
+      const syncMute=()=>{
+        fbBodyRow.classList.toggle('is-muted',!fbToggle.querySelector('input')?.checked);
+        const rOn=Boolean(roleToggle.querySelector('input')?.checked);
+        roleRows.forEach(r=>r.classList.toggle('is-muted',!rOn));
+      };
+      fbToggle.addEventListener('change',syncMute);
+      roleToggle.addEventListener('change',syncMute);
+      syncMute();
+
+      routeForm.append(
+        el('div',{class:'v3-section-head'},
+          el('h2',{},'多模型分流与备用自动切换（默认关闭）'),
+          el('p',{},'默认全部关闭以保持完全可控；手动开启后才会启用故障自动切备选模型或按角色分流。')),
+        el('div',{class:'v3-sheet'},
+          el('div',{class:'v3-row'},
+            el('div',{class:'v3-row-info'},el('span',{class:'v3-row-title'},'故障自动切换备用模型'),el('p',{class:'v3-row-desc'},'默认关闭。关闭时无论上游报错与否都只使用你当前选中的对话模型。')),
+            el('div',{class:'v3-row-ctl is-toggle'},fbToggle)),
+          fbBodyRow,
+          el('div',{class:'v3-row'},
+            el('div',{class:'v3-row-info'},el('span',{class:'v3-row-title'},'按任务角色分流模型'),el('p',{class:'v3-row-desc'},'默认关闭。关闭时压缩、子代理与辅助任务全部使用主对话模型。')),
+            el('div',{class:'v3-row-ctl is-toggle'},roleToggle)),
+          ...roleRows,
+          el('div',{class:'v3-sheet-foot'},
+            el('p',{class:'wb-note'},'保存后立即同步生效。'),
+            el('button',{type:'submit',class:'wb-btn primary'},'保存路由设置'))
+        ),
+        routeFeedback
+      );
+      routeForm.onsubmit=e=>{
+        e.preventDefault();
+        submit(routeForm,async d=>{
+          const routes={};
+          for(const [role,fieldKey] of [['compression','route_compression'],['subagent','route_subagent'],['fast','route_fast']]){
+            const raw=String(d[fieldKey]||'');
+            if(raw.includes('|')){const [p,m]=raw.split('|');routes[role]={provider:p,model:m};}
+          }
+          const saved=await wb('settings',{data:{items:[
+            {key:'model_auto_fallback_enabled',value:Boolean(d.model_auto_fallback_enabled)},
+            {key:'model_fallbacks',value:fallbackList},
+            {key:'model_role_routing_enabled',value:Boolean(d.model_role_routing_enabled)},
+            {key:'model_routes',value:routes},
+          ]}});
+          if(state.boot&&saved?.values)state.boot={...state.boot,settings:saved};
+          routeFeedback.replaceChildren(message('多模型路由与备用链设置已保存','success'));
+        });
+      };
+      page.append(routeForm);
+    }
     return page;
   }
 

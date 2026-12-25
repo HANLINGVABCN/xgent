@@ -72,8 +72,21 @@ export async function knowledgePage(page,data,kind,ctx){
     }catch(error){feedback.replaceChildren(message('新建失败：'+error.message));}
     finally{create.disabled=false;}
   },'primary');
-  page.append(ctx.toolbar(search,...(skillMode?[states,sources]:[]),sort,button('清除筛选',()=>{search.value='';states.value='';sources.value='';applyFilters();}),create),
-    el('div',{class:'wb-memory-meta-row'},counts,el('span',{class:'wb-note'},skillMode?'新建技能保存为私有 .md 文件，默认关闭。':'与所有对话共享，保存后在后续对话中读取。')),feedback,grid,noMatch);
+  const createStandard=skillMode?button('新建标准 SKILL.md',async()=>{
+    const slug=prompt('输入标准技能目录名（例如 my-skill，将创建 skill-private/<目录名>/SKILL.md 与 scripts/）：');
+    if(!slug||!slug.trim())return;
+    createStandard.disabled=true;
+    try{
+      const result=await wb('skills/create_standard',{data:{slug:slug.trim()}});
+      ctx.localFilters({q:'',skillState:'',source:''});
+      await ctx.render();
+      const fresh=Array.from(document.querySelectorAll('.knowledge-card')).find(card=>card.dataset.skillPath===result.item.path);
+      await documentEditor(result.item,'skills',ctx,{isNew:true,onSaved:fresh?._updateKnowledge});
+    }catch(error){feedback.replaceChildren(message('新建标准技能失败：'+error.message));}
+    finally{createStandard.disabled=false;}
+  }):null;
+  page.append(ctx.toolbar(search,...(skillMode?[states,sources]:[]),sort,button('清除筛选',()=>{search.value='';states.value='';sources.value='';applyFilters();}),...(createStandard?[createStandard]:[]),create),
+    el('div',{class:'wb-memory-meta-row'},counts,el('span',{class:'wb-note'},skillMode?'同时兼容传统 .md 技能与标准 <目录>/SKILL.md 技能包；新建私有技能默认关闭。':'原有 memory/*.txt 文件保持原样完整共享；下方同时支持管理结构化 FTS5 长期记忆。')),feedback,grid,noMatch);
   for(const item of items){
     const card=el('section',{class:'wb-card wb-skill-card knowledge-card',[skillMode?'data-skill-path':'data-memory-path']:item.path});
     const name=el('h3',{},item.name),badge=el('span'),result=el('div',{'aria-live':'polite'}),pathText=el('p',{class:'wb-skill-path',title:item.path},item.path);
@@ -110,7 +123,7 @@ export async function knowledgePage(page,data,kind,ctx){
         finally{choices.removeAttribute('aria-busy');controls.forEach(([,b])=>b.disabled=false);}
       });controls.push([value,control]);choices.append(control);
     }
-    const footerNote=el('span',{class:'wb-note'},skillMode?(item.source==='private'?'私有技能':'公共技能'):(item.updated_at?stamp(item.updated_at):'共享记忆'));
+    const footerNote=el('span',{class:'wb-note'},skillMode?((item.source==='private'?'私有技能':'公共技能')+(item.format==='standard'?' · SKILL.md':'')):(item.updated_at?stamp(item.updated_at):'共享记忆'));
     const updateCard=updated=>{Object.assign(item,updated);name.textContent=item.name;pathText.textContent=pathText.title=item.path;card.dataset[skillMode?'skillPath':'memoryPath']=item.path;rename.setAttribute('aria-label','重命名'+noun+' '+item.name);preview.textContent=item.summary||item.preview||(skillMode?'空白技能，点击管理填写简介与正文。':'空白记忆，点击查看 / 修改填写内容。');if(!skillMode)footerNote.textContent=item.updated_at?stamp(item.updated_at):'共享记忆';paint();applyFilters(false);};
     card._updateKnowledge=updateCard;
     const manage=button(skillMode?'管理':'查看 / 修改',()=>documentEditor(item,kind,ctx,{onSaved:updateCard}));
@@ -125,6 +138,71 @@ export async function knowledgePage(page,data,kind,ctx){
     paint();cards.push([item,card]);grid.append(card);
   }
   applyFilters(false);
+
+  if(!skillMode){
+    const structHost=el('section',{class:'v3-section wb-structured-memories'});
+    const smSearch=el('input',{type:'search',placeholder:'FTS5 检索结构化记忆（含自动同步的 .txt 记忆）…','aria-label':'检索结构化记忆'});
+    const smScope=el('select',{'aria-label':'作用域筛选'},
+      el('option',{value:''},'全部作用域'),
+      el('option',{value:'global'},'global（全局）'),
+      el('option',{value:'project'},'project（项目）'),
+      el('option',{value:'ephemeral'},'ephemeral（临时）'));
+    const smList=el('div',{class:'v3-sheet'});
+    const smFeedback=el('div',{'aria-live':'polite'});
+    const smAddBtn=button('新增结构化记忆',async()=>{
+      const key=prompt('可选稳定键名（同 key 自动覆盖更新，可留空）：')||'';
+      const content=prompt('输入记忆内容：');
+      if(!content||!content.trim())return;
+      try{
+        await wb('memories/structured_upsert',{data:{key:key.trim()||null,content:content.trim(),scope:smScope.value||'global',pinned:true}});
+        smFeedback.replaceChildren(message('结构化记忆已保存','success'));
+        await loadStructured();
+      }catch(e){smFeedback.replaceChildren(message(e.message));}
+    });
+    const loadStructured=async()=>{
+      try{
+        const res=await wb('memories/structured'+query({q:smSearch.value.trim(),scope:smScope.value}));
+        const rows=res.items||[];
+        smList.replaceChildren();
+        if(!rows.length){
+          smList.append(el('div',{class:'v3-sheet-pad'},el('p',{class:'wb-note'},'暂无匹配的结构化记忆记录。')));
+          return;
+        }
+        for(const m of rows){
+          const isLegacy=Boolean(m.source_file);
+          const pinBtn=button(m.pinned?'取消置顶':'置顶',async()=>{
+            await wb('memories/structured_update',{data:{id:m.id,pinned:!m.pinned}});
+            await loadStructured();
+          });
+          const delBtn=isLegacy?null:button('删除',()=>ctx.confirmAction('删除结构化记忆',`删除记忆「${m.key||m.id}」？`,async()=>{
+            await wb('memories/structured_delete',{data:{id:m.id,confirm:true}});
+            await loadStructured();
+          }),'danger');
+          const badges=el('div',{class:'wb-actions'},
+            tag(m.scope),
+            m.key?tag('key:'+m.key):null,
+            m.pinned?tag('置顶'):null,
+            isLegacy?tag('同步自 '+m.source_file):null
+          );
+          smList.append(el('div',{class:'v3-row'},
+            el('div',{class:'v3-row-info'},badges,el('p',{class:'v3-row-desc'},m.content)),
+            el('div',{class:'v3-row-ctl is-auto'},el('div',{class:'wb-actions'},pinBtn,delBtn))));
+        }
+      }catch(e){smFeedback.replaceChildren(message('读取结构化记忆索引失败：'+e.message));}
+    };
+    smSearch.oninput=()=>loadStructured();
+    smScope.onchange=()=>loadStructured();
+    structHost.append(
+      el('div',{class:'v3-section-head'},
+        el('h2',{},'结构化记忆索引（SQLite + FTS5）'),
+        el('p',{},'自动双向索引上方所有 memory/*.txt 文件（原文件零改动），同时展示与管理 AI 通过 memory_upsert 保存的结构化记忆。')),
+      ctx.toolbar(smSearch,smScope,smAddBtn),
+      smFeedback,
+      smList
+    );
+    page.append(structHost);
+    loadStructured();
+  }
 }
 
 export async function documentEditor(item,kind,ctx,{isNew=false,onSaved=null}={}){

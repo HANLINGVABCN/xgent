@@ -30,6 +30,26 @@ class ModelClient(
     _http_client: Optional[Any] = None
     _http_client_lock = None  # 延迟创建，避免在导入阶段绑定事件循环
     _discovered_model_limits: Dict[str, Dict[str, Any]] = {}
+    _openai_cache_key_unsupported: set = set()
+
+    @classmethod
+    def _maybe_apply_openai_prompt_cache(
+        cls,
+        body: Dict[str, Any],
+        prov_name: str,
+        model: str,
+        system_prompt: str,
+    ) -> Dict[str, Any]:
+        udm = globals().get('UserDataManager')
+        if udm is None or not normalize_bool(udm.get('openai_prompt_cache', False), False):
+            return {'applied': False}
+        if prov_name and cls._thinking_reject_key(prov_name, model) in cls._openai_cache_key_unsupported:
+            return {'applied': False}
+        from xgent_app.conversations import current_scope
+        from xgent_app.prompt_cache import apply_openai_prompt_cache
+        scope = current_scope(required=False)
+        cid = scope.conversation_id if scope is not None else 'default'
+        return apply_openai_prompt_cache(body, conversation_id=cid, system_prompt=system_prompt)
 
     @staticmethod
     async def _remember_model_limits(base_url: str, models: list) -> None:
@@ -80,11 +100,16 @@ class ModelClient(
 
     @staticmethod
     def resolve_model_candidates(role: str, primary_provider: str, primary_model: str):
-        """按任务角色与配置回退链解析候选模型列表（支持冷却降级）。"""
-        from xgent_app.model_router import get_model_router
-        role_routes = UserDataManager.get('model_routes', {})
-        fallbacks = UserDataManager.get('model_fallbacks', [])
-        providers = UserDataManager.get('providers', {})
+        """按任务角色与配置回退链解析候选模型列表（仅在对应开关开启时生效）。"""
+        from xgent_app.model_router import ModelTarget, get_model_router
+        udm = globals().get('UserDataManager')
+        role_enabled = bool(udm and normalize_bool(udm.get('model_role_routing_enabled', False), False))
+        fb_enabled = bool(udm and normalize_bool(udm.get('model_auto_fallback_enabled', False), False))
+        if not role_enabled and not fb_enabled:
+            return [ModelTarget(provider=primary_provider, model=primary_model, role=role)]
+        role_routes = (udm.get('model_routes', {}) if role_enabled else {}) if udm else {}
+        fallbacks = (udm.get('model_fallbacks', []) if fb_enabled else []) if udm else []
+        providers = udm.get('providers', {}) if udm else {}
         return get_model_router().build_candidate_chain(
             role,
             primary_provider=primary_provider,
@@ -93,6 +118,32 @@ class ModelClient(
             fallbacks=fallbacks if isinstance(fallbacks, list) else [],
             available_providers=providers if isinstance(providers, dict) and providers else None,
         )
+
+    @staticmethod
+    def resolve_role_provider_model(role: str, default_prov: str, default_data: Dict[str, Any], default_model: str):
+        """当用户开启按角色分流模型开关时，解析目标角色的 (provider, prov_data, model)；默认关闭返回主模型。"""
+        udm = globals().get('UserDataManager')
+        if not udm or not normalize_bool(udm.get('model_role_routing_enabled', False), False):
+            return default_prov, default_data, default_model
+        providers = udm.get('providers', {}) or {}
+        routes = udm.get('model_routes', {}) or {}
+        if not isinstance(providers, dict) or not isinstance(routes, dict):
+            return default_prov, default_data, default_model
+        from xgent_app.model_router import get_model_router
+        target = get_model_router().resolve_role_target(
+            role,
+            primary_provider=default_prov,
+            primary_model=default_model,
+            role_routes=routes,
+            available_providers=providers,
+        )
+        cand_data = providers.get(target.provider)
+        if not isinstance(cand_data, dict):
+            return default_prov, default_data, default_model
+        models = cand_data.get('models') or []
+        if models and target.model not in models:
+            return default_prov, default_data, default_model
+        return target.provider, cand_data, target.model
 
     @staticmethod
     def request_limits(prov_name: str, base_url: str, model: str) -> dict:
@@ -772,6 +823,7 @@ class ModelClient(
                 "stream": True,
             }
             ModelClient._apply_openai_chat_params(request_kwargs, model, max_tokens)
+            ModelClient._maybe_apply_openai_prompt_cache(request_kwargs, prov_name, model, system_prompt)
             thinking_params = ModelClient._build_thinking_params(
                 api_format, model, base_url, prov_name
             )
@@ -898,6 +950,7 @@ class ModelClient(
                 "messages": messages,
             }
             ModelClient._apply_openai_chat_params(request_kwargs, model, max_tokens)
+            ModelClient._maybe_apply_openai_prompt_cache(request_kwargs, prov_name, model, system_prompt)
             thinking_params = ModelClient._build_thinking_params(
                 api_format, model, base_url, prov_name
             )

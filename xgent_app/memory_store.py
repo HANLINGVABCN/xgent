@@ -589,19 +589,107 @@ class MemoryStore:
                 conn.commit()
             return results
 
+    def get_memory(self, identifier: str) -> Optional[MemoryItem]:
+        ident = str(identifier or "").strip()
+        if not ident:
+            return None
+        norm_key = _normalize_key(ident)
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM memories WHERE id = ? OR mem_key = ? LIMIT 1",
+                (ident, norm_key or ident),
+            ).fetchone()
+        return self._row_to_item(row) if row is not None else None
+
+    def update_memory_meta(
+        self,
+        identifier: str,
+        *,
+        pinned: Optional[bool] = None,
+        importance: Optional[int] = None,
+        scope: Optional[str] = None,
+        content: Optional[str] = None,
+        tags: Optional[Iterable[str]] = None,
+    ) -> Optional[MemoryItem]:
+        ident = str(identifier or "").strip()
+        if not ident:
+            return None
+        norm_key = _normalize_key(ident)
+        now = time.time()
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM memories WHERE id = ? OR mem_key = ? LIMIT 1",
+                (ident, norm_key or ident),
+            ).fetchone()
+            if row is None:
+                return None
+            new_content = row["content"] if content is None else str(content).strip()
+            if not new_content:
+                raise ValueError("记忆内容不能为空。")
+            new_scope = row["scope"] if scope is None else str(scope).strip().lower()
+            if new_scope not in VALID_SCOPES:
+                raise ValueError(f"无效的记忆作用域: {new_scope}")
+            new_pinned = int(row["pinned"]) if pinned is None else (1 if pinned else 0)
+            new_imp = int(row["importance"]) if importance is None else max(1, min(5, int(importance)))
+            new_tags = (
+                _normalize_tags(json.loads(row["tags_json"] or "[]"))
+                if tags is None
+                else _normalize_tags(tags)
+            )
+            chash = hashlib.sha256(new_content.encode("utf-8")).hexdigest()
+            conn.execute(
+                """
+                UPDATE memories
+                SET content=?, content_hash=?, scope=?, tags_json=?, pinned=?, importance=?, updated_at=?
+                WHERE id=?
+                """,
+                (
+                    new_content,
+                    chash,
+                    new_scope,
+                    json.dumps(new_tags, ensure_ascii=False),
+                    new_pinned,
+                    new_imp,
+                    now,
+                    row["id"],
+                ),
+            )
+            self._sync_fts(conn, row["id"], row["mem_key"], new_tags, new_content)
+            conn.commit()
+            updated = conn.execute("SELECT * FROM memories WHERE id = ?", (row["id"],)).fetchone()
+        return self._row_to_item(updated)
+
     def render_hot_memory_prompt(
         self,
         *,
         budget_chars: int = DEFAULT_HOT_MEMORY_BUDGET_CHARS,
+        budget_enabled: bool = True,
     ) -> str:
-        """Render a compact, cache-friendly Hot Core Memory section for system prompts.
+        """Render the user memory section for system prompts.
 
-        Pinned and high-importance memories are included up to ``budget_chars``;
-        remaining archived memories are summarized as a count pointing to ``memory_search``.
+        When ``budget_enabled`` is ``False``, ALL active memories (including every
+        legacy ``memory/*.txt`` file) are injected in full with zero truncation.
+        When ``budget_enabled`` is ``True``, pinned and high-importance memories
+        are included up to ``budget_chars`` and remaining entries point to ``memory_search``.
         """
         items = self.list_memories(limit=500)
         if not items:
             return ""
+        if not budget_enabled:
+            blocks = []
+            for item in items:
+                entry = item.content.strip()
+                if not entry:
+                    continue
+                if item.source_file is None:
+                    prefix = f"[{item.scope}" + (f":{item.key}" if item.key else "") + "] "
+                    blocks.append(prefix + entry)
+                else:
+                    blocks.append(entry)
+            if not blocks:
+                return ""
+            return "\n\n【用户记忆】\n" + "\n---\n".join(blocks) + "\n"
+
         budget = max(200, int(budget_chars))
         selected: List[str] = []
         used = 0

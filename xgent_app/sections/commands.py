@@ -1137,6 +1137,42 @@ async def cmd_skills_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 
+async def cmd_skill_load(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """📚 /skill <名称>：快速查阅或预览单个技能（兼容标准 SKILL.md 与传统 .md）。"""
+    if not await check_authorized_user_middleware(update, context):
+        return
+    await UserDataManager.init()
+    args = list(getattr(context, 'args', None) or [])
+    if not args:
+        await update.message.reply_text(
+            build_skills_menu_text() + "\n\n💡 用法：<code>/skill 技能名</code> 快速查看完整技能与脚本路径。",
+            reply_markup=get_skills_menu(),
+            parse_mode=constants.ParseMode.HTML,
+        )
+        return
+    query_name = ' '.join(args).strip()
+    from xgent_app.skill_standard import load_skill_document
+    res = load_skill_document(
+        query_name,
+        _skill_dirs(),
+        disabled=get_disabled_skills(),
+        hidden=get_hidden_skills(),
+    )
+    if not res.get('success'):
+        await update.message.reply_text(f"⚠️ {res.get('error', '未找到技能')}")
+        return
+    sk = res['skill']
+    lines = [
+        f"📚 技能：{sk['name']}（{sk['format']} · {sk['logical_path']}）",
+        f"路径：{sk['abs_path']}",
+    ]
+    if sk.get('scripts'):
+        lines.append("脚本：" + "、".join(os.path.basename(p) for p in sk['scripts']))
+    body_preview = str(res.get('body') or res.get('content') or '')[:3000]
+    lines.append("\n" + body_preview)
+    await update.message.reply_text("\n".join(lines)[:4000])
+
+
 async def cmd_mcp_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """🔌 MCP 服务器与工具管理菜单及子命令。"""
     if not await check_authorized_user_middleware(update, context):

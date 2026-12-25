@@ -79,9 +79,24 @@ async def resume_from_ask_impl(ns: Dict[str, Any], ask_id: str) -> str:
     restore_reply_route(pending.conversation_context)
     answer_text = pending.form.assemble_answer(pending.draft)
 
-    answer_message = await ns['persist_ask_answer'](
-        answer_text, pending.chat_id, pending.generation, pending.native_session,
-    )
+    approval_meta = getattr(pending, 'approval_meta', None)
+    if isinstance(approval_meta, dict):
+        approved = '批准执行' in answer_text
+        if pending.native_session is not None:
+            if approved:
+                if not hasattr(pending.native_session, 'approved_calls'):
+                    pending.native_session.approved_calls = set()
+                pending.native_session.approved_calls.add(approval_meta.get('call_key'))
+            else:
+                if not hasattr(pending.native_session, 'denied_calls'):
+                    pending.native_session.denied_calls = set()
+                pending.native_session.denied_calls.add(approval_meta.get('call_key'))
+        answer_message = {'role': 'user', 'content': f"[权限审批结果] {'用户已批准执行' if approved else '用户拒绝了该操作'}：{approval_meta.get('summary', '')}"}
+        await ns['GlobalRecorder'].record_user_message(answer_message['content'], ns['MessageType'].USER_TEXT, pending.chat_id)
+    else:
+        answer_message = await ns['persist_ask_answer'](
+            answer_text, pending.chat_id, pending.generation, pending.native_session,
+        )
     queue = ns['get_text_queue']()
     await queue.start()
     await db.queue_resume(current_scope(), queue.instance, ask=True)

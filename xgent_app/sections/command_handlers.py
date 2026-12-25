@@ -208,6 +208,8 @@ async def run_context_compression(update: Update, context: ContextTypes.DEFAULT_
             _, session = await get_or_create_chat_session()
             provider, data = get_current_provider()
             model = resolve_effective_chat_model(session.get('model'), UserDataManager.get('default_model'), data)
+            if provider and data and model:
+                provider, data, model = ModelClient.resolve_role_provider_model('compression', provider, data, model)
             if not data or not model:
                 raise CompressionError('请先配置对话模型。')
             # Retry deliberately takes the same path as a fresh compression.

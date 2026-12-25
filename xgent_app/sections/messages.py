@@ -638,6 +638,10 @@ async def _process_conversation_inner(update: Update, context: ContextTypes.DEFA
         current_turn().response_policy = policy
     if native_session is not None:
         prov_name, prov_data = native_session.provider_name, native_session.provider_config
+        try:
+            native_session.mcp_deferred_threshold = int(UserDataManager.get('mcp_deferred_threshold', 24))
+        except (TypeError, ValueError):
+            native_session.mcp_deferred_threshold = 24
     # 防御性回退：模型取值优先读会话绑定（chat_sessions.model），若某条
     # 配置变更路径漏了会话同步（历史上导入配置和 Web 设置都漏过），会话
     # 里残留的旧模型名会配着换掉后的新提供商通道发出去，上游 502
@@ -650,6 +654,9 @@ async def _process_conversation_inner(update: Update, context: ContextTypes.DEFA
     )
     if native_session is not None:
         model = native_session.model
+    # 子对话支持按角色分流（仅在用户手动开启 model_role_routing_enabled 时生效，默认关闭）
+    if prov_name and prov_data and model and current_scope().owner_conversation_id:
+        prov_name, prov_data, model = ModelClient.resolve_role_provider_model('subagent', prov_name, prov_data, model)
 
     if not prov_data or not model:
         mark_outcome('failed')
@@ -701,6 +708,37 @@ async def _process_conversation_inner(update: Update, context: ContextTypes.DEFA
         history = with_current_question(
             await db.get_conversation_messages(global_depth), text, content_override,
         )
+
+    # Stage-2 自动全量压缩（仅在用户于设置中手动开启 auto_full_compress 时生效，默认关闭）
+    if (
+        resume_state is None
+        and normalize_bool(UserDataManager.get('auto_full_compress', False), False)
+        and prov_name and prov_data and model
+    ):
+        try:
+            _limits = ModelClient.request_limits(prov_name, prov_data.get('base_url', ''), model)
+            if _limits:
+                from xgent_app.auto_compact import evaluate_compaction_need
+                _plan = evaluate_compaction_need(history, system_prompt, _limits)
+                if _plan.action == 'auto_compress':
+                    _snap = await db.get_compression_snapshot()
+                    if _snap and _snap.get('records'):
+                        from xgent_app.compression import has_new_content
+                        if has_new_content(_snap['records']):
+                            _c_prov, _c_data, _c_model = ModelClient.resolve_role_provider_model(
+                                'compression', prov_name, prov_data, model
+                            )
+                            _instruction = PromptFileManager.get('compression_prompt') or DEFAULT_COMPRESSION_PROMPT
+                            _frozen = await build_compression_history(_snap, _instruction)
+                            _c_summary = await generate_compression_summary(
+                                _c_prov, _c_data, _c_model, _frozen, get_or_create_stop_event(), []
+                            )
+                            if _c_summary:
+                                await db.add_chat_message(cid, 'assistant', f"[自动压缩上下文摘要]\n{_c_summary}")
+                                history = [{'role': 'assistant', 'content': _c_summary}, {'role': 'user', 'content': text}]
+                                logger.info(f"Stage-2 auto_full_compress triggered (util={_plan.utilization:.0%}, model={_c_prov}/{_c_model})")
+        except Exception as _ac_exc:
+            logger.warning(f"自动全量压缩跳过（保留原上下文）: {_ac_exc}")
     
     await context.bot.send_chat_action(
         chat_id=update.effective_chat.id,
@@ -1016,8 +1054,85 @@ async def _process_conversation_inner(update: Update, context: ContextTypes.DEFA
                             if is_stop_requested():
                                 round_state.should_continue = False
                                 break
+
+                    # 分级人工审批（HITL）：仅当用户在设置中将 agent_permission_mode 设为 approve_writes 时触发
+                    _call_approval_key = f"{block.get('native_call_id') or protocol_index}:{block.get('type')}"
+                    _approved_set = getattr(native_session, 'approved_calls', set()) if native_session is not None else set()
+                    _denied_set = getattr(native_session, 'denied_calls', set()) if native_session is not None else set()
+                    if permission_mode == 'approve_writes' and block['type'] not in {'ask', 'over'}:
+                        from xgent_app.agent_hooks import classify_tool_risk
+                        _risk = classify_tool_risk(block)
+                        if _risk != 'read' and _call_approval_key not in _approved_set and _call_approval_key not in _denied_set:
+                            from xgent_app.agent_ask import AskForm, AskQuestion
+                            _tool_label = str(block.get('mcp_wire_name') or block.get('type') or '')
+                            _preview = (str(block.get('path') or '') + ' ' + str(block.get('body') or '')).strip()[:240]
+                            _approval_form = AskForm(questions=[AskQuestion(
+                                qid='0', label='审批', qtype='single',
+                                prompt=f"是否批准执行 [{_risk}] 操作 `{_tool_label}`？\n预览：{_preview or '(无参数)'}",
+                                options=['批准执行', '拒绝执行'],
+                            )])
+                            _ask_id = PENDING_ASKS.new_id()
+                            _pending_appr = PendingAsk(
+                                ask_id=_ask_id,
+                                conversation_id=cid,
+                                form=_approval_form,
+                                generation=attachment_generation,
+                                turn_history_snapshot=list(agent_turn_history) + list(round_state.continuation_messages),
+                                agent_iteration=agent_iteration,
+                                chat_id=update.effective_chat.id,
+                                origin=AgentTurnOrigin.ask(),
+                                form_bot=context.bot.original,
+                                native_session=native_session,
+                                reply_group_id=current_turn().reply_group_id,
+                            )
+                            _pending_appr.approval_meta = {
+                                'call_key': _call_approval_key,
+                                'summary': f"{_tool_label} ({_risk})",
+                            }
+                            if native_session is not None and native_session.mode == 'toolcall':
+                                native_session.remaining = list(protocol_blocks[protocol_index:])
+                                import copy as _copy
+                                native_session.presentation = {
+                                    'replies': _copy.deepcopy(current_turn().replies),
+                                    'operations': _copy.deepcopy(current_turn().operations),
+                                    'started_at': current_turn().started_at,
+                                }
+                            PENDING_ASKS.put(_pending_appr)
+                            with message_presentation({'kind': 'agent_result', 'mode': current_turn().mode, 'ask_id': _ask_id, 'purpose': 'form'}):
+                                _appr_msg = await context.bot.send_message(
+                                    chat_id=update.effective_chat.id,
+                                    text=f"🛡️ 权限确认（approve_writes）：请批准或拒绝 `{_tool_label}` 操作。",
+                                    reply_markup=_approval_form.build_keyboard(_ask_id, _pending_appr.draft),
+                                )
+                            with contextlib.suppress(Exception):
+                                _pending_appr.form_message_id = _appr_msg.message_id
+                            queue = get_text_queue()
+                            await queue.start()
+                            await db.queue_wait_ask(current_scope(), queue.instance)
+                            mark_outcome('ask')
+                            await persist_agent_result(
+                                recorder=GlobalRecorder,
+                                message_type=MessageType.AGENT_RESULT,
+                                database=db,
+                                conversation_id=cid,
+                                chat_id=update.effective_chat.id,
+                                notice=f"[权限审批] 等待用户确认 {_tool_label} ({_risk})",
+                                display_metadata={'ask_form': _pending_appr.web_snapshot()},
+                            )
+                            _pending_appr.form_record_id = current_turn().last_record_id
+                            await publish_saved_reply(context, _pending_appr.form_record_id)
+                            form_shown = True
+                            round_state.should_continue = False
+                            break
+
                     if native_session is not None and not native_session.claim(block):
                         continue
+                    if _call_approval_key in _denied_set:
+                        _deny_op = failed_result(block['type'], f"[{block['type']}结果] 用户在权限确认中拒绝了该操作。")
+                        await add_tool_context(_ctx_with_notice(_deny_op['context_message'], None))
+                        round_state.over_blocked = True
+                        continue
+                    _effective_perm = 'full_auto' if _call_approval_key in _approved_set else permission_mode
                     active_tool_result.set(ToolResultScope() if retain_tools or (native_session and native_session.mode == 'toolcall') else None)
                     smart_notice = _smart_match_notice(block)
                     block_type = block['type']
@@ -1076,7 +1191,7 @@ async def _process_conversation_inner(update: Update, context: ContextTypes.DEFA
                             stop_event_factory=get_or_create_stop_event,
                             logger=logger,
                             search_api_key=BotConfig.TAVILY_API_KEY,
-                            permission_mode=permission_mode,
+                            permission_mode=_effective_perm,
                             hooks_config_path=hooks_cfg,
                         )
                     if standard_operation is not None:
@@ -1688,6 +1803,50 @@ async def _process_conversation_inner(update: Update, context: ContextTypes.DEFA
             agent_turn_history = next_history
             agent_turn_history.append(response.capture.message(response) if isinstance(response, native_tools.ModelReply)
                                       else {'role': 'assistant', 'content': response})
+
+    # 回合收尾：可选 Stop 生命周期 Hook 与可选后台自动记忆提炼（默认均关闭/无配置时零开销）
+    _stop_hooks_cfg = str(DATA_PATHS.root / 'hooks.json') if 'DATA_PATHS' in globals() else None
+    if (_stop_hooks_cfg and os.path.isfile(_stop_hooks_cfg)) or os.environ.get('XGENT_HOOKS_FILE'):
+        try:
+            from xgent_app.agent_hooks import run_lifecycle_hooks
+            await run_lifecycle_hooks(
+                'Stop',
+                {'event': 'Stop', 'conversation_id': cid, 'agent_mode': bool(agent_mode)},
+                config_path=_stop_hooks_cfg,
+            )
+        except Exception:
+            logger.debug('Stop hook execution error', exc_info=True)
+
+    if (
+        resume_state is None
+        and not is_stop_requested()
+        and conversation_knowledge_enabled()
+        and normalize_bool(UserDataManager.get('auto_memory_extract', False), False)
+        and prov_name and prov_data and model
+        and isinstance(response, str) and response.strip()
+    ):
+        _m_prov, _m_data, _m_model = ModelClient.resolve_role_provider_model('fast', prov_name, prov_data, model)
+        _mem_dir = _conversation_state_dir('memory', MEMORY_DIR)
+        _u_text, _a_text = str(text or ''), str(response or '')
+
+        async def _bg_extract_memory():
+            try:
+                from xgent_app.auto_memory import extract_and_store_turn_memories
+
+                async def _call_extractor(sys_p: str, hist: list):
+                    reply_txt, _err = await ModelClient.think_and_reply(
+                        _m_prov, get_next_api_key(_m_prov, _m_data['api_key']), _m_data['base_url'],
+                        _m_model, sys_p, hist, api_format=_m_data.get('api_format', 'openai'),
+                    )
+                    return reply_txt
+
+                saved = await extract_and_store_turn_memories(_mem_dir, _u_text, _a_text, llm_call=_call_extractor)
+                if saved:
+                    logger.info(f"Auto-memory extracted {len(saved)} durable fact(s)")
+            except Exception:
+                logger.debug('Background auto-memory extraction skipped', exc_info=True)
+
+        asyncio.create_task(_bg_extract_memory())
 
 
 async def persist_ask_answer(text, chat_id, generation, native_session=None, *, cancelled=False):

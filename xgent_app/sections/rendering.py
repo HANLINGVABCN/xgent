@@ -954,6 +954,40 @@ def _auto_retry_policy() -> Tuple[bool, int, str]:
     return enabled, attempts, keywords
 
 
+def _build_fallback_chain(prov_name: str, prov_data: Dict[str, Any], model: str) -> List[Tuple[str, Dict[str, Any], str]]:
+    """Build candidate (provider, data, model) list.
+
+    Strictly returns ONLY the primary model unless the user has explicitly
+    enabled ``model_auto_fallback_enabled`` in Settings (default OFF).
+    """
+    primary = (prov_name, prov_data, model)
+    if not normalize_bool(UserDataManager.get('model_auto_fallback_enabled', False), False):
+        return [primary]
+    providers = UserDataManager.get('providers', {}) or {}
+    if not isinstance(providers, dict):
+        return [primary]
+    chain: List[Tuple[str, Dict[str, Any], str]] = [primary]
+    seen = {(prov_name, model)}
+    for cand in ModelClient.resolve_model_candidates('chat', prov_name, model):
+        pair = (cand.provider, cand.model)
+        if pair in seen:
+            continue
+        cdata = providers.get(cand.provider)
+        if isinstance(cdata, dict) and cdata.get('base_url'):
+            chain.append((cand.provider, cdata, cand.model))
+            seen.add(pair)
+    return chain
+
+
+async def _notify_fallback_switch(msg: Any, stop_kb: Any, from_label: str, to_label: str) -> None:
+    if msg is None:
+        return
+    notice = f"⚠️ {from_label} 暂时不可用，已按备用链切换至 {to_label}…"
+    with contextlib.suppress(Exception):
+        with telegram_label(False), message_presentation({'kind': 'ai_reply', 'purpose': 'generation', 'transient': True}):
+            await safe_edit_text(msg, notice, reply_markup=stop_kb)
+
+
 def _reset_retry_attempt_state(usage_sink: List[Dict[str, int]], generated_reply: Optional[GeneratedMediaReply]) -> None:
     usage_sink.clear()
     response = native_tools.current_response()
@@ -1048,126 +1082,162 @@ async def send_streaming_response(update: Update, context: ContextTypes.DEFAULT_
         )
 
         retry_enabled, max_retries, retry_keywords = _auto_retry_policy()
+        fallback_chain = _build_fallback_chain(prov_name, prov_data, model)
+        cand_idx = 0
         stream_timed_out = False
-        for retry_attempt in range((max_retries if retry_enabled else 0) + 1):
-            stream_timed_out = False
-            retry_exc = None
-            stream_iter = ModelClient.think_and_reply_stream(
-                prov_name, get_next_api_key(prov_name, prov_data['api_key']), prov_data['base_url'],
-                model, system_prompt, history,
-                api_format=prov_data.get('api_format', 'openai'),
-                usage_sink=usage_sink,
-                trace_id=trace_id,
-                conversation_context=True,
-                thinking_sink=getattr(generated_reply, 'thinking', None),
-                media_sink=generated_reply.media_capture,
-            ).__aiter__()
-            stop_task = asyncio.create_task(stop_event.wait())
-            next_chunk_task = None
-            try:
-                while True:
-                    next_chunk_task = asyncio.create_task(stream_iter.__anext__())
-                    # 这个 wait 必须有超时：提供商建连后不发分片时 next_chunk_task 和
-                    # stop_task 都不会完成，没有 timeout 就永久阻塞，而此处持有全局
-                    # 对话锁，整个 bot 会对所有消息只回“仍在处理”。
-                    done, _pending = await asyncio.wait(
-                        {next_chunk_task, stop_task},
-                        return_when=asyncio.FIRST_COMPLETED,
-                        timeout=_stream_chunk_idle_timeout_seconds()
-                    )
-                    # 诊断日志：判断 asyncio.wait 是否响应了 stop_task 完成
-                    _stop_set = stop_event.is_set()
-                    _stop_in_done = stop_task in done
-                    if _stop_set and not _stop_in_done and not done:
-                        logger.warning(f"[停止诊断] BUG 信号: stop_event 已 set 但 asyncio.wait 超时未返回 stop_task, done 为空")
-                    elif _stop_set and not _stop_in_done:
-                        logger.warning(f"[停止诊断] 异常: stop_event 已 set 但 stop_task 不在 done 里, done={[type(t).__name__ for t in done]}")
-                    else:
-                        logger.info(f"[停止诊断] wait 返回: stop_set={_stop_set}, stop_in_done={_stop_in_done}, done_count={len(done)}")
+        while True:
+            prov_name, prov_data, model = fallback_chain[cand_idx]
+            if hasattr(generated_reply, 'provider'):
+                generated_reply.provider = prov_name
+            if hasattr(generated_reply, 'model'):
+                generated_reply.model = model
+            fallback_triggered = False
+            for retry_attempt in range((max_retries if retry_enabled else 0) + 1):
+                stream_timed_out = False
+                retry_exc = None
+                stream_iter = ModelClient.think_and_reply_stream(
+                    prov_name, get_next_api_key(prov_name, prov_data['api_key']), prov_data['base_url'],
+                    model, system_prompt, history,
+                    api_format=prov_data.get('api_format', 'openai'),
+                    usage_sink=usage_sink,
+                    trace_id=trace_id,
+                    conversation_context=True,
+                    thinking_sink=getattr(generated_reply, 'thinking', None),
+                    media_sink=generated_reply.media_capture,
+                ).__aiter__()
+                stop_task = asyncio.create_task(stop_event.wait())
+                next_chunk_task = None
+                try:
+                    while True:
+                        next_chunk_task = asyncio.create_task(stream_iter.__anext__())
+                        # 这个 wait 必须有超时：提供商建连后不发分片时 next_chunk_task 和
+                        # stop_task 都不会完成，没有 timeout 就永久阻塞，而此处持有全局
+                        # 对话锁，整个 bot 会对所有消息只回“仍在处理”。
+                        done, _pending = await asyncio.wait(
+                            {next_chunk_task, stop_task},
+                            return_when=asyncio.FIRST_COMPLETED,
+                            timeout=_stream_chunk_idle_timeout_seconds()
+                        )
+                        # 诊断日志：判断 asyncio.wait 是否响应了 stop_task 完成
+                        _stop_set = stop_event.is_set()
+                        _stop_in_done = stop_task in done
+                        if _stop_set and not _stop_in_done and not done:
+                            logger.warning(f"[停止诊断] BUG 信号: stop_event 已 set 但 asyncio.wait 超时未返回 stop_task, done 为空")
+                        elif _stop_set and not _stop_in_done:
+                            logger.warning(f"[停止诊断] 异常: stop_event 已 set 但 stop_task 不在 done 里, done={[type(t).__name__ for t in done]}")
+                        else:
+                            logger.info(f"[停止诊断] wait 返回: stop_set={_stop_set}, stop_in_done={_stop_in_done}, done_count={len(done)}")
 
-                    if not done:
-                        stream_timed_out = True
-                        break
+                        if not done:
+                            stream_timed_out = True
+                            break
 
-                    if stop_task in done and stop_event.is_set():
-                        stopped_by_user = True
-                        break
+                        if stop_task in done and stop_event.is_set():
+                            stopped_by_user = True
+                            break
 
-                    try:
-                        chunk = next_chunk_task.result()
-                    except StopAsyncIteration:
-                        break
-                    except Exception as exc:
-                        retry_exc = exc
-                        break
-                    finally:
-                        next_chunk_task = None
-
-                    raw_response_parts.append(chunk)
-                    if native_media_detected:
-                        continue
-
-                    detection_window = (media_detection_tail + chunk).lower()
-                    if contains_inline_generated_media(detection_window) or generated_reply.media_capture.parts:
-                        native_media_detected = True
-                        if renderer:
-                            await renderer.cancel()
-                            renderer.live_edit_enabled = False
                         try:
-                            await safe_edit_text(msg, "🖼️ 检测到模型返回了媒体内容，正在保存文件...", reply_markup=None)
-                        except Exception:
-                            pass
+                            chunk = next_chunk_task.result()
+                        except StopAsyncIteration:
+                            break
+                        except Exception as exc:
+                            retry_exc = exc
+                            break
+                        finally:
+                            next_chunk_task = None
+
+                        raw_response_parts.append(chunk)
+                        if native_media_detected:
+                            continue
+
+                        detection_window = (media_detection_tail + chunk).lower()
+                        if contains_inline_generated_media(detection_window) or generated_reply.media_capture.parts:
+                            native_media_detected = True
+                            if renderer:
+                                await renderer.cancel()
+                                renderer.live_edit_enabled = False
+                            try:
+                                await safe_edit_text(msg, "🖼️ 检测到模型返回了媒体内容，正在保存文件...", reply_markup=None)
+                            except Exception:
+                                pass
+                            continue
+
+                        await renderer.append(chunk)
+                        media_detection_tail = (media_detection_tail + chunk)[-64:]
+                finally:
+                    # A completed chunk belongs to this reply even if stop/cancel won the wait.
+                    await cancel_task_quietly(next_chunk_task, timeout=1.0)
+                    if next_chunk_task is not None and next_chunk_task.done() and not next_chunk_task.cancelled():
+                        with contextlib.suppress(Exception):
+                            raw_response_parts.append(next_chunk_task.result())
+                    await cancel_task_quietly(stop_task, timeout=0.2)
+                    aclose = getattr(stream_iter, 'aclose', None)
+                    if aclose is not None:
+                        close_task = asyncio.ensure_future(aclose())
+                        done, _pending = await asyncio.wait({close_task}, timeout=1.0)
+                        if close_task in done:
+                            _drain_task_result(close_task)
+                        else:
+                            await cancel_task_quietly(close_task, timeout=0.2)
+
+                no_output_yet = (
+                    not stopped_by_user
+                    and not stop_event.is_set()
+                    and not ''.join(raw_response_parts).strip()
+                    and not native_tools.has_calls()
+                    and not generated_reply.media_capture.parts
+                )
+                can_retry = retry_enabled and retry_attempt < max_retries and no_output_yet
+                if retry_exc is not None:
+                    matched = match_auto_retry_keyword(str(retry_exc), retry_keywords) if can_retry else None
+                    if matched:
+                        logger.warning(f"流式请求触发关键词自动重试 ({retry_attempt + 1}/{max_retries}, keyword={matched}): {retry_exc}")
+                        raw_response_parts.clear()
+                        _reset_retry_attempt_state(usage_sink, generated_reply)
+                        if not await _wait_before_auto_retry(msg, stop_kb, stop_event, retry_attempt, max_retries, matched):
+                            stopped_by_user = True
+                            break
                         continue
-
-                    await renderer.append(chunk)
-                    media_detection_tail = (media_detection_tail + chunk)[-64:]
-            finally:
-                # A completed chunk belongs to this reply even if stop/cancel won the wait.
-                await cancel_task_quietly(next_chunk_task, timeout=1.0)
-                if next_chunk_task is not None and next_chunk_task.done() and not next_chunk_task.cancelled():
-                    with contextlib.suppress(Exception):
-                        raw_response_parts.append(next_chunk_task.result())
-                await cancel_task_quietly(stop_task, timeout=0.2)
-                aclose = getattr(stream_iter, 'aclose', None)
-                if aclose is not None:
-                    close_task = asyncio.ensure_future(aclose())
-                    done, _pending = await asyncio.wait({close_task}, timeout=1.0)
-                    if close_task in done:
-                        _drain_task_result(close_task)
-                    else:
-                        await cancel_task_quietly(close_task, timeout=0.2)
-
-            can_retry = (
-                retry_enabled
-                and retry_attempt < max_retries
-                and not stopped_by_user
-                and not stop_event.is_set()
-                and not ''.join(raw_response_parts).strip()
-                and not native_tools.has_calls()
-                and not generated_reply.media_capture.parts
-            )
-            if retry_exc is not None:
-                matched = match_auto_retry_keyword(str(retry_exc), retry_keywords) if can_retry else None
-                if matched:
-                    logger.warning(f"流式请求触发关键词自动重试 ({retry_attempt + 1}/{max_retries}, keyword={matched}): {retry_exc}")
-                    raw_response_parts.clear()
-                    _reset_retry_attempt_state(usage_sink, generated_reply)
-                    if not await _wait_before_auto_retry(msg, stop_kb, stop_event, retry_attempt, max_retries, matched):
-                        stopped_by_user = True
+                    if no_output_yet and cand_idx + 1 < len(fallback_chain):
+                        from xgent_app.model_router import ModelTarget, get_model_router, is_transient_provider_error
+                        if is_transient_provider_error(retry_exc):
+                            get_model_router().mark_failure(ModelTarget(prov_name, model))
+                            next_p, _, next_m = fallback_chain[cand_idx + 1]
+                            logger.warning(f"流式主模型 {prov_name}/{model} 瞬时异常，按备用链切换至 {next_p}/{next_m}: {retry_exc}")
+                            raw_response_parts.clear()
+                            _reset_retry_attempt_state(usage_sink, generated_reply)
+                            await _notify_fallback_switch(msg, stop_kb, f"{prov_name}/{model}", f"{next_p}/{next_m}")
+                            cand_idx += 1
+                            fallback_triggered = True
+                            break
+                    raise retry_exc
+                if stream_timed_out:
+                    matched = match_auto_retry_keyword("timeout", retry_keywords) if can_retry else None
+                    if matched:
+                        logger.warning(f"流式请求超时触发自动重试 ({retry_attempt + 1}/{max_retries}, keyword={matched})")
+                        raw_response_parts.clear()
+                        _reset_retry_attempt_state(usage_sink, generated_reply)
+                        if not await _wait_before_auto_retry(msg, stop_kb, stop_event, retry_attempt, max_retries, matched):
+                            stopped_by_user = True
+                            break
+                        continue
+                    if no_output_yet and cand_idx + 1 < len(fallback_chain):
+                        from xgent_app.model_router import ModelTarget, get_model_router
+                        get_model_router().mark_failure(ModelTarget(prov_name, model))
+                        next_p, _, next_m = fallback_chain[cand_idx + 1]
+                        logger.warning(f"流式主模型 {prov_name}/{model} 首包超时，按备用链切换至 {next_p}/{next_m}")
+                        raw_response_parts.clear()
+                        _reset_retry_attempt_state(usage_sink, generated_reply)
+                        await _notify_fallback_switch(msg, stop_kb, f"{prov_name}/{model}", f"{next_p}/{next_m}")
+                        cand_idx += 1
+                        fallback_triggered = True
                         break
-                    continue
-                raise retry_exc
-            if stream_timed_out:
-                matched = match_auto_retry_keyword("timeout", retry_keywords) if can_retry else None
-                if matched:
-                    logger.warning(f"流式请求超时触发自动重试 ({retry_attempt + 1}/{max_retries}, keyword={matched})")
-                    raw_response_parts.clear()
-                    _reset_retry_attempt_state(usage_sink, generated_reply)
-                    if not await _wait_before_auto_retry(msg, stop_kb, stop_event, retry_attempt, max_retries, matched):
-                        stopped_by_user = True
-                        break
-                    continue
-            break
+                if len(fallback_chain) > 1 and not stopped_by_user:
+                    from xgent_app.model_router import ModelTarget, get_model_router
+                    get_model_router().mark_success(ModelTarget(prov_name, model))
+                break
+            if not fallback_triggered:
+                break
 
         if stopped_by_user:
             partial, media_artifacts = await generated_reply.prepare(
@@ -1446,111 +1516,147 @@ async def send_background_streaming_response(update: Update, context: ContextTyp
         )
 
         retry_enabled, max_retries, retry_keywords = _auto_retry_policy()
-        for retry_attempt in range((max_retries if retry_enabled else 0) + 1):
-            stream_timed_out = False
-            retry_exc = None
-            stream_iter = ModelClient.think_and_reply_stream(
-                prov_name, get_next_api_key(prov_name, prov_data['api_key']), prov_data['base_url'],
-                model, system_prompt, history,
-                api_format=prov_data.get('api_format', 'openai'),
-                usage_sink=usage_sink,
-                trace_id=trace_id,
-                conversation_context=True,
-                thinking_sink=getattr(generated_reply, 'thinking', None),
-                media_sink=generated_reply.media_capture,
-            ).__aiter__()
-            stop_task = asyncio.create_task(stop_event.wait())
-            next_chunk_task = None
-            try:
-                while True:
-                    next_chunk_task = asyncio.create_task(stream_iter.__anext__())
-                    # 复用流式的 idle 超时：两个分片间最长静默时间。
-                    done, _pending = await asyncio.wait(
-                        {next_chunk_task, stop_task},
-                        return_when=asyncio.FIRST_COMPLETED,
-                        timeout=_stream_chunk_idle_timeout_seconds()
-                    )
+        fallback_chain = _build_fallback_chain(prov_name, prov_data, model)
+        cand_idx = 0
+        while True:
+            prov_name, prov_data, model = fallback_chain[cand_idx]
+            if hasattr(generated_reply, 'provider'):
+                generated_reply.provider = prov_name
+            if hasattr(generated_reply, 'model'):
+                generated_reply.model = model
+            fallback_triggered = False
+            for retry_attempt in range((max_retries if retry_enabled else 0) + 1):
+                stream_timed_out = False
+                retry_exc = None
+                stream_iter = ModelClient.think_and_reply_stream(
+                    prov_name, get_next_api_key(prov_name, prov_data['api_key']), prov_data['base_url'],
+                    model, system_prompt, history,
+                    api_format=prov_data.get('api_format', 'openai'),
+                    usage_sink=usage_sink,
+                    trace_id=trace_id,
+                    conversation_context=True,
+                    thinking_sink=getattr(generated_reply, 'thinking', None),
+                    media_sink=generated_reply.media_capture,
+                ).__aiter__()
+                stop_task = asyncio.create_task(stop_event.wait())
+                next_chunk_task = None
+                try:
+                    while True:
+                        next_chunk_task = asyncio.create_task(stream_iter.__anext__())
+                        # 复用流式的 idle 超时：两个分片间最长静默时间。
+                        done, _pending = await asyncio.wait(
+                            {next_chunk_task, stop_task},
+                            return_when=asyncio.FIRST_COMPLETED,
+                            timeout=_stream_chunk_idle_timeout_seconds()
+                        )
 
-                    if not done:
-                        stream_timed_out = True
-                        break
+                        if not done:
+                            stream_timed_out = True
+                            break
 
-                    if stop_task in done and stop_event.is_set():
-                        stopped_by_user = True
-                        break
+                        if stop_task in done and stop_event.is_set():
+                            stopped_by_user = True
+                            break
 
-                    try:
-                        chunk = next_chunk_task.result()
-                    except StopAsyncIteration:
-                        break
-                    except Exception as exc:
-                        retry_exc = exc
-                        break
-                    finally:
-                        next_chunk_task = None
-
-                    raw_response_parts.append(chunk)
-
-                    # 周期性进度更新。safe_edit_text 内部对 RetryAfter 会 sleep+重试，
-                    # 即使被限流也只会让进度暂停几秒，不影响主流程。
-                    now = time.monotonic()
-                    if now - last_progress_at >= progress_interval:
-                        last_progress_at = now
-                        partial_len = len(''.join(raw_response_parts))
                         try:
-                            await safe_edit_text(
-                                msg,
-                                f"后台流式输出中... 已生成 {partial_len} 字",
-                                reply_markup=stop_kb
-                            )
-                        except Exception as e:
-                            logger.debug(f"进度更新失败（可忽略）: {e}")
-            finally:
-                await cancel_task_quietly(next_chunk_task, timeout=1.0)
-                if next_chunk_task is not None and next_chunk_task.done() and not next_chunk_task.cancelled():
-                    with contextlib.suppress(Exception):
-                        raw_response_parts.append(next_chunk_task.result())
-                await cancel_task_quietly(stop_task, timeout=0.2)
-                aclose = getattr(stream_iter, 'aclose', None)
-                if aclose is not None:
-                    close_task = asyncio.ensure_future(aclose())
-                    done, _pending = await asyncio.wait({close_task}, timeout=1.0)
-                    if close_task in done:
-                        _drain_task_result(close_task)
-                    else:
-                        await cancel_task_quietly(close_task, timeout=0.2)
+                            chunk = next_chunk_task.result()
+                        except StopAsyncIteration:
+                            break
+                        except Exception as exc:
+                            retry_exc = exc
+                            break
+                        finally:
+                            next_chunk_task = None
 
-            can_retry = (
-                retry_enabled
-                and retry_attempt < max_retries
-                and not stopped_by_user
-                and not stop_event.is_set()
-                and not ''.join(raw_response_parts).strip()
-                and not native_tools.has_calls()
-                and not generated_reply.media_capture.parts
-            )
-            if retry_exc is not None:
-                matched = match_auto_retry_keyword(str(retry_exc), retry_keywords) if can_retry else None
-                if matched:
-                    logger.warning(f"后台流式触发关键词自动重试 ({retry_attempt + 1}/{max_retries}, keyword={matched}): {retry_exc}")
-                    raw_response_parts.clear()
-                    _reset_retry_attempt_state(usage_sink, generated_reply)
-                    if not await _wait_before_auto_retry(msg, stop_kb, stop_event, retry_attempt, max_retries, matched):
-                        stopped_by_user = True
+                        raw_response_parts.append(chunk)
+
+                        # 周期性进度更新。safe_edit_text 内部对 RetryAfter 会 sleep+重试，
+                        # 即使被限流也只会让进度暂停几秒，不影响主流程。
+                        now = time.monotonic()
+                        if now - last_progress_at >= progress_interval:
+                            last_progress_at = now
+                            partial_len = len(''.join(raw_response_parts))
+                            try:
+                                await safe_edit_text(
+                                    msg,
+                                    f"后台流式输出中... 已生成 {partial_len} 字",
+                                    reply_markup=stop_kb
+                                )
+                            except Exception as e:
+                                logger.debug(f"进度更新失败（可忽略）: {e}")
+                finally:
+                    await cancel_task_quietly(next_chunk_task, timeout=1.0)
+                    if next_chunk_task is not None and next_chunk_task.done() and not next_chunk_task.cancelled():
+                        with contextlib.suppress(Exception):
+                            raw_response_parts.append(next_chunk_task.result())
+                    await cancel_task_quietly(stop_task, timeout=0.2)
+                    aclose = getattr(stream_iter, 'aclose', None)
+                    if aclose is not None:
+                        close_task = asyncio.ensure_future(aclose())
+                        done, _pending = await asyncio.wait({close_task}, timeout=1.0)
+                        if close_task in done:
+                            _drain_task_result(close_task)
+                        else:
+                            await cancel_task_quietly(close_task, timeout=0.2)
+
+                no_output_yet = (
+                    not stopped_by_user
+                    and not stop_event.is_set()
+                    and not ''.join(raw_response_parts).strip()
+                    and not native_tools.has_calls()
+                    and not generated_reply.media_capture.parts
+                )
+                can_retry = retry_enabled and retry_attempt < max_retries and no_output_yet
+                if retry_exc is not None:
+                    matched = match_auto_retry_keyword(str(retry_exc), retry_keywords) if can_retry else None
+                    if matched:
+                        logger.warning(f"后台流式触发关键词自动重试 ({retry_attempt + 1}/{max_retries}, keyword={matched}): {retry_exc}")
+                        raw_response_parts.clear()
+                        _reset_retry_attempt_state(usage_sink, generated_reply)
+                        if not await _wait_before_auto_retry(msg, stop_kb, stop_event, retry_attempt, max_retries, matched):
+                            stopped_by_user = True
+                            break
+                        continue
+                    if no_output_yet and cand_idx + 1 < len(fallback_chain):
+                        from xgent_app.model_router import ModelTarget, get_model_router, is_transient_provider_error
+                        if is_transient_provider_error(retry_exc):
+                            get_model_router().mark_failure(ModelTarget(prov_name, model))
+                            next_p, _, next_m = fallback_chain[cand_idx + 1]
+                            logger.warning(f"后台流式主模型 {prov_name}/{model} 异常，按备用链切换至 {next_p}/{next_m}: {retry_exc}")
+                            raw_response_parts.clear()
+                            _reset_retry_attempt_state(usage_sink, generated_reply)
+                            await _notify_fallback_switch(msg, stop_kb, f"{prov_name}/{model}", f"{next_p}/{next_m}")
+                            cand_idx += 1
+                            fallback_triggered = True
+                            break
+                    raise retry_exc
+                if stream_timed_out:
+                    matched = match_auto_retry_keyword("timeout", retry_keywords) if can_retry else None
+                    if matched:
+                        logger.warning(f"后台流式超时触发自动重试 ({retry_attempt + 1}/{max_retries}, keyword={matched})")
+                        raw_response_parts.clear()
+                        _reset_retry_attempt_state(usage_sink, generated_reply)
+                        if not await _wait_before_auto_retry(msg, stop_kb, stop_event, retry_attempt, max_retries, matched):
+                            stopped_by_user = True
+                            break
+                        continue
+                    if no_output_yet and cand_idx + 1 < len(fallback_chain):
+                        from xgent_app.model_router import ModelTarget, get_model_router
+                        get_model_router().mark_failure(ModelTarget(prov_name, model))
+                        next_p, _, next_m = fallback_chain[cand_idx + 1]
+                        logger.warning(f"后台流式主模型 {prov_name}/{model} 首包超时，按备用链切换至 {next_p}/{next_m}")
+                        raw_response_parts.clear()
+                        _reset_retry_attempt_state(usage_sink, generated_reply)
+                        await _notify_fallback_switch(msg, stop_kb, f"{prov_name}/{model}", f"{next_p}/{next_m}")
+                        cand_idx += 1
+                        fallback_triggered = True
                         break
-                    continue
-                raise retry_exc
-            if stream_timed_out:
-                matched = match_auto_retry_keyword("timeout", retry_keywords) if can_retry else None
-                if matched:
-                    logger.warning(f"后台流式超时触发自动重试 ({retry_attempt + 1}/{max_retries}, keyword={matched})")
-                    raw_response_parts.clear()
-                    _reset_retry_attempt_state(usage_sink, generated_reply)
-                    if not await _wait_before_auto_retry(msg, stop_kb, stop_event, retry_attempt, max_retries, matched):
-                        stopped_by_user = True
-                        break
-                    continue
-            break
+                if len(fallback_chain) > 1 and not stopped_by_user:
+                    from xgent_app.model_router import ModelTarget, get_model_router
+                    get_model_router().mark_success(ModelTarget(prov_name, model))
+                break
+            if not fallback_triggered:
+                break
 
         partial = ''.join(raw_response_parts).strip()
 
@@ -1807,153 +1913,199 @@ async def send_non_streaming_response(update: Update, context: ContextTypes.DEFA
         )
 
         retry_enabled, max_retries, retry_keywords = _auto_retry_policy()
+        fallback_chain = _build_fallback_chain(prov_name, prov_data, model)
+        cand_idx = 0
         response, error = "", None
-        for retry_attempt in range((max_retries if retry_enabled else 0) + 1):
-            response_task = asyncio.create_task(ModelClient.think_and_reply(
-                prov_name, get_next_api_key(prov_name, prov_data['api_key']), prov_data['base_url'],
-                model, system_prompt, history,
-                api_format=prov_data.get('api_format', 'openai'),
-                usage_sink=usage_sink,
-                trace_id=trace_id,
-                conversation_context=True,
-                thinking_sink=getattr(generated_reply, 'thinking', None),
-                media_sink=generated_reply.media_capture,
-            ))
-            stop_task = asyncio.create_task(stop_event.wait())
-            # 兜底硬上限必须加在这个 wait 上：模型无响应时 response_task 和
-            # stop_task 都不会完成，没有 timeout 就会永久阻塞在这里，界面
-            # 永远停在“非流式输出中...”。
-            done, pending = await asyncio.wait(
-                {response_task, stop_task},
-                return_when=asyncio.FIRST_COMPLETED,
-                timeout=_nonstream_hard_timeout_seconds(),
-            )
-            # 诊断日志：判断 asyncio.wait 是否响应了 stop_task 完成
-            _stop_set = stop_event.is_set()
-            _stop_in_done = stop_task in done
-            if _stop_set and not _stop_in_done and not done:
-                logger.warning(f"[停止诊断] 非流式 BUG 信号: stop_event 已 set 但 asyncio.wait 超时未返回 stop_task, done 为空")
-            elif _stop_set and not _stop_in_done:
-                logger.warning(f"[停止诊断] 非流式 异常: stop_event 已 set 但 stop_task 不在 done 里, done={[type(t).__name__ for t in done]}")
-            else:
-                logger.info(f"[停止诊断] 非流式 wait 返回: stop_set={_stop_set}, stop_in_done={_stop_in_done}, done_count={len(done)}")
-            if not done:
-                await cancel_task_quietly(response_task, timeout=1.0)
-                await cancel_task_quietly(stop_task, timeout=0.2)
-                if response_task.done() and not response_task.cancelled():
-                    response, error = response_task.result()
-                    if response and not error:
-                        await generated_reply.prepare(response)
-                matched = (
-                    match_auto_retry_keyword("timeout", retry_keywords)
-                    if retry_enabled and retry_attempt < max_retries and not stop_event.is_set()
-                    else None
+        while True:
+            prov_name, prov_data, model = fallback_chain[cand_idx]
+            if hasattr(generated_reply, 'provider'):
+                generated_reply.provider = prov_name
+            if hasattr(generated_reply, 'model'):
+                generated_reply.model = model
+            fallback_triggered = False
+            for retry_attempt in range((max_retries if retry_enabled else 0) + 1):
+                response_task = asyncio.create_task(ModelClient.think_and_reply(
+                    prov_name, get_next_api_key(prov_name, prov_data['api_key']), prov_data['base_url'],
+                    model, system_prompt, history,
+                    api_format=prov_data.get('api_format', 'openai'),
+                    usage_sink=usage_sink,
+                    trace_id=trace_id,
+                    conversation_context=True,
+                    thinking_sink=getattr(generated_reply, 'thinking', None),
+                    media_sink=generated_reply.media_capture,
+                ))
+                stop_task = asyncio.create_task(stop_event.wait())
+                # 兜底硬上限必须加在这个 wait 上：模型无响应时 response_task 和
+                # stop_task 都不会完成，没有 timeout 就会永久阻塞在这里，界面
+                # 永远停在“非流式输出中...”。
+                done, pending = await asyncio.wait(
+                    {response_task, stop_task},
+                    return_when=asyncio.FIRST_COMPLETED,
+                    timeout=_nonstream_hard_timeout_seconds(),
                 )
-                if matched:
-                    logger.warning(f"非流式超时触发自动重试 ({retry_attempt + 1}/{max_retries}, keyword={matched})")
-                    _reset_retry_attempt_state(usage_sink, generated_reply)
-                    if not await _wait_before_auto_retry(msg, stop_kb, stop_event, retry_attempt, max_retries, matched):
-                        try:
-                            await safe_edit_text(msg, "⏹️ 已停止。非流式请求已取消，未产生可保留的增量内容。", reply_markup=None)
-                        except Exception:
-                            pass
-                        if stopped_partial_sink is not None:
-                            stopped_partial_sink.append("")
-                        return None
-                    continue
-                waited = int(time.monotonic() - generation_started_at)
-                timeout_text = (
-                    f"⏱️ 等待模型回复超过 {waited} 秒仍无响应，已中断本次请求。\n"
-                    "可以直接重发这条消息；如果经常发生，可在"
-                    "「更多设置 → 超时」调整 AI 回复超时，或换一个提供商试试。"
-                )
-                write_model_trace("model_error", {
-                    "trace_id": trace_id,
-                    "provider": prov_name,
-                    "provider_format": prov_data.get('api_format', 'openai'),
-                    "model": model,
-                    "stream": False,
-                    "error": "non-stream hard timeout",
-                    "usage": usage_sink[0] if usage_sink else None,
-                    "elapsed_seconds": time.monotonic() - generation_started_at,
-                })
-                timeout_text = await GlobalRecorder.record_error(timeout_text, chat_id, source='model_timeout')
-                try:
-                    await finalize_reported_error(context, chat_id, msg, timeout_text)
-                except Exception:
-                    pass
-                return None
-            if stop_task in done and stop_event.is_set():
-                partial = ""
-                await cancel_task_quietly(response_task, timeout=1.0)
-                if response_task.done() and not response_task.cancelled():
-                    response, error = response_task.result()
-                    if response and not error:
-                        partial, _artifacts = await generated_reply.prepare(
-                            response, stopped=True,
-                        )
-                try:
-                    stop_text = (
-                        "⏹️ 已停止，已完成的内容已保留。" if partial else
-                        "⏹️ 已停止。非流式请求已取消，未产生可保留的增量内容。"
+                # 诊断日志：判断 asyncio.wait 是否响应了 stop_task 完成
+                _stop_set = stop_event.is_set()
+                _stop_in_done = stop_task in done
+                if _stop_set and not _stop_in_done and not done:
+                    logger.warning(f"[停止诊断] 非流式 BUG 信号: stop_event 已 set 但 asyncio.wait 超时未返回 stop_task, done 为空")
+                elif _stop_set and not _stop_in_done:
+                    logger.warning(f"[停止诊断] 非流式 异常: stop_event 已 set 但 stop_task 不在 done 里, done={[type(t).__name__ for t in done]}")
+                else:
+                    logger.info(f"[停止诊断] 非流式 wait 返回: stop_set={_stop_set}, stop_in_done={_stop_in_done}, done_count={len(done)}")
+                if not done:
+                    await cancel_task_quietly(response_task, timeout=1.0)
+                    await cancel_task_quietly(stop_task, timeout=0.2)
+                    if response_task.done() and not response_task.cancelled():
+                        response, error = response_task.result()
+                        if response and not error:
+                            await generated_reply.prepare(response)
+                    matched = (
+                        match_auto_retry_keyword("timeout", retry_keywords)
+                        if retry_enabled and retry_attempt < max_retries and not stop_event.is_set()
+                        else None
                     )
-                    await safe_edit_text(msg, stop_text, reply_markup=None)
-                except Exception:
-                    pass
-                write_model_trace("model_stopped", {
-                    "trace_id": trace_id,
-                    "provider": prov_name,
-                    "provider_format": prov_data.get('api_format', 'openai'),
-                    "model": model,
-                    "stream": False,
-                    "usage": usage_sink[0] if usage_sink else None,
-                    "elapsed_seconds": time.monotonic() - generation_started_at,
-                })
-                if stopped_partial_sink is not None:
-                    stopped_partial_sink.append(partial)
-                return None
+                    if matched:
+                        logger.warning(f"非流式超时触发自动重试 ({retry_attempt + 1}/{max_retries}, keyword={matched})")
+                        _reset_retry_attempt_state(usage_sink, generated_reply)
+                        if not await _wait_before_auto_retry(msg, stop_kb, stop_event, retry_attempt, max_retries, matched):
+                            try:
+                                await safe_edit_text(msg, "⏹️ 已停止。非流式请求已取消，未产生可保留的增量内容。", reply_markup=None)
+                            except Exception:
+                                pass
+                            if stopped_partial_sink is not None:
+                                stopped_partial_sink.append("")
+                            return None
+                        continue
+                    if not stop_event.is_set() and cand_idx + 1 < len(fallback_chain):
+                        from xgent_app.model_router import ModelTarget, get_model_router
+                        get_model_router().mark_failure(ModelTarget(prov_name, model))
+                        next_p, _, next_m = fallback_chain[cand_idx + 1]
+                        logger.warning(f"非流式主模型 {prov_name}/{model} 超时，按备用链切换至 {next_p}/{next_m}")
+                        _reset_retry_attempt_state(usage_sink, generated_reply)
+                        await _notify_fallback_switch(msg, stop_kb, f"{prov_name}/{model}", f"{next_p}/{next_m}")
+                        cand_idx += 1
+                        fallback_triggered = True
+                        break
+                    waited = int(time.monotonic() - generation_started_at)
+                    timeout_text = (
+                        f"⏱️ 等待模型回复超过 {waited} 秒仍无响应，已中断本次请求。\n"
+                        "可以直接重发这条消息；如果经常发生，可在"
+                        "「更多设置 → 超时」调整 AI 回复超时，或换一个提供商试试。"
+                    )
+                    write_model_trace("model_error", {
+                        "trace_id": trace_id,
+                        "provider": prov_name,
+                        "provider_format": prov_data.get('api_format', 'openai'),
+                        "model": model,
+                        "stream": False,
+                        "error": "non-stream hard timeout",
+                        "usage": usage_sink[0] if usage_sink else None,
+                        "elapsed_seconds": time.monotonic() - generation_started_at,
+                    })
+                    timeout_text = await GlobalRecorder.record_error(timeout_text, chat_id, source='model_timeout')
+                    try:
+                        await finalize_reported_error(context, chat_id, msg, timeout_text)
+                    except Exception:
+                        pass
+                    return None
+                if stop_task in done and stop_event.is_set():
+                    partial = ""
+                    await cancel_task_quietly(response_task, timeout=1.0)
+                    if response_task.done() and not response_task.cancelled():
+                        response, error = response_task.result()
+                        if response and not error:
+                            partial, _artifacts = await generated_reply.prepare(
+                                response, stopped=True,
+                            )
+                    try:
+                        stop_text = (
+                            "⏹️ 已停止，已完成的内容已保留。" if partial else
+                            "⏹️ 已停止。非流式请求已取消，未产生可保留的增量内容。"
+                        )
+                        await safe_edit_text(msg, stop_text, reply_markup=None)
+                    except Exception:
+                        pass
+                    write_model_trace("model_stopped", {
+                        "trace_id": trace_id,
+                        "provider": prov_name,
+                        "provider_format": prov_data.get('api_format', 'openai'),
+                        "model": model,
+                        "stream": False,
+                        "usage": usage_sink[0] if usage_sink else None,
+                        "elapsed_seconds": time.monotonic() - generation_started_at,
+                    })
+                    if stopped_partial_sink is not None:
+                        stopped_partial_sink.append(partial)
+                    return None
 
-            await cancel_task_quietly(stop_task, timeout=0.2)
-            try:
-                response, error = await response_task
-            except Exception as exc:
-                matched = (
-                    match_auto_retry_keyword(str(exc), retry_keywords)
-                    if retry_enabled and retry_attempt < max_retries and not stop_event.is_set()
-                    else None
-                )
-                if matched:
-                    logger.warning(f"非流式请求触发关键词自动重试 ({retry_attempt + 1}/{max_retries}, keyword={matched}): {exc}")
-                    _reset_retry_attempt_state(usage_sink, generated_reply)
-                    if not await _wait_before_auto_retry(msg, stop_kb, stop_event, retry_attempt, max_retries, matched):
-                        try:
-                            await safe_edit_text(msg, "⏹️ 已停止。非流式请求已取消，未产生可保留的增量内容。", reply_markup=None)
-                        except Exception:
-                            pass
-                        if stopped_partial_sink is not None:
-                            stopped_partial_sink.append("")
-                        return None
-                    continue
-                raise
-            if error:
-                matched = (
-                    match_auto_retry_keyword(str(error), retry_keywords)
-                    if retry_enabled and retry_attempt < max_retries and not stop_event.is_set()
-                    else None
-                )
-                if matched:
-                    logger.warning(f"非流式返回错误触发自动重试 ({retry_attempt + 1}/{max_retries}, keyword={matched}): {error}")
-                    _reset_retry_attempt_state(usage_sink, generated_reply)
-                    if not await _wait_before_auto_retry(msg, stop_kb, stop_event, retry_attempt, max_retries, matched):
-                        try:
-                            await safe_edit_text(msg, "⏹️ 已停止。非流式请求已取消，未产生可保留的增量内容。", reply_markup=None)
-                        except Exception:
-                            pass
-                        if stopped_partial_sink is not None:
-                            stopped_partial_sink.append("")
-                        return None
-                    continue
-            break
+                await cancel_task_quietly(stop_task, timeout=0.2)
+                try:
+                    response, error = await response_task
+                except Exception as exc:
+                    matched = (
+                        match_auto_retry_keyword(str(exc), retry_keywords)
+                        if retry_enabled and retry_attempt < max_retries and not stop_event.is_set()
+                        else None
+                    )
+                    if matched:
+                        logger.warning(f"非流式请求触发关键词自动重试 ({retry_attempt + 1}/{max_retries}, keyword={matched}): {exc}")
+                        _reset_retry_attempt_state(usage_sink, generated_reply)
+                        if not await _wait_before_auto_retry(msg, stop_kb, stop_event, retry_attempt, max_retries, matched):
+                            try:
+                                await safe_edit_text(msg, "⏹️ 已停止。非流式请求已取消，未产生可保留的增量内容。", reply_markup=None)
+                            except Exception:
+                                pass
+                            if stopped_partial_sink is not None:
+                                stopped_partial_sink.append("")
+                            return None
+                        continue
+                    if not stop_event.is_set() and cand_idx + 1 < len(fallback_chain):
+                        from xgent_app.model_router import ModelTarget, get_model_router, is_transient_provider_error
+                        if is_transient_provider_error(exc):
+                            get_model_router().mark_failure(ModelTarget(prov_name, model))
+                            next_p, _, next_m = fallback_chain[cand_idx + 1]
+                            logger.warning(f"非流式主模型 {prov_name}/{model} 异常，按备用链切换至 {next_p}/{next_m}: {exc}")
+                            _reset_retry_attempt_state(usage_sink, generated_reply)
+                            await _notify_fallback_switch(msg, stop_kb, f"{prov_name}/{model}", f"{next_p}/{next_m}")
+                            cand_idx += 1
+                            fallback_triggered = True
+                            break
+                    raise
+                if error:
+                    matched = (
+                        match_auto_retry_keyword(str(error), retry_keywords)
+                        if retry_enabled and retry_attempt < max_retries and not stop_event.is_set()
+                        else None
+                    )
+                    if matched:
+                        logger.warning(f"非流式返回错误触发自动重试 ({retry_attempt + 1}/{max_retries}, keyword={matched}): {error}")
+                        _reset_retry_attempt_state(usage_sink, generated_reply)
+                        if not await _wait_before_auto_retry(msg, stop_kb, stop_event, retry_attempt, max_retries, matched):
+                            try:
+                                await safe_edit_text(msg, "⏹️ 已停止。非流式请求已取消，未产生可保留的增量内容。", reply_markup=None)
+                            except Exception:
+                                pass
+                            if stopped_partial_sink is not None:
+                                stopped_partial_sink.append("")
+                            return None
+                        continue
+                    if not stop_event.is_set() and cand_idx + 1 < len(fallback_chain):
+                        from xgent_app.model_router import ModelTarget, get_model_router, is_transient_provider_error
+                        if is_transient_provider_error(error):
+                            get_model_router().mark_failure(ModelTarget(prov_name, model))
+                            next_p, _, next_m = fallback_chain[cand_idx + 1]
+                            logger.warning(f"非流式主模型 {prov_name}/{model} 返回错误，按备用链切换至 {next_p}/{next_m}: {error}")
+                            _reset_retry_attempt_state(usage_sink, generated_reply)
+                            await _notify_fallback_switch(msg, stop_kb, f"{prov_name}/{model}", f"{next_p}/{next_m}")
+                            cand_idx += 1
+                            fallback_triggered = True
+                            break
+                if not error and len(fallback_chain) > 1:
+                    from xgent_app.model_router import ModelTarget, get_model_router
+                    get_model_router().mark_success(ModelTarget(prov_name, model))
+                break
+            if not fallback_triggered:
+                break
         logger.info(
             f"Non-stream result ready: provider={prov_name}, model={model}, "
             f"api_format={prov_data.get('api_format', 'openai')}, "

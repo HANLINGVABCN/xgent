@@ -183,9 +183,26 @@ class KnowledgeDocuments:
         if len(raw) > MAX_DOCUMENT_BYTES:
             raise DocumentError('文件超过 2 MiB，请使用文件工具管理。', 413)
         content = _decode(raw)
-        parts = split_skill_text(content) if kind == 'skills' else {'summary':'', 'body':content}
-        result = {'path':logical,'filename':file.name,'name':file.stem,'revision':_revision(raw),
+        if kind == 'skills':
+            parts = split_skill_text(content)
+            is_standard = file.name == 'SKILL.md'
+            if not parts['summary']:
+                from .skill_standard import parse_skill_frontmatter
+                meta, fm_body = parse_skill_frontmatter(content)
+                if meta.get('description'):
+                    parts['summary'] = str(meta['description']).strip()
+                    if is_standard and fm_body:
+                        parts['body'] = fm_body
+                display_name = str(meta.get('name') or (file.parent.name if is_standard else file.stem)).strip()
+            else:
+                display_name = file.parent.name if is_standard else file.stem
+        else:
+            parts = {'summary': '', 'body': content}
+            is_standard = False
+            display_name = file.stem
+        result = {'path':logical,'filename':file.name,'name':display_name,'revision':_revision(raw),
                   'updated_at':info.st_mtime,'size':len(raw),
+                  'format':'standard' if is_standard else ('legacy' if kind=='skills' else 'text'),
                   'source':'private' if logical.startswith('private/') else 'public' if kind=='skills' else 'memory',
                   'summary':' '.join(parts['summary'].split())[:240], 'preview':' '.join(parts['body'].split())[:240]}
         if full:
@@ -221,6 +238,34 @@ class KnowledgeDocuments:
             os.close(fd)
             return self.read(kind, ('private/' if kind=='skills' else '') + name)
         raise DocumentError('同名空白文档过多，请先整理列表。', 409)
+
+    def create_standard_skill(self, slug: str):
+        raw_slug = str(slug or '').strip()
+        if not raw_slug or not re.fullmatch(r'[A-Za-z0-9_\u4e00-\u9fff][A-Za-z0-9_.\-\u4e00-\u9fff]{0,63}', raw_slug) or raw_slug in {'.', '..', 'script'}:
+            raise DocumentError('标准技能目录名只能包含字母、数字、中文、下划线或连字符，且不能为 script。')
+        root = Path(self.ns['SKILL_PRIVATE_DIR']).resolve()
+        root.mkdir(parents=True, exist_ok=True)
+        skill_dir = self._inside(root, root / raw_slug)
+        skill_md = self._inside(root, skill_dir / 'SKILL.md')
+        if skill_md.exists():
+            raise DocumentError(f'标准技能目录「{raw_slug}」已存在，未覆盖。', 409)
+        skill_dir.mkdir(parents=True, exist_ok=True)
+        (skill_dir / 'scripts').mkdir(exist_ok=True)
+        template = (
+            f"---\n"
+            f"name: {raw_slug}\n"
+            f"description: 在此填写简短触发条件与用途说明\n"
+            f"version: 1.0.0\n"
+            f"---\n\n"
+            f"# {raw_slug}\n\n"
+            f"在此编写详细操作步骤；配套脚本可放在同目录 `scripts/` 下。\n"
+        )
+        fd = os.open(skill_md, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            os.write(fd, template.encode('utf-8'))
+        finally:
+            os.close(fd)
+        return self.read('skills', f'private/{raw_slug}/SKILL.md')
 
     def _checked(self, kind, logical, revision):
         root, file = self.resolve(kind, logical, writable=True)

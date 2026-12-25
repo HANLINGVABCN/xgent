@@ -272,6 +272,7 @@ def build_application() -> Any:
         ("mcp", cmd_mcp_menu),
         ("stream", cmd_toggle_stream),
         ("skills", cmd_skills_menu),
+        ("skill", cmd_skill_load),
         ("status", cmd_show_info),
         ("export", cmd_export_all),
         ("stats", cmd_token_stats),

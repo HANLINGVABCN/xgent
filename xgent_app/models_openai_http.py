@@ -299,6 +299,12 @@ class OpenAICompatibleHttpMixin:
         if cls._is_thinking_rejection(lowered):
             if cls._strip_thinking_params(body, thinking_params, prov_name, model):
                 return True
+        if "prompt_cache_key" in body and ("prompt_cache_key" in lowered or ("unknown" in lowered and "cache" in lowered)):
+            body.pop("prompt_cache_key", None)
+            if prov_name and hasattr(cls, "_openai_cache_key_unsupported"):
+                cls._openai_cache_key_unsupported.add(cls._thinking_reject_key(prov_name, model))
+            logger.info(f"Provider {prov_name or '?'} / {model} 不支持 prompt_cache_key，已移除重试并记住该组合")
+            return True
         return False
 
     @classmethod
@@ -325,6 +331,8 @@ class OpenAICompatibleHttpMixin:
             "stream": False,
         }
         cls._apply_openai_chat_params(body, model, max_tokens)
+        if hasattr(cls, "_maybe_apply_openai_prompt_cache"):
+            cls._maybe_apply_openai_prompt_cache(body, prov_name, model, system_prompt)
         thinking_params = cls._build_thinking_params(
             'openai_compatible', model, base_url, prov_name
         )
@@ -440,6 +448,8 @@ class OpenAICompatibleHttpMixin:
             "stream": True,
         }
         cls._apply_openai_chat_params(body, model, max_tokens)
+        if hasattr(cls, "_maybe_apply_openai_prompt_cache"):
+            cls._maybe_apply_openai_prompt_cache(body, prov_name, model, system_prompt)
         thinking_params = cls._build_thinking_params(
             'openai_compatible', model, base_url, prov_name
         )

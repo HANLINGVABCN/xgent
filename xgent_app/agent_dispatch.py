@@ -260,6 +260,8 @@ async def _dispatch_inner(
                 value=str(args.get("value") or ""),
                 wait_ms=int(args.get("wait_ms") or 1000),
                 screenshot_dir=work_dir / "workspace",
+                session_id=args.get("session_id"),
+                keep_session=bool(args.get("keep_session", False)),
             )
             return normalize_browse_result(raw_res)
         except Exception as exc:

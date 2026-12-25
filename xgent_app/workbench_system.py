@@ -35,7 +35,7 @@ class WorkbenchSystemMixin:
                     if not math.isfinite(number) or number < 0: raise WorkbenchError('价格必须是非负有限数值')
         if key == 'model_merge_map' and (not isinstance(value, dict) or any(not isinstance(v, list) or not all(isinstance(x,str) for x in v) for v in value.values())):
             raise WorkbenchError('模型合并规则格式不正确')
-        if key in {'global_depth','stream_timeout','agent_command_timeout','agent_max_iterations','auto_retry_max_attempts','idle_message_interval','smart_match_threshold'}:
+        if key in {'global_depth','stream_timeout','agent_command_timeout','agent_max_iterations','auto_retry_max_attempts','idle_message_interval','smart_match_threshold','memory_hot_budget_chars','mcp_deferred_threshold'}:
             number = float(value)
             if not math.isfinite(number) or number < 0 or int(number) != number:
                 raise WorkbenchError('请输入非负整数')

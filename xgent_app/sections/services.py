@@ -874,11 +874,17 @@ def clear_all_memory() -> int:
 
 
 def build_memory_prompt_section() -> str:
-    """按热记忆预算注入核心长期记忆，避免无上限堆叠破坏 Prompt Cache。"""
+    """注入用户长期记忆。
+
+    默认关闭热记忆预算裁剪（memory_budget_enabled=False），全量注入全部已有
+    memory/*.txt 与结构化记忆，确保已有实例（如多份核心规则/人设记忆）零丢失；
+    用户在设置中手动开启裁剪后，按 memory_hot_budget_chars 限额注入并提示按需调用 memory_search。
+    """
     if not conversation_knowledge_enabled():
         return ''
     memory_dir = _conversation_state_dir('memory', MEMORY_DIR)
     from xgent_app.memory_store import DEFAULT_HOT_MEMORY_BUDGET_CHARS, MemoryStore
+    budget_enabled = normalize_bool(UserDataManager.get('memory_budget_enabled', False), False)
     budget = UserDataManager.get('memory_hot_budget_chars', DEFAULT_HOT_MEMORY_BUDGET_CHARS)
     try:
         budget_int = max(200, int(budget))
@@ -887,7 +893,7 @@ def build_memory_prompt_section() -> str:
     store = MemoryStore(memory_dir)
     if not os.path.isdir(memory_dir) and not store.db_path.is_file():
         return ''
-    return store.render_hot_memory_prompt(budget_chars=budget_int)
+    return store.render_hot_memory_prompt(budget_chars=budget_int, budget_enabled=budget_enabled)
 
 
 def build_conversation_system_prompt(agent_mode: bool, *, notification_only: bool = False) -> str:

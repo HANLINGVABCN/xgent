@@ -12,7 +12,14 @@ window.addEventListener('xgent-response-mode-state',event=>{
 function settingRow([key,label,type,wide],settings,notes){
   const control=type==='bool'?check(label,key,settings.values[key]):type==='select'?select(label,key,settings.options[key],settings.values[key]):field(label,key,settings.values[key],type);
   const input=control.querySelector('input,select');
-  if(type==='number'&&input){input.min=(key==='global_depth'||key==='auto_retry_max_attempts')?'1':'0';input.step='1';if(key==='smart_match_threshold')input.max='100';if(key==='auto_retry_max_attempts')input.max='20';}
+  if(type==='number'&&input){
+    input.min=(key==='global_depth'||key==='auto_retry_max_attempts')?'1':key==='memory_hot_budget_chars'?'200':'0';
+    input.step='1';
+    if(key==='smart_match_threshold')input.max='100';
+    if(key==='auto_retry_max_attempts')input.max='20';
+    if(key==='memory_hot_budget_chars')input.max='50000';
+    if(key==='mcp_deferred_threshold')input.max='500';
+  }
   if(key==='auto_retry_keywords'&&input)input.placeholder='429, 502, 503, RESOURCE_EXHAUSTED';
   return el('div',{class:'v3-row'+(wide?' is-stacked':'')},
     el('div',{class:'v3-row-info'},el('span',{class:'v3-row-title'},label),el('p',{class:'v3-row-desc'},notes[key])),
@@ -141,24 +148,68 @@ export async function settingsView({logout,boot,state,render,dialog,closeDialog,
 
   /* ===== 2. 模型与智能（对话 / Agent / 共享记忆） ===== */
   if(tab==='conversation'||tab==='agent'){
-    const notes={"response_mode":"三端共用流式开关；非流式等待完整结果。","thinking_level":"选择模型思考深度；随模型能力生效。","text_stitch_mode":"控制连续回复的拼接方式。","global_depth":"参与后续请求的历史深度，不删记录。","stream_timeout":"等待回复超时秒数；0 为自动策略。","auto_retry_enabled":"尚未产出正文前命中下方关键词时自动退避重试。","auto_retry_max_attempts":"单次请求最多自动重试次数（1–20）。","auto_retry_keywords":"逗号或换行分隔，大小写不敏感。如 429, 502, 503, RESOURCE_EXHAUSTED。","agent_mode":"允许 Agent 按现有权限执行工具。","agent_call_mode":"Tool call / 正则围栏；下一次新请求生效。","agent_max_iterations":"单轮请求允许的最大 Agent 迭代次数。","agent_command_timeout":"单条命令等待超时时间（秒）。","smart_match_threshold":"命令智能匹配阈值，范围 0–100%。","idle_message_interval":"空闲状态提示的间隔时间（秒）。"};
+    const bwrapNote=settings.values.bwrap_available?'当前宿主机已检测到 bubblewrap (bwrap)，可按需开启隔离。':'当前宿主机未检测到 bubblewrap (bwrap)；非严格模式下将自动回退普通执行。';
+    const notes={
+      "response_mode":"三端共用流式开关；非流式等待完整结果。",
+      "thinking_level":"选择模型思考深度；随模型能力生效。",
+      "text_stitch_mode":"控制连续回复的拼接方式。",
+      "global_depth":"参与后续请求的历史深度，不删记录。",
+      "stream_timeout":"等待回复超时秒数；0 为自动策略。",
+      "auto_retry_enabled":"尚未产出正文前命中下方关键词时自动退避重试。",
+      "auto_retry_max_attempts":"单次请求最多自动重试次数（1–20）。",
+      "auto_retry_keywords":"逗号或换行分隔，大小写不敏感。如 429, 502, 503, RESOURCE_EXHAUSTED。",
+      "auto_micro_compact":"默认关闭。开启后在接近上下文窗口 72% 时零模型开销折叠早期超大工具输出（保留原输出文件路径与近期轮次）。",
+      "auto_full_compress":"默认关闭。开启后在接近模型窗口 85% 时自动静默摘要压缩上下文并续接；关闭时永不私自触发压缩。",
+      "openai_prompt_cache":"默认关闭。开启后向 OpenAI Chat Completions 附加稳定 prompt_cache_key（不支持的代理会自动剥离重试）。",
+      "memory_budget_enabled":"默认关闭（全量注入全部已有 memory/*.txt 与结构化记忆，零丢失）。仅在记忆极多需省 Token 时手动开启上限裁剪。",
+      "memory_hot_budget_chars":"仅在开启「热记忆字符上限裁剪」后生效（200–50000 字符），超出条目自动转为按需 memory_search 检索。",
+      "auto_memory_extract":"默认关闭。开启后每轮对话结束将在后台静默提炼长期偏好写入结构化记忆（自动过滤密钥）。",
+      "agent_mode":"允许 Agent 按现有权限执行工具。",
+      "agent_call_mode":"Tool call / 正则围栏；下一次新请求生效。",
+      "agent_max_iterations":"单轮请求允许的最大 Agent 迭代次数。",
+      "agent_command_timeout":"单条命令等待超时时间（秒）。",
+      "smart_match_threshold":"命令智能匹配阈值，范围 0–100%。",
+      "idle_message_interval":"空闲状态提示的间隔时间（秒）。",
+      "agent_permission_mode":"全自动沿用原有行为；选择「写入与命令需人工确认」将在高危/写操作前弹出交互确认；选择「仅允许只读」将拦截所有写与命令。",
+      "sandbox_mode":"默认关闭。开启后通过 Linux bubblewrap (bwrap) 将系统根目录只读挂载、仅放开工作区可写。"+bwrapNote,
+      "sandbox_strict":"默认关闭。开启后若选择了 bwrap 沙箱但系统缺少 bwrap 程序，将直接拒绝裸执行。",
+      "parallel_read_tools":"同轮连续多个只读工具（read/search/grep/memory_search/load_skill 等）自动并发执行，写操作串行隔离。",
+      "mcp_deferred_threshold":"已接入 MCP 工具超过该数量时自动启用延迟检索（mcp_search_tools + mcp_call_tool）节省 Token；填 0 表示关闭延迟加载。",
+    };
     const g1=tab==='agent'
       ?[['agent_mode','Agent 模式','bool'],['agent_call_mode','工具调用方式','select'],['agent_max_iterations','最大迭代次数','number']]
       :[['response_mode','回复方式','select'],['thinking_level','思考深度','select'],['text_stitch_mode','文本拼接方式','select'],['global_depth','记忆深度','number'],['stream_timeout','流式超时（秒）','number']];
     const g2=tab==='agent'
       ?[['agent_command_timeout','命令等待时间（秒）','number'],['smart_match_threshold','智能匹配阈值','number'],['idle_message_interval','空闲提示间隔（秒）','number']]
       :[['auto_retry_enabled','报错自动重试','bool'],['auto_retry_max_attempts','自动重试次数','number'],['auto_retry_keywords','触发重试的报错关键词','text',true]];
-    const fields=[...g1,...g2];
+    const g3=tab==='agent'
+      ?[['agent_permission_mode','工具权限分级','select'],['sandbox_mode','Linux bwrap 沙箱','select'],['sandbox_strict','缺少 bwrap 时拒绝裸执行','bool'],['parallel_read_tools','只读工具并发执行','bool'],['mcp_deferred_threshold','MCP 延迟加载阈值','number']]
+      :[['auto_micro_compact','自动微压缩旧工具输出','bool'],['auto_full_compress','超限自动全量压缩','bool'],['openai_prompt_cache','OpenAI 前缀缓存键','bool']];
+    const g4=tab==='conversation'
+      ?[['memory_budget_enabled','热记忆字符上限裁剪','bool'],['memory_hot_budget_chars','热记忆注入上限（字符）','number'],['auto_memory_extract','回合后自动提炼记忆','bool']]
+      :[];
+    const fields=[...g1,...g2,...g3,...g4];
     const form=el('form',{class:'v3-stack'});
     const feedback=el('div');
-    form.append(
-      sheetSection(tab==='agent'?'执行控制':'回复与上下文',null,...g1.map(s=>settingRow(s,settings,notes))),
-      sheetSection(tab==='agent'?'超时与匹配':'报错自动重试',null,...g2.map(s=>settingRow(s,settings,notes)),
-        el('div',{class:'v3-sheet-foot'},
-          el('p',{class:'wb-note'},'保存后立即生效，不会中断正在执行的任务。'),
-          el('button',{type:'submit',class:'wb-btn primary'},'保存设置'))),
-      feedback
-    );
+    const saveFoot=el('div',{class:'v3-sheet-foot'},
+      el('p',{class:'wb-note'},'保存后立即生效，不会中断正在执行的任务；所有自动切换/自动压缩/自动提炼均默认关闭。'),
+      el('button',{type:'submit',class:'wb-btn primary'},'保存设置'));
+    if(tab==='agent'){
+      form.append(
+        sheetSection('执行控制',null,...g1.map(s=>settingRow(s,settings,notes))),
+        sheetSection('超时与匹配',null,...g2.map(s=>settingRow(s,settings,notes))),
+        sheetSection('权限分级、沙箱与并发控制','按需开启人工审批（HITL）或 Linux bwrap 隔离，默认保持原有全自动行为。',...g3.map(s=>settingRow(s,settings,notes)),saveFoot),
+        feedback
+      );
+    }else{
+      form.append(
+        sheetSection('回复与上下文',null,...g1.map(s=>settingRow(s,settings,notes))),
+        sheetSection('报错自动重试',null,...g2.map(s=>settingRow(s,settings,notes))),
+        sheetSection('上下文压缩与缓存（默认关闭）','全部由你手动决定是否开启；关闭状态绝不会自动裁剪或自动压缩你的上下文。',...g3.map(s=>settingRow(s,settings,notes))),
+        sheetSection('长期记忆控制（默认全量保留）','原有 memory/*.txt 文件保持原样不改动，默认全量注入不裁剪；按需可开启上限或自动提炼。',...g4.map(s=>settingRow(s,settings,notes)),saveFoot),
+        feedback
+      );
+    }
     const responseSelect=form.querySelector('select[name="response_mode"]');
     if(responseSelect){responseSelect.dataset.savedMode=responseSelect.value;responseSelect.setAttribute('aria-label','回复方式');}
     if(tab==='conversation'){
@@ -172,6 +223,18 @@ export async function settingsView({logout,boot,state,render,dialog,closeDialog,
       };
       retryToggle?.addEventListener('change',syncRetryRows);
       syncRetryRows();
+      const budgetToggle=form.querySelector('input[name="memory_budget_enabled"]');
+      const budgetRow=form.querySelector('[name="memory_hot_budget_chars"]')?.closest('.v3-row');
+      const syncBudgetRow=()=>{budgetRow?.classList.toggle('is-muted',!(budgetToggle&&budgetToggle.checked));};
+      budgetToggle?.addEventListener('change',syncBudgetRow);
+      syncBudgetRow();
+    }
+    if(tab==='agent'){
+      const sbSelect=form.querySelector('select[name="sandbox_mode"]');
+      const strictRow=form.querySelector('[name="sandbox_strict"]')?.closest('.v3-row');
+      const syncSandboxRow=()=>{strictRow?.classList.toggle('is-muted',(sbSelect?.value||'off')==='off');};
+      sbSelect?.addEventListener('change',syncSandboxRow);
+      syncSandboxRow();
     }
     form.addEventListener('input',()=>feedback.replaceChildren());
     form.addEventListener('change',()=>feedback.replaceChildren());

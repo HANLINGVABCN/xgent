@@ -377,10 +377,16 @@ class Workbench(
             operations = {'conversations': self.conversations, 'conversations/delete_info': self.conversation_delete_info, 'conversations/search': self.search_conversations, 'conversation-usage': self.conversation_usage, 'bootstrap': self.bootstrap, 'history': self.history, 'search': self.search,
                           'tasks': self.tasks, 'artifacts': self.artifacts, 'providers': self.providers,
                           'mcp': self.mcp_servers, 'prompts': self.prompts, 'tools': self.tools_catalog,
-                          'skills': self.skills, 'memories': self.memories, 'usage': self.usage, 'usage/records': self.usage_records, 'usage/export': self.export_usage_csv,
+                          'skills': self.skills, 'memories': self.memories, 'memories/structured': self.structured_memories,
+                          'usage': self.usage, 'usage/records': self.usage_records, 'usage/export': self.export_usage_csv,
                           'artifacts/preview': self.artifact_preview, 'artifacts/cover': self.artifact_cover, 'settings/blacklist': self.blacklist, 'settings': self.read_settings, 'system/logs': self.system_logs}
         else:
-            operations = {**{f'{kind}/{action}': self.document_action for kind in ('skills','memories') for action in ('create','update','rename','delete')}, **{f'conversations/{action}': self.conversation_action for action in ('create','create_child','switch','rename','archive','restore','reset_context','delete')},
+            operations = {**{f'{kind}/{action}': self.document_action for kind in ('skills','memories') for action in ('create','update','rename','delete')},
+                          'skills/create_standard': self.create_standard_skill,
+                          'memories/structured_upsert': self.structured_memory_upsert,
+                          'memories/structured_update': self.structured_memory_update,
+                          'memories/structured_delete': self.structured_memory_delete,
+                          **{f'conversations/{action}': self.conversation_action for action in ('create','create_child','switch','rename','archive','restore','reset_context','delete')},
                           'tasks/create': self.create_task, 'tasks/cancel': self.cancel_tasks,
                           'tasks/pause': self.pause_task, 'tasks/resume': self.resume_task,
                           'tasks/run-now': self.run_task_now,
@@ -707,6 +713,82 @@ class Workbench(
         if selected:
             return await asyncio.to_thread(store.read, 'memories', selected)
         return {'items':await asyncio.to_thread(store.list, 'memories'), 'shared':True}
+
+    def _memory_store(self):
+        from .memory_store import MemoryStore
+        mem_dir = self.ns['_conversation_state_dir']('memory', self.ns['MEMORY_DIR']) if '_conversation_state_dir' in self.ns else self.ns['MEMORY_DIR']
+        return MemoryStore(mem_dir)
+
+    async def structured_memories(self, data):
+        store = self._memory_store()
+        q = str(data.get('q') or '').strip()
+        scope = str(data.get('scope') or '').strip() or None
+        items = await asyncio.to_thread(
+            (lambda: store.search_memories(q, scope=scope, limit=100, touch=False))
+            if q else
+            (lambda: store.list_memories(scope=scope, limit=200))
+        )
+        return {'items': [it.to_dict() for it in items]}
+
+    async def structured_memory_upsert(self, data):
+        store = self._memory_store()
+        try:
+            action, item = await asyncio.to_thread(
+                store.upsert_memory,
+                str(data.get('content') or ''),
+                key=data.get('key'),
+                scope=str(data.get('scope') or 'global'),
+                tags=data.get('tags') if isinstance(data.get('tags'), list) else None,
+                pinned=bool(data.get('pinned', False)),
+                importance=int(data.get('importance') or 3),
+                ttl_seconds=data.get('ttl_seconds'),
+            )
+        except ValueError as exc:
+            raise WorkbenchError(str(exc), 400) from exc
+        return {'ok': True, 'action': action, 'item': item.to_dict()}
+
+    async def structured_memory_update(self, data):
+        store = self._memory_store()
+        ident = str(data.get('id') or data.get('identifier') or '').strip()
+        if not ident:
+            raise WorkbenchError('缺少记忆 ID', 400)
+        try:
+            item = await asyncio.to_thread(
+                store.update_memory_meta,
+                ident,
+                pinned=data.get('pinned') if 'pinned' in data else None,
+                importance=int(data['importance']) if data.get('importance') is not None else None,
+                scope=data.get('scope') if 'scope' in data else None,
+                content=data.get('content') if 'content' in data else None,
+                tags=data.get('tags') if isinstance(data.get('tags'), list) else None,
+            )
+        except ValueError as exc:
+            raise WorkbenchError(str(exc), 400) from exc
+        if item is None:
+            raise WorkbenchError('记忆不存在', 404)
+        return {'ok': True, 'item': item.to_dict()}
+
+    async def structured_memory_delete(self, data):
+        if data.get('confirm') is not True:
+            raise WorkbenchError('删除记忆需要确认', 400)
+        store = self._memory_store()
+        ident = str(data.get('id') or data.get('identifier') or '').strip()
+        removed = await asyncio.to_thread(store.delete_memory, ident)
+        if removed is None:
+            raise WorkbenchError('记忆不存在', 404)
+        return {'ok': True, 'deleted': removed.to_dict()}
+
+    async def create_standard_skill(self, data):
+        db = await self.db()
+        store = self._documents()
+        slug = str(data.get('slug') or '').strip()
+        async with document_operation(db.db_path):
+            item = await asyncio.to_thread(store.create_standard_skill, slug)
+            try:
+                await self.ns['save_skill_state'](item['path'], 'disabled')
+            except Exception:
+                pass
+            return {'ok': True, 'item': self._skill_record(item)}
 
     async def document_action(self, data):
         db = await self.db()

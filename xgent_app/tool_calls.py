@@ -136,14 +136,16 @@ _tool('recall_history', '跨会话全文检索历史对话片段（情景记忆�
 _tool('load_skill', '按名称或路径一次性加载完整技能文档（兼容标准 SKILL.md 与旧版 .md）及配套脚本清单。',
       {'name': _text('技能名称、目录名或相对路径')},
       ['name'])
-_tool('browse_web', '使用隔离的无头浏览器访问 JS 渲染/SPA 网页，支持读取可见文本、链接、点击、填写与截图（禁止访问内网 IP）。',
-      {'url': _text('目标 http:// 或 https:// 网址'),
-       'action': {'type': 'string', 'enum': ['goto', 'snapshot', 'click', 'fill', 'wait', 'screenshot'],
-                  'description': '操作类型，默认 goto'},
+_tool('browse_web', '使用隔离的无头浏览器访问 JS 渲染/SPA 网页，支持读取可见文本、链接、点击、填写、截图与持久化会话（传 keep_session/session_id 跨步复用状态，禁止访问内网 IP）。',
+      {'url': _text('目标 http:// 或 https:// 网址（复用已有 session_id 或 action=close 时可省略）'),
+       'action': {'type': 'string', 'enum': ['goto', 'snapshot', 'click', 'fill', 'wait', 'screenshot', 'close'],
+                  'description': '操作类型，默认 goto；close 关闭会话'},
        'selector': _text('click/fill/wait 可选 CSS 选择器'),
        'value': _text('fill 操作要填入的文本'),
-       'wait_ms': {'type': 'integer', 'minimum': 100, 'maximum': 20000, 'description': '等待毫秒数'}},
-      ['url'])
+       'wait_ms': {'type': 'integer', 'minimum': 100, 'maximum': 20000, 'description': '等待毫秒数'},
+       'session_id': _text('可选持久化浏览器会话 ID，用于跨轮复用页面与 Cookie'),
+       'keep_session': {'type': 'boolean', 'description': '设为 true 时保留浏览器会话并返回 session_id'}},
+      [])
 _tool('mcp_search', '当 MCP 工具较多采用延迟加载时，按关键词或服务器名检索可用 MCP 工具及其参数定义。',
       {'query': _text('工具名称或功能关键词；留空列出工具摘要'),
        'server': _text('可选限定 MCP 服务器名'),
@@ -171,10 +173,13 @@ def _active_mcp_tools(session=None):
 
 
 def definitions(provider, session=None):
-    from .mcp_deferred import should_defer_mcp_tools
+    from .mcp_deferred import DEFAULT_MCP_DEFERRED_THRESHOLD, should_defer_mcp_tools
     mcp_tools = _active_mcp_tools(session)
-    deferred = should_defer_mcp_tools(mcp_tools)
     target_session = session if session is not None else current_session()
+    threshold = getattr(target_session, 'mcp_deferred_threshold', None)
+    if threshold is None:
+        threshold = DEFAULT_MCP_DEFERRED_THRESHOLD
+    deferred = should_defer_mcp_tools(mcp_tools, threshold=int(threshold))
     activated = getattr(target_session, 'activated_mcp_tools', None) or set()
 
     values = [{'name': name, 'description': item['description'], 'parameters': copy.deepcopy(item['parameters'])}
@@ -233,10 +238,14 @@ def validate_arguments(name, arguments, session=None):
             raise AttachmentContextError('工具 search_files 必须提供 pattern 或 query；未执行。')
     if name == 'browse_web':
         from urllib.parse import urlsplit
-        url = str(arguments.get('url') or '')
-        parsed = urlsplit(url)
-        if '\n' in url or '\r' in url or parsed.scheme not in {'http', 'https'} or not parsed.netloc:
-            raise AttachmentContextError('browse_web 网址无效；未执行。')
+        action = str(arguments.get('action') or 'goto').strip().lower()
+        url = str(arguments.get('url') or '').strip()
+        if url:
+            parsed = urlsplit(url)
+            if '\n' in url or '\r' in url or parsed.scheme not in {'http', 'https'} or not parsed.netloc:
+                raise AttachmentContextError('browse_web 网址无效；未执行。')
+        elif action != 'close' and not str(arguments.get('session_id') or '').strip():
+            raise AttachmentContextError('browse_web 必须提供 url 或已有 session_id；未执行。')
     if name == 'fetch_urls':
         from urllib.parse import urlsplit
         for url in arguments['urls']:

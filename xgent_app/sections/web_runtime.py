@@ -15,6 +15,13 @@ WEB_EDITABLE_SETTINGS = {
     'auto_retry_enabled', 'auto_retry_max_attempts', 'auto_retry_keywords',
     'disabled_skills', 'hidden_skills', 'skill_state', 'agent_command_timeout', 'idle_message_interval',
     'smart_match_threshold',
+    # 现代化自治与缓存控制（除 parallel_read_tools 与 mcp_deferred_threshold 外，均默认关闭由用户手动掌控）
+    'auto_micro_compact', 'auto_full_compress', 'openai_prompt_cache',
+    'memory_budget_enabled', 'memory_hot_budget_chars', 'auto_memory_extract',
+    'model_auto_fallback_enabled', 'model_fallbacks',
+    'model_role_routing_enabled', 'model_routes',
+    'agent_permission_mode', 'sandbox_mode', 'sandbox_strict',
+    'parallel_read_tools', 'mcp_deferred_threshold',
     # token 统计相关：价格表 / 手动合并表 / 报表默认选项
     'model_price_table', 'model_merge_map', 'stats_auto_merge', 'stats_metric',
 }
@@ -133,6 +140,22 @@ async def _web_read_settings() -> Dict[str, Any]:
                 UserDataManager.get('idle_message_interval', DEFAULT_IDLE_MESSAGE_INTERVAL)
             ),
             'smart_match_threshold': normalize_smart_match_threshold(UserDataManager.get('smart_match_threshold', 90)),
+            'auto_micro_compact': normalize_bool(UserDataManager.get('auto_micro_compact', False), False),
+            'auto_full_compress': normalize_bool(UserDataManager.get('auto_full_compress', False), False),
+            'openai_prompt_cache': normalize_bool(UserDataManager.get('openai_prompt_cache', False), False),
+            'memory_budget_enabled': normalize_bool(UserDataManager.get('memory_budget_enabled', False), False),
+            'memory_hot_budget_chars': max(200, min(50000, int(UserDataManager.get('memory_hot_budget_chars', 2400) or 2400))),
+            'auto_memory_extract': normalize_bool(UserDataManager.get('auto_memory_extract', False), False),
+            'model_auto_fallback_enabled': normalize_bool(UserDataManager.get('model_auto_fallback_enabled', False), False),
+            'model_fallbacks': UserDataManager.get('model_fallbacks', []) if isinstance(UserDataManager.get('model_fallbacks', []), list) else [],
+            'model_role_routing_enabled': normalize_bool(UserDataManager.get('model_role_routing_enabled', False), False),
+            'model_routes': UserDataManager.get('model_routes', {}) if isinstance(UserDataManager.get('model_routes', {}), dict) else {},
+            'agent_permission_mode': str(UserDataManager.get('agent_permission_mode', 'full_auto') or 'full_auto'),
+            'sandbox_mode': str(UserDataManager.get('sandbox_mode', 'off') or 'off'),
+            'sandbox_strict': normalize_bool(UserDataManager.get('sandbox_strict', False), False),
+            'parallel_read_tools': normalize_bool(UserDataManager.get('parallel_read_tools', True), True),
+            'mcp_deferred_threshold': max(0, min(500, int(UserDataManager.get('mcp_deferred_threshold', 24) if UserDataManager.get('mcp_deferred_threshold', 24) is not None else 24))),
+            'bwrap_available': __import__('xgent_app.sandbox', fromlist=['bwrap_available']).bwrap_available(),
             'chat_model': f"{prov_name}|{current_model}" if prov_name and current_model else '',
             'disabled_skills': disabled_skills,
             'hidden_skills': sorted(get_hidden_skills()),
@@ -143,6 +166,16 @@ async def _web_read_settings() -> Dict[str, Any]:
         },
         'options': {
             'agent_call_mode': [{'value': 'toolcall', 'label': 'Tool call'}, {'value': 'fence', 'label': '正则围栏'}],
+            'agent_permission_mode': [
+                {'value': 'full_auto', 'label': '全自动（沿用原有模式）'},
+                {'value': 'approve_writes', 'label': '写入与命令需人工确认（HITL）'},
+                {'value': 'read_only', 'label': '仅允许只读工具'},
+            ],
+            'sandbox_mode': [
+                {'value': 'off', 'label': '关闭（默认）'},
+                {'value': 'bwrap', 'label': 'bwrap（文件系统与进程隔离）'},
+                {'value': 'bwrap_no_net', 'label': 'bwrap_no_net（额外断网隔离）'},
+            ],
             'response_mode': [{'value': 'foreground', 'label': '流式'},
                               {'value': 'nonstream', 'label': '非流式'}],
             'telegram_response_mode': [{'value': 'background', 'label': '后台流式'},
@@ -314,6 +347,94 @@ async def _web_write_setting(key: str, value: Any) -> Dict[str, Any]:
             raise ValueError("统计指标必须是 token 或 cost")
         UserDataManager.set(key, metric)
         await UserDataManager.save_config(key, metric)
+    elif key in {
+        'auto_micro_compact', 'auto_full_compress', 'openai_prompt_cache',
+        'memory_budget_enabled', 'auto_memory_extract',
+        'model_auto_fallback_enabled', 'model_role_routing_enabled',
+        'sandbox_strict', 'parallel_read_tools',
+    }:
+        default_val = (key == 'parallel_read_tools')
+        flag = normalize_bool(value, default_val)
+        UserDataManager.set(key, flag)
+        await UserDataManager.save_config(key, flag)
+    elif key == 'memory_hot_budget_chars':
+        try:
+            chars = int(value)
+        except (TypeError, ValueError):
+            raise ValueError("热记忆字符上限必须是数字")
+        if chars < 200 or chars > 50000:
+            raise ValueError("热记忆字符上限需在 200 到 50000 之间")
+        UserDataManager.set(key, chars)
+        await UserDataManager.save_config(key, chars)
+    elif key == 'mcp_deferred_threshold':
+        try:
+            thr = int(value)
+        except (TypeError, ValueError):
+            raise ValueError("MCP 延迟加载阈值必须是数字")
+        if thr < 0 or thr > 500:
+            raise ValueError("MCP 延迟加载阈值需在 0 到 500 之间")
+        UserDataManager.set(key, thr)
+        await UserDataManager.save_config(key, thr)
+    elif key == 'agent_permission_mode':
+        from xgent_app.agent_hooks import VALID_PERMISSION_MODES
+        mode = str(value or 'full_auto').strip().lower()
+        if mode not in VALID_PERMISSION_MODES:
+            raise ValueError("无效的权限模式")
+        UserDataManager.set(key, mode)
+        await UserDataManager.save_config(key, mode)
+    elif key == 'sandbox_mode':
+        from xgent_app.sandbox import VALID_SANDBOX_MODES
+        mode = str(value or 'off').strip().lower()
+        if mode not in VALID_SANDBOX_MODES:
+            raise ValueError("无效的沙箱模式")
+        UserDataManager.set(key, mode)
+        await UserDataManager.save_config(key, mode)
+    elif key == 'model_fallbacks':
+        raw = value if isinstance(value, list) else []
+        providers = UserDataManager.get('providers', {}) or {}
+        cleaned = []
+        seen = set()
+        for item in raw[:20]:
+            if isinstance(item, str) and '|' in item:
+                p, _, m = item.partition('|')
+                entry = {'provider': p.strip(), 'model': m.strip()}
+            elif isinstance(item, dict):
+                entry = {'provider': str(item.get('provider') or '').strip(), 'model': str(item.get('model') or '').strip()}
+            else:
+                continue
+            if not entry['provider'] or not entry['model']:
+                continue
+            if providers and entry['provider'] not in providers:
+                raise ValueError(f"备用提供商不存在: {entry['provider']}")
+            sig = (entry['provider'], entry['model'])
+            if sig not in seen:
+                seen.add(sig)
+                cleaned.append(entry)
+        UserDataManager.set(key, cleaned)
+        await UserDataManager.save_config(key, cleaned)
+    elif key == 'model_routes':
+        from xgent_app.model_router import VALID_MODEL_ROLES
+        raw = value if isinstance(value, dict) else {}
+        providers = UserDataManager.get('providers', {}) or {}
+        cleaned = {}
+        for role, target in raw.items():
+            r = str(role or '').strip().lower()
+            if r not in VALID_MODEL_ROLES:
+                continue
+            if isinstance(target, str) and '|' in target:
+                p, _, m = target.partition('|')
+                entry = {'provider': p.strip(), 'model': m.strip()}
+            elif isinstance(target, dict):
+                entry = {'provider': str(target.get('provider') or '').strip(), 'model': str(target.get('model') or '').strip()}
+            else:
+                continue
+            if not entry['provider'] or not entry['model']:
+                continue
+            if providers and entry['provider'] not in providers:
+                raise ValueError(f"角色 {r} 的提供商不存在: {entry['provider']}")
+            cleaned[r] = entry
+        UserDataManager.set(key, cleaned)
+        await UserDataManager.save_config(key, cleaned)
 
     await GlobalRecorder.record_system_op(f"[Web] 修改配置 {key}", {"key": key})
     return await _web_read_settings()
