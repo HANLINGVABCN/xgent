@@ -139,6 +139,26 @@ class GlobalRecorderMixin:
         return rowid
 
     @classmethod
+    def format_error(
+        cls,
+        error: Any,
+        *,
+        detail: Any = None,
+    ) -> str:
+        """Format and redact an error message without writing to conversation history."""
+        ns = cls._ns
+        from xgent_app.error_reporting import error_text
+        raw = (
+            detail
+            if detail is not None
+            else (ns['format_provider_exception'](error) if isinstance(error, BaseException) else str(error))
+        )
+        text = error_text(ns['redact_sensitive_text'](str(raw)))
+        if not text.startswith('⚠️ '):
+            text = '⚠️ ' + text
+        return text
+
+    @classmethod
     async def record_error(
         cls,
         error: Any,
@@ -150,20 +170,16 @@ class GlobalRecorderMixin:
     ):
         """Persist user-visible failures before delivery; don't record them as AI replies."""
         ns = cls._ns
-        from xgent_app.error_reporting import error_context, error_text
+        from xgent_app.error_reporting import error_context
+        from xgent_app.message_policy import NON_CONVERSATION_ERROR_SOURCES
+        if source in NON_CONVERSATION_ERROR_SOURCES:
+            return cls.format_error(error, detail=detail)
         context = error_context()
         chat_id = chat_id or (context[0] if context else ns['BotConfig'].AUTHORIZED_USER_ID)
         saved = getattr(error, '_xgent_error_record', None)
         if isinstance(saved, tuple) and saved[0] == chat_id:
             return saved[1]
-        raw = (
-            detail
-            if detail is not None
-            else (ns['format_provider_exception'](error) if isinstance(error, BaseException) else str(error))
-        )
-        text = error_text(ns['redact_sensitive_text'](str(raw)))
-        if not text.startswith('⚠️ '):
-            text = '⚠️ ' + text
+        text = cls.format_error(error, detail=detail)
         metadata: Dict[str, Any] = {
             **(display_metadata or {}),
             'error_source': source,
@@ -176,8 +192,6 @@ class GlobalRecorderMixin:
             generation = reply_generation_snapshot()
             if generation:
                 metadata.setdefault('ai_generation', generation)
-        if source in {'web_menu', 'workbench'}:
-            metadata['ui_only'] = True
         if context and context[0] == chat_id:
             metadata['ui_generation'] = context[1]
         try:

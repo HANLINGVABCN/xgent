@@ -388,6 +388,9 @@ def is_hidden_telegram_shell_ui(row: dict) -> bool:
 def hide_audit_record(record: dict) -> bool:
     if record.get('msg_type') == 'button_click':
         return True
+    if record.get('msg_type') == 'runtime_error':
+        from .message_policy import is_non_conversation_error
+        return is_non_conversation_error('runtime_error', record.get('metadata'))
     if record.get('msg_type') == 'command':
         from .message_policy import object_dict, read_policy
         meta = object_dict(record.get('metadata'))

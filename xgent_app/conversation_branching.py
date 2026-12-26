@@ -1560,15 +1560,16 @@ class ConversationBranchService:
         cursor = await conn.execute(
             "SELECT * FROM global_messages WHERE session_id=? AND withdrawn=0 "
             "AND msg_type IN ('ai_reply','runtime_error','user_text','user_file','user_photo','command') "
-            "ORDER BY id DESC LIMIT 20",
+            "ORDER BY id DESC LIMIT 100",
             (conversation_id,),
         )
         tail_rows = [dict(row) for row in await cursor.fetchall()]
         await cursor.close()
+        from .message_policy import is_non_conversation_error
         latest = None
         for candidate in tail_rows:
             meta = _metadata(candidate.get('metadata'))
-            if meta.get('ui_only') or meta.get('ui_audit'):
+            if meta.get('ui_only') or meta.get('ui_audit') or is_non_conversation_error(candidate.get('msg_type'), meta):
                 continue
             latest = candidate
             break

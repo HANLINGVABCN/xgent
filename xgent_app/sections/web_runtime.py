@@ -579,7 +579,7 @@ async def _web_handle_ui_callback(ui_message_id: str, revision: int, button_id: 
         outbox.put({'type': 'callback_answer', 'text': failure, 'show_alert': True})
     except Exception as exc:
         logger.exception('Web saved-menu callback failed')
-        failure = await GlobalRecorder.record_error(exc, BotConfig.AUTHORIZED_USER_ID, source='web_menu')
+        failure = GlobalRecorder.format_error(exc)
         outbox.put({'type': 'callback_answer', 'text': failure, 'show_alert': True})
     finally:
         outbox.put({'type': 'callback_done', 'resync': True})

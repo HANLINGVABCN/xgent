@@ -12,6 +12,7 @@ import json
 
 POLICY_VERSION = 1
 CHANNELS = ('web', 'telegram', 'cli')
+NON_CONVERSATION_ERROR_SOURCES = frozenset({'workbench', 'web_menu', 'task_create'})
 PURPOSES = frozenset({'chat', 'media', 'tool_result', 'status', 'generation', 'form',
                       'form_input', 'model_context', 'usage', 'menu', 'audit'})
 SPEAKERS = frozenset({'user', 'assistant', 'system', 'tool'})
@@ -35,6 +36,13 @@ def object_dict(value: Any) -> dict:
         return dict(value) if isinstance(value, Mapping) else {}
     except (TypeError, ValueError):
         return {}
+
+
+def is_non_conversation_error(kind: Any, metadata: Any) -> bool:
+    """Workbench/menu/task-form errors are UI feedback, never conversation chat rows."""
+    if kind is not None and kind != 'runtime_error':
+        return False
+    return object_dict(metadata).get('error_source') in NON_CONVERSATION_ERROR_SOURCES
 
 
 @dataclass(frozen=True)
@@ -102,7 +110,8 @@ def new_policy(kind: str, role=None, *, metadata=None, hint=None, origin=None) -
         purpose, speaker, context = 'model_context', 'user', True
     elif meta.get('ask_form') or hint.get('ask_id'):
         purpose, speaker, context = 'form', 'tool', False
-    elif (meta.get('ui_audit') and not (meta.get('display_media') or meta.get('compression_task'))
+    elif (is_non_conversation_error(kind, meta)
+          or meta.get('ui_audit') and not (meta.get('display_media') or meta.get('compression_task'))
           or kind in {'button_click', 'management_input'}):
         purpose, context = 'audit', False
     elif meta.get('ui_audit') or meta.get('ui_only') or meta.get('compression_auxiliary'):
@@ -141,7 +150,10 @@ def read_policy(value: Any) -> MessagePolicy:
 def record_policy(record: Mapping) -> MessagePolicy:
     meta = object_dict(record.get('metadata'))
     explicit = record.get('message_policy', meta.get('message_policy'))
-    return read_policy(explicit)
+    policy = read_policy(explicit)
+    if is_non_conversation_error(record.get('msg_type'), meta):
+        return MessagePolicy('audit', 'system', (), False, policy.origin)
+    return policy
 
 
 def frame_policy(frame: Mapping) -> MessagePolicy | None:

@@ -108,7 +108,10 @@ class WorkbenchTasksMixin:
                         chat_id=self.ns['BotConfig'].AUTHORIZED_USER_ID, conversation_id=current_scope().conversation_id)
                     response = {'ok': True, 'message': result}
                 except Exception as exc:
-                    failure = await self.ns['GlobalRecorder'].record_error(exc, source='task_create')
+                    failure = self.ns['GlobalRecorder'].format_error(exc)
+                    logger = self.ns.get('logger')
+                    if logger is not None:
+                        logger.warning('工作台创建定时任务失败: %s', failure)
                     response = {'ok': False, 'error': failure}
                 async with db._write() as conn:
                     await conn.execute('UPDATE workbench_requests SET result=? WHERE request_id=?', (json.dumps(response),request_id))

@@ -438,12 +438,14 @@ class Workbench(
                     cs = container['oauth'].get('client_secret')
                     if isinstance(cs, str) and len(cs.strip()) >= 6:
                         self.ns['register_runtime_secret'](cs.strip())
-            failure = await self.ns['GlobalRecorder'].record_error(exc, source='workbench')
             if isinstance(exc, (WorkbenchError, DocumentError)):
                 redactor = self.ns.get('redact_sensitive_text')
                 clean = redactor(str(exc)) if callable(redactor) else str(exc)
                 raise WorkbenchError(clean, exc.status) from None
+            failure = self.ns['GlobalRecorder'].format_error(exc)
             status = 400 if isinstance(exc, (ValueError, TypeError)) else 500
+            if status >= 500:
+                _logger.error('Workbench 请求 %s %s 失败: %s', method, resource, failure, exc_info=exc)
             raise WorkbenchError(failure, status) from None
 
     async def bootstrap(self, data):
@@ -510,10 +512,11 @@ class Workbench(
         running_run = (await get_conversations().state()).get('runs', {}).get(current_scope().conversation_id)
         last_retryable_id = None
         if not running_run:
+            from .message_policy import is_non_conversation_error
             cur = await conn.execute(
                 "SELECT id, msg_type, metadata FROM global_messages WHERE session_id=? AND withdrawn=0 "
                 "AND msg_type IN ('ai_reply','runtime_error','user_text','user_file','user_photo','command') "
-                "ORDER BY id DESC LIMIT 20",
+                "ORDER BY id DESC LIMIT 100",
                 (current_scope().conversation_id,),
             )
             tail_rows = await cur.fetchall()
@@ -523,13 +526,19 @@ class Workbench(
                     meta = json.loads(candidate['metadata']) if isinstance(candidate['metadata'], str) else (candidate['metadata'] or {})
                 except (TypeError, ValueError):
                     meta = {}
-                if isinstance(meta, dict) and (meta.get('ui_only') or meta.get('ui_audit')):
+                if isinstance(meta, dict) and (
+                    meta.get('ui_only')
+                    or meta.get('ui_audit')
+                    or is_non_conversation_error(candidate['msg_type'], meta)
+                ):
                     continue
                 if candidate['msg_type'] in {'ai_reply', 'runtime_error'}:
                     last_retryable_id = int(candidate['id'])
                 break
         for message in messages:
-            message.pop('conversation_actions', None)
+            had_actions = bool(message.pop('conversation_actions', None))
+            if not had_actions or message.get('hidden'):
+                continue
             turn = turn_info.get(message.get('turn_id'))
             if not turn:
                 if message.get('role') == 'user' and message.get('msg_type') in {'user_text','user_file','user_photo','command'}:

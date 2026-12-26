@@ -496,6 +496,7 @@ def build_history_message(
     policy = record_policy(record)
     message['message_policy'] = policy.to_dict()
     if not policy.allows('web'):
+        message.pop('conversation_actions', None)
         message['hidden'] = True
         return message
     live = metadata.get('web_live')

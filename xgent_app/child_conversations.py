@@ -481,10 +481,11 @@ class ChildConversationStore:
             "ORDER BY id DESC LIMIT ?",
             (child_id, cap * 2),
         )
+        from .message_policy import is_non_conversation_error
         visible = []
         for row in fetched:
             meta = object_dict(row['metadata'])
-            if meta.get('ui_only') or meta.get('ui_audit'):
+            if meta.get('ui_only') or meta.get('ui_audit') or is_non_conversation_error(row['msg_type'], meta):
                 continue
             visible.append({
                 'record_id': row['id'],
@@ -640,11 +641,12 @@ class ChildConversationStore:
             turn = related or turn
         turn = continuing or turn
         base.update(reply_group_id=group, run_id=job.get('current_run_id') or (turn['run_id'] if turn else item['run_id']))
+        from .message_policy import is_non_conversation_error
         seen_media = set()
         finish_notes = []
         for row in records if include_content else []:
             meta = object_dict(row['metadata'])
-            if meta.get('ui_only') or meta.get('ui_audit'):
+            if meta.get('ui_only') or meta.get('ui_audit') or is_non_conversation_error(row['msg_type'], meta):
                 continue
             if row['msg_type'] == 'ai_reply':
                 base['replies'].append({'record_id': row['id'], 'text': row['content']})
